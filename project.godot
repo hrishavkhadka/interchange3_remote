@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="interchange3"
-run/main_scene="res://src/engine/debug/debug_sandbox.tscn"
+run/main_scene="uid://h00v6pbrq6cu"
 config/features=PackedStringArray("4.8", "Forward Plus")
 
 [display]

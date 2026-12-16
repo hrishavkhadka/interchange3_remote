@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://h00v6pbrq6cu"]
+
+[ext_resource type="Script" uid="uid://da3qt0y7vjavh" path="res://src/engine/debug/road_placement_test.gd" id="1_5gqms"]
+
+[node name="Node3D" type="Node3D" unique_id=680840334]
+script = ExtResource("1_5gqms")

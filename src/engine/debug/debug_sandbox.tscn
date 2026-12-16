@@ -1,6 +1,6 @@
-[gd_scene load_steps=2 format=3]
+[gd_scene format=3 uid="uid://big5wkgr50g0r"]
 
-[ext_resource type="Script" path="res://src/engine/debug/debug_sandbox.gd" id="1_sandbox"]
+[ext_resource type="Script" uid="uid://bada6rl8jcgrq" path="res://src/engine/debug/debug_sandbox.gd" id="1_sandbox"]
 
-[node name="DebugSandbox" type="Node3D"]
+[node name="DebugSandbox" type="Node3D" unique_id=1395043090]
 script = ExtResource("1_sandbox")

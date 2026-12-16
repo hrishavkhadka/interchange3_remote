@@ -3,13 +3,14 @@
 - **Local Repo Path:** `D:\interchange_versions\interchange3`
 - **Git Remote:** `https://github.com/hrishavkhadka/interchange3_remote.git`
 - **Primary Branch:** `main`
+- **Shell:** Windows PowerShell
+
+## Preferences & Rules
+- Use **PowerShell-compatible commands** (`New-Item`, `git ...`, etc.).
+- Build **scenes (`.tscn`), node hierarchies, and project settings in the Godot Editor UI** whenever possible; write code in `.gd` files.
+- Keep `src/core/` free of heavy scene dependencies so geometry, road types, and placement logic stay easy to inspect, test, and share across chats.
 
 ## Standard Step Workflow
-1. AI provides file contents or `.patch` diff + copy-paste commands.
-2. User applies files/patch in `D:\interchange_versions\interchange3`.
-3. User runs Godot scene / headless checks and inspects terminal logs + visual 3D debug overlays.
-4. User reports visual/log observations (or pastes algorithm docs/chats when requested) before moving to the next step.
-
-## Cross-Chat Handoff Rule
-- Keep `docs/` and `src/` updated in Git.
-- When switching chats or offloading a standalone algorithm/math task to another model, pass only the relevant `docs/` section, exact file/class contracts, and the specific test/output expected.
+1. AI provides `.gd` files / doc updates / optional `.patch` + PowerShell & Godot UI steps.
+2. User saves files in `D:\interchange_versions\interchange3` and sets up/runs in Godot.
+3. User checks terminal output + 3D visual debug lines and reports what works or looks off.
