@@ -4,3 +4,4 @@
 
 [node name="Node3D" type="Node3D" unique_id=680840334]
 script = ExtResource("1_5gqms")
+road_pattern = "FB"

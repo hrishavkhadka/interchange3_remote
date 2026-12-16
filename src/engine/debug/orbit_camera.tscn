@@ -1,0 +1,8 @@
+[gd_scene format=3 uid="uid://cron6gkapidlx"]
+
+[ext_resource type="Script" uid="uid://c3kpsjyghm8yb" path="res://src/engine/debug/orbit_camera.gd" id="1_nsp52"]
+
+[node name="Node3D" type="Node3D" unique_id=613306282]
+script = ExtResource("1_nsp52")
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=1236430057]

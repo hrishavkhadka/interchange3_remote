@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://ch5lju53cknce"]
+
+[ext_resource type="Script" uid="uid://183nqb0767n" path="res://src/engine/debug/snap_placement_sandbox.gd" id="1_vpbgn"]
+
+[node name="Node3D" type="Node3D" unique_id=432029862]
+script = ExtResource("1_vpbgn")
