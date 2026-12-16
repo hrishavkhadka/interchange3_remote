@@ -9,6 +9,8 @@ var _snap_config: SnapConfig = SnapConfig.new()
 var _nodes: Array[Dictionary] = []
 var _segments: Array[Dictionary] = []
 var _draft_points: Array[Vector3] = []
+var _first_point_guided: bool = false
+var _first_point_guide_dir: Vector3 = Vector3.ZERO
 var _current_snap: SnapResult = SnapResult.free_point(Vector3.ZERO)
 var _last_logged_snap: String = ""
 
@@ -54,16 +56,19 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_1:
 				placement_mode = BezierPlacement.PlacementMode.STRAIGHT
 				_draft_points.clear()
+				_first_point_guided = false
 				print("[MODE] STRAIGHT (2 clicks: Start -> End)")
 				_rebuild_visuals()
 			KEY_2:
 				placement_mode = BezierPlacement.PlacementMode.CURVE
 				_draft_points.clear()
+				_first_point_guided = false
 				print("[MODE] CURVE (3 clicks: Start -> Bend -> End)")
 				_rebuild_visuals()
 			KEY_3:
 				placement_mode = BezierPlacement.PlacementMode.S_CURVE
 				_draft_points.clear()
+				_first_point_guided = false
 				print("[MODE] S_CURVE (4 clicks: Start -> Bend1 -> Bend2 -> End)")
 				_rebuild_visuals()
 			KEY_TAB:
@@ -74,10 +79,16 @@ func _unhandled_input(event: InputEvent) -> void:
 		var hit: Dictionary = _raycast_ground(m_event.position)
 		if bool(hit.get("valid", false)):
 			var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-			var has_first: bool = _draft_points.size() > 0
-			var first_pt: Vector3 = _draft_points[0] if has_first else Vector3.ZERO
+			var count: int = _draft_points.size()
+			var has_prev: bool = count > 0
+			var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
+			var has_prev_dir: bool = count >= 2
+			var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
+			var use_guide1: bool = (count == 1) and _first_point_guided
 			_current_snap = SnapResolver.resolve(
-				hit_pos, _snap_config, _nodes, _segments, has_first, first_pt
+				hit_pos, _snap_config, _nodes, _segments,
+				has_prev, prev_pt, has_prev_dir, prev_dir,
+				use_guide1, _first_point_guide_dir
 			)
 			if _current_snap.label != _last_logged_snap:
 				_last_logged_snap = _current_snap.label
@@ -90,27 +101,30 @@ func _unhandled_input(event: InputEvent) -> void:
 			var hit: Dictionary = _raycast_ground(b_event.position)
 			if bool(hit.get("valid", false)):
 				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-				var has_first: bool = _draft_points.size() > 0
-				var first_pt: Vector3 = _draft_points[0] if has_first else Vector3.ZERO
+				var count: int = _draft_points.size()
+				var has_prev: bool = count > 0
+				var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
+				var has_prev_dir: bool = count >= 2
+				var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
+				var use_guide1: bool = (count == 1) and _first_point_guided
 				_current_snap = SnapResolver.resolve(
-					hit_pos, _snap_config, _nodes, _segments, has_first, first_pt
+					hit_pos, _snap_config, _nodes, _segments,
+					has_prev, prev_pt, has_prev_dir, prev_dir,
+					use_guide1, _first_point_guide_dir
 				)
 				_handle_left_click(_current_snap.position)
 				_rebuild_visuals()
 		elif b_event.button_index == MOUSE_BUTTON_RIGHT and _draft_points.size() > 0:
-			_draft_points.clear()
-			print("[BUILD] Cancelled active placement")
+			if _draft_points.size() == 1 or placement_mode == BezierPlacement.PlacementMode.STRAIGHT:
+				_draft_points.clear()
+				_first_point_guided = false
+				print("[BUILD] Cancelled active placement")
+			else:
+				_draft_points.pop_back()
+				if _draft_points.size() == 0:
+					_first_point_guided = false
+				print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
 			_rebuild_visuals()
-			
-func _required_clicks_for_mode() -> int:
-	match placement_mode:
-		BezierPlacement.PlacementMode.STRAIGHT:
-			return 2
-		BezierPlacement.PlacementMode.CURVE:
-			return 3
-		BezierPlacement.PlacementMode.S_CURVE:
-			return 4
-	return 2
 
 func _handle_left_click(pt: Vector3) -> void:
 	var clean_pt: Vector3 = Vector3(pt.x, 0.05, pt.z)
@@ -120,9 +134,28 @@ func _handle_left_click(pt: Vector3) -> void:
 			print("[WARN] Point too close to previous point (<1.0m), ignored")
 			return
 
+	# If placing the 1st point while snapped to a guideline, capture that guideline's direction for point 2
+	if _draft_points.size() == 0:
+		_first_point_guided = false
+		_first_point_guide_dir = Vector3.ZERO
+		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE:
+			var g_vec: Vector3 = _current_snap.guide_end - _current_snap.guide_start
+			g_vec.y = 0.0
+			if g_vec.length_squared() > 0.0001:
+				_first_point_guided = true
+				_first_point_guide_dir = g_vec.normalized()
+				print("[GUIDE1] Captured guideline dir for 2nd point: ", _first_point_guide_dir)
+
 	_draft_points.append(clean_pt)
 	var needed: int = _required_clicks_for_mode()
 	print("[BUILD] Point ", _draft_points.size(), "/", needed, " set @ ", clean_pt)
+
+	if _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+		print("[PREVIEW] Now showing SIMPLE CURVE until 3rd click")
+	elif _draft_points.size() == 3 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+		print("[PREVIEW] Now showing S-CURVE until 4th click")
+	elif _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.CURVE:
+		print("[PREVIEW] Now showing CURVE until 3rd click")
 
 	if _draft_points.size() < needed:
 		return
@@ -132,6 +165,7 @@ func _handle_left_click(pt: Vector3) -> void:
 	if start_pos.distance_to(end_pos) < 1.0:
 		print("[WARN] Segment too short (<1.0m), ignored")
 		_draft_points.clear()
+		_first_point_guided = false
 		return
 
 	var start_id: String = _ensure_node_at(start_pos)
@@ -157,6 +191,19 @@ func _handle_left_click(pt: Vector3) -> void:
 	})
 	print("[BUILD] Created ", seg_id, " (", start_id, " -> ", end_id, ") pattern=", rt.pattern)
 	_draft_points.clear()
+	_first_point_guided = false
+			
+func _required_clicks_for_mode() -> int:
+	match placement_mode:
+		BezierPlacement.PlacementMode.STRAIGHT:
+			return 2
+		BezierPlacement.PlacementMode.CURVE:
+			return 3
+		BezierPlacement.PlacementMode.S_CURVE:
+			return 4
+	return 2
+
+
 
 func _ensure_node_at(pos: Vector3) -> String:
 	for n_item in _nodes:
@@ -455,6 +502,9 @@ func _rebuild_visuals() -> void:
 	_add_cross(_current_snap.position, 1.1, snap_col)
 	if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE or _current_snap.snap_type == SnapResult.SnapType.ANGLE:
 		_add_line(_current_snap.guide_start, _current_snap.guide_end, snap_col)
+	elif _current_snap.snap_type == SnapResult.SnapType.ANGLE_AND_GUIDELINE:
+		_add_line(_current_snap.guide_start, _current_snap.guide_end, Color(0.9, 0.4, 1.0, 1.0))
+		_add_line(_current_snap.guide2_start, _current_snap.guide2_end, Color(1.0, 0.5, 0.15, 1.0))
 
 	_line_mesh.surface_end()
 
@@ -470,6 +520,8 @@ func _snap_color(t: SnapResult.SnapType) -> Color:
 			return Color(0.9, 0.4, 1.0, 1.0)
 		SnapResult.SnapType.GUIDELINE:
 			return Color(1.0, 0.5, 0.15, 1.0)
+		SnapResult.SnapType.ANGLE_AND_GUIDELINE:
+			return Color(1.0, 1.0, 1.0, 1.0)
 	return Color(0.85, 0.85, 0.85, 1.0)
 
 func _add_line(a: Vector3, b: Vector3, color: Color) -> void:

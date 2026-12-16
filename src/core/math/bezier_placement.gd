@@ -68,31 +68,35 @@ static func build_from_click_points(
 	var p0: Vector3 = Vector3(points[0].x, points[0].y, points[0].z)
 	var p3: Vector3 = Vector3(points[points.size() - 1].x, points[points.size() - 1].y, points[points.size() - 1].z)
 
+	# Before any intermediate click is locked in, preview is always a straight line
+	if points.size() == 2:
+		return build_control_points(p0, p3, PlacementMode.STRAIGHT, 0.0)
+
 	match mode:
 		PlacementMode.STRAIGHT:
 			return build_control_points(p0, p3, PlacementMode.STRAIGHT, 0.0)
 
 		PlacementMode.CURVE:
-			if points.size() == 2:
-				return build_control_points(p0, p3, PlacementMode.CURVE, bend_offset)
 			var m1: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
-			var p1: Vector3 = p0.lerp(m1, 0.67)
-			var p2: Vector3 = p3.lerp(m1, 0.67)
+			# Place handles so the curve passes smoothly near m1 between p0 and p3
+			var p1: Vector3 = p0.lerp(m1, 0.85)
+			var p2: Vector3 = p3.lerp(m1, 0.85)
 			return {"p0": p0, "p1": p1, "p2": p2, "p3": p3}
 
 		PlacementMode.S_CURVE:
-			if points.size() == 2:
-				return build_control_points(p0, p3, PlacementMode.S_CURVE, bend_offset)
+			# After 1st intermediate click (points = [p0, s1, cursor]): simple curve via s1
 			if points.size() == 3:
-				var mid_a: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
-				var mid_b: Vector3 = mid_a.lerp(p3, 0.5)
-				var h1: Vector3 = p0.lerp(mid_a, 0.67)
-				var h2: Vector3 = p3.lerp(mid_b, 0.67)
-				return {"p0": p0, "p1": h1, "p2": h2, "p3": p3}
+				var s1_only: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
+				var mid_tail: Vector3 = s1_only.lerp(p3, 0.5)
+				var ch1: Vector3 = p0.lerp(s1_only, 0.85)
+				var ch2: Vector3 = p3.lerp(mid_tail, 0.65)
+				return {"p0": p0, "p1": ch1, "p2": ch2, "p3": p3}
+
+			# After 2nd intermediate click (points = [p0, s1, s2, cursor]): full S-curve
 			var s1: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
 			var s2: Vector3 = Vector3(points[2].x, points[2].y, points[2].z)
-			var sp1: Vector3 = p0.lerp(s1, 0.75)
-			var sp2: Vector3 = p3.lerp(s2, 0.75)
+			var sp1: Vector3 = p0.lerp(s1, 0.85)
+			var sp2: Vector3 = p3.lerp(s2, 0.85)
 			return {"p0": p0, "p1": sp1, "p2": sp2, "p3": p3}
 
 	return build_control_points(p0, p3, PlacementMode.STRAIGHT, 0.0)

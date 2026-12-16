@@ -21,9 +21,16 @@ static func resolve(
 	nodes: Array = [],
 	segments: Array = [],
 	has_anchor_start: bool = false,
-	anchor_start: Vector3 = Vector3.ZERO
+	anchor_start: Vector3 = Vector3.ZERO,
+	has_prev_dir: bool = false,
+	prev_dir: Vector3 = Vector3.ZERO,
+	has_guide_override: bool = false,
+	guide_override_dir: Vector3 = Vector3.ZERO
 ) -> SnapResult:
 	var flat_raw: Vector3 = Vector3(raw_pos.x, 0.0, raw_pos.z)
+	var raw_2d: Vector2 = Vector2(flat_raw.x, flat_raw.z)
+	var ref_pt: Vector3 = Vector3(anchor_start.x, 0.0, anchor_start.z)
+	var ref_2d: Vector2 = Vector2(ref_pt.x, ref_pt.z)
 
 	# 1. NODE (highest priority)
 	if config.is_active(SnapResult.SnapType.NODE):
@@ -107,65 +114,222 @@ static func resolve(
 		if best_seg_res != null:
 			return best_seg_res
 
-	# 4. ANGLE (when dragging/aiming from an anchor start point)
-	if has_anchor_start and config.is_active(SnapResult.SnapType.ANGLE):
-		var dx: float = flat_raw.x - anchor_start.x
-		var dz: float = flat_raw.z - anchor_start.z
+	# Determine local reference direction:
+	var has_local_dir: bool = false
+	var local_dir_xz: Vector2 = Vector2.ZERO
+	var angle_label_suffix: String = "local"
+
+	var guide_2d: Vector2 = Vector2(guide_override_dir.x, guide_override_dir.z)
+	if has_anchor_start and has_guide_override and guide_2d.length_squared() > 0.0001:
+		local_dir_xz = guide_2d.normalized()
+		has_local_dir = true
+		angle_label_suffix = "guide1"
+	elif has_anchor_start:
+		var prev_2d: Vector2 = Vector2(prev_dir.x, prev_dir.z)
+		if has_prev_dir and prev_2d.length_squared() > 0.0001:
+			local_dir_xz = prev_2d.normalized()
+			has_local_dir = true
+			angle_label_suffix = "prev_leg"
+		else:
+			var best_ref_dist: float = 15.0
+			for seg_item in segments:
+				var seg: Dictionary = seg_item
+				var sp0: Vector3 = seg.get("p0", Vector3.ZERO)
+				var sp1: Vector3 = seg.get("p1", Vector3.ZERO)
+				var sp2: Vector3 = seg.get("p2", Vector3.ZERO)
+				var sp3: Vector3 = seg.get("p3", Vector3.ZERO)
+				for sample_i in range(17):
+					var st: float = float(sample_i) / 16.0
+					var spt: Vector3 = Bezier4.eval_point(sp0, sp1, sp2, sp3, st)
+					var d_ref: float = Vector2(ref_pt.x - spt.x, ref_pt.z - spt.z).length()
+					if d_ref <= best_ref_dist:
+						var tan3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, st)
+						var tan2: Vector2 = Vector2(tan3.x, tan3.z)
+						if tan2.length_squared() > 0.0001:
+							best_ref_dist = d_ref
+							local_dir_xz = tan2.normalized()
+							has_local_dir = true
+							angle_label_suffix = "road_tan"
+
+	# 4. Evaluate LOCAL ANGLE SNAP candidate (do not return yet; allow coexistence with guidelines)
+	var angle_res: SnapResult = null
+	var angle_dir_2d: Vector2 = Vector2.ZERO
+	var snapped_rel_deg: float = 0.0
+
+	if has_anchor_start and has_local_dir and config.is_active(SnapResult.SnapType.ANGLE):
+		var dx: float = flat_raw.x - ref_pt.x
+		var dz: float = flat_raw.z - ref_pt.z
 		var dist: float = sqrt(dx * dx + dz * dz)
 		if dist > 0.5 and config.angle_step_deg > 0.0:
-			var raw_deg: float = rad_to_deg(atan2(dz, dx))
-			var snapped_deg: float = float(round(raw_deg / config.angle_step_deg)) * config.angle_step_deg
-			var diff_deg: float = absf(wrapf(raw_deg - snapped_deg, -180.0, 180.0))
+			var base_deg: float = rad_to_deg(atan2(local_dir_xz.y, local_dir_xz.x))
+			var raw_world_deg: float = rad_to_deg(atan2(dz, dx))
+			var rel_deg: float = wrapf(raw_world_deg - base_deg, -180.0, 180.0)
+			snapped_rel_deg = float(round(rel_deg / config.angle_step_deg)) * config.angle_step_deg
+			var diff_deg: float = absf(rel_deg - snapped_rel_deg)
 			if diff_deg <= config.angle_tolerance_deg:
-				var rad: float = deg_to_rad(snapped_deg)
+				var final_deg: float = base_deg + snapped_rel_deg
+				var rad: float = deg_to_rad(final_deg)
+				angle_dir_2d = Vector2(cos(rad), sin(rad))
 				var snapped_pos: Vector3 = Vector3(
-					anchor_start.x + cos(rad) * dist,
+					ref_pt.x + angle_dir_2d.x * dist,
 					flat_raw.y,
-					anchor_start.z + sin(rad) * dist
+					ref_pt.z + angle_dir_2d.y * dist
 				)
-				var ar := SnapResult.new()
-				ar.snapped = true
-				ar.snap_type = SnapResult.SnapType.ANGLE
-				ar.position = snapped_pos
-				ar.guide_start = Vector3(anchor_start.x, flat_raw.y, anchor_start.z)
-				ar.guide_end = snapped_pos
-				ar.label = "ANGLE:%.0fdeg" % snapped_deg
-				return ar
+				angle_res = SnapResult.new()
+				angle_res.snapped = true
+				angle_res.snap_type = SnapResult.SnapType.ANGLE
+				angle_res.position = snapped_pos
+				angle_res.guide_start = Vector3(ref_pt.x, flat_raw.y, ref_pt.z)
+				angle_res.guide_end = snapped_pos
+				angle_res.label = "LOCAL_ANGLE:%+.0fdeg(%s)" % [snapped_rel_deg, angle_label_suffix]
 
-	# 5. GUIDELINES (short local ±10m alignment line with existing nodes)
+	# 5. Evaluate LOCAL GUIDELINES (and intersect with angle ray when both are active)
 	if config.is_active(SnapResult.SnapType.GUIDELINE):
-		var best_gx_dist: float = config.guideline_dist
-		var matched_x: float = NAN
-		var best_gz_dist: float = config.guideline_dist
-		var matched_z: float = NAN
+		var rays: Array[Dictionary] = []
 
-		for n_item in nodes:
-			var n: Dictionary = n_item
-			var npos: Vector3 = n.get("pos", Vector3.ZERO)
-			var dx_abs: float = absf(flat_raw.x - npos.x)
-			if dx_abs <= best_gx_dist:
-				best_gx_dist = dx_abs
-				matched_x = npos.x
-			var dz_abs: float = absf(flat_raw.z - npos.z)
-			if dz_abs <= best_gz_dist:
-				best_gz_dist = dz_abs
-				matched_z = npos.z
+		# 5a. Rays from active draft anchor when locally oriented
+		if has_anchor_start and has_local_dir:
+			var perp_a: Vector2 = Vector2(-local_dir_xz.y, local_dir_xz.x)
+			for dir_opt in [local_dir_xz, -local_dir_xz, perp_a, -perp_a]:
+				var d2: Vector2 = dir_opt
+				rays.append({
+					"origin": ref_2d,
+					"dir": d2,
+					"max_len": 24.0,
+					"label": "ANCHOR_GUIDE",
+					"is_anchor": true
+				})
 
-		if not is_nan(matched_x) or not is_nan(matched_z):
-			var gx: float = matched_x if not is_nan(matched_x) else flat_raw.x
-			var gz: float = matched_z if not is_nan(matched_z) else flat_raw.z
+		# 5b. Tangent-extension & perpendicular rays from existing road endpoints and closest segment points
+		for seg_item in segments:
+			var seg: Dictionary = seg_item
+			var sp0: Vector3 = seg.get("p0", Vector3.ZERO)
+			var sp1: Vector3 = seg.get("p1", Vector3.ZERO)
+			var sp2: Vector3 = seg.get("p2", Vector3.ZERO)
+			var sp3: Vector3 = seg.get("p3", Vector3.ZERO)
+
+			var p0_2d: Vector2 = Vector2(sp0.x, sp0.z)
+			if raw_2d.distance_to(p0_2d) <= 26.0:
+				var tan0_3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, 0.0)
+				var tan0_2: Vector2 = Vector2(tan0_3.x, tan0_3.z)
+				if tan0_2.length_squared() > 0.0001:
+					var out0: Vector2 = -tan0_2.normalized()
+					var perp0: Vector2 = Vector2(-out0.y, out0.x)
+					rays.append({"origin": p0_2d, "dir": out0, "max_len": 24.0, "label": "NODE_EXT_GUIDE", "is_anchor": false})
+					rays.append({"origin": p0_2d, "dir": perp0, "max_len": 24.0, "label": "NODE_PERP_GUIDE", "is_anchor": false})
+					rays.append({"origin": p0_2d, "dir": -perp0, "max_len": 24.0, "label": "NODE_PERP_GUIDE", "is_anchor": false})
+
+			var p3_2d: Vector2 = Vector2(sp3.x, sp3.z)
+			if raw_2d.distance_to(p3_2d) <= 26.0:
+				var tan1_3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, 1.0)
+				var tan1_2: Vector2 = Vector2(tan1_3.x, tan1_3.z)
+				if tan1_2.length_squared() > 0.0001:
+					var out1: Vector2 = tan1_2.normalized()
+					var perp1: Vector2 = Vector2(-out1.y, out1.x)
+					rays.append({"origin": p3_2d, "dir": out1, "max_len": 24.0, "label": "NODE_EXT_GUIDE", "is_anchor": false})
+					rays.append({"origin": p3_2d, "dir": perp1, "max_len": 24.0, "label": "NODE_PERP_GUIDE", "is_anchor": false})
+					rays.append({"origin": p3_2d, "dir": -perp1, "max_len": 24.0, "label": "NODE_PERP_GUIDE", "is_anchor": false})
+
+			var best_mid_d: float = 20.0
+			var best_mid_pt: Vector2 = Vector2.ZERO
+			var best_mid_tan: Vector2 = Vector2.ZERO
+			for i in range(1, 16):
+				var st: float = float(i) / 16.0
+				var spt: Vector3 = Bezier4.eval_point(sp0, sp1, sp2, sp3, st)
+				var s2: Vector2 = Vector2(spt.x, spt.z)
+				var d_mid: float = raw_2d.distance_to(s2)
+				if d_mid <= best_mid_d:
+					var mt3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, st)
+					var mt2: Vector2 = Vector2(mt3.x, mt3.z)
+					if mt2.length_squared() > 0.0001:
+						best_mid_d = d_mid
+						best_mid_pt = s2
+						best_mid_tan = mt2.normalized()
+			if best_mid_tan != Vector2.ZERO:
+				var m_perp: Vector2 = Vector2(-best_mid_tan.y, best_mid_tan.x)
+				rays.append({"origin": best_mid_pt, "dir": m_perp, "max_len": 20.0, "label": "SEG_PERP_GUIDE", "is_anchor": false})
+				rays.append({"origin": best_mid_pt, "dir": -m_perp, "max_len": 20.0, "label": "SEG_PERP_GUIDE", "is_anchor": false})
+
+		# 5c. If angle snap matched, try intersecting angle ray with non-anchor guideline rays
+		if angle_res != null:
+			var best_ix_dist: float = config.guideline_dist * 1.5
+			var best_ix_pt: Vector2 = Vector2.ZERO
+			var best_ix_ray: Dictionary = {}
+
+			for ray_item in rays:
+				var ray: Dictionary = ray_item
+				if bool(ray.get("is_anchor", false)):
+					continue
+				var r_orig: Vector2 = ray.get("origin", Vector2.ZERO)
+				var r_dir: Vector2 = ray.get("dir", Vector2.ZERO)
+				var r_max: float = float(ray.get("max_len", 20.0))
+
+				# Solve: ref_2d + angle_dir_2d * u = r_orig + r_dir * v
+				var det: float = r_dir.x * angle_dir_2d.y - angle_dir_2d.x * r_dir.y
+				if absf(det) < 0.001:
+					continue
+				var rhs: Vector2 = r_orig - ref_2d
+				var u: float = (r_dir.x * rhs.y - rhs.x * r_dir.y) / det
+				var v: float = (angle_dir_2d.x * rhs.y - angle_dir_2d.y * rhs.x) / det
+				if u >= 0.5 and v >= 1.0 and v <= r_max:
+					var ix_pt: Vector2 = ref_2d + angle_dir_2d * u
+					var d_ix: float = raw_2d.distance_to(ix_pt)
+					if d_ix <= best_ix_dist:
+						best_ix_dist = d_ix
+						best_ix_pt = ix_pt
+						best_ix_ray = ray
+
+			if not best_ix_ray.is_empty():
+				var b_orig: Vector2 = best_ix_ray.get("origin", Vector2.ZERO)
+				var b_dir: Vector2 = best_ix_ray.get("dir", Vector2.ZERO)
+				var b_len: float = float(best_ix_ray.get("max_len", 20.0))
+				var combo := SnapResult.new()
+				combo.snapped = true
+				combo.snap_type = SnapResult.SnapType.ANGLE_AND_GUIDELINE
+				combo.position = Vector3(best_ix_pt.x, flat_raw.y, best_ix_pt.y)
+				combo.guide_start = Vector3(ref_pt.x, flat_raw.y, ref_pt.z)
+				combo.guide_end = combo.position
+				combo.guide2_start = Vector3(b_orig.x, flat_raw.y, b_orig.y)
+				combo.guide2_end = Vector3(b_orig.x + b_dir.x * b_len, flat_raw.y, b_orig.y + b_dir.y * b_len)
+				combo.label = "ANGLE+GUIDE:%+.0fdeg+%s" % [snapped_rel_deg, str(best_ix_ray.get("label", "GUIDE"))]
+				return combo
+
+			return angle_res
+
+		# 5d. Guideline-only snap (when angle snap did not match)
+		var best_perp_dist: float = config.guideline_dist
+		var best_ray: Dictionary = {}
+		var best_proj: Vector2 = Vector2.ZERO
+
+		for ray_item in rays:
+			var ray: Dictionary = ray_item
+			var r_orig: Vector2 = ray.get("origin", Vector2.ZERO)
+			var r_dir: Vector2 = ray.get("dir", Vector2.ZERO)
+			var r_max: float = float(ray.get("max_len", 20.0))
+			var rel: Vector2 = raw_2d - r_orig
+			var along: float = rel.dot(r_dir)
+			if along >= 1.0 and along <= r_max:
+				var proj: Vector2 = r_orig + r_dir * along
+				var p_dist: float = raw_2d.distance_to(proj)
+				if p_dist <= best_perp_dist:
+					best_perp_dist = p_dist
+					best_ray = ray
+					best_proj = proj
+
+		if not best_ray.is_empty():
+			var b_orig: Vector2 = best_ray.get("origin", Vector2.ZERO)
+			var b_dir: Vector2 = best_ray.get("dir", Vector2.ZERO)
+			var b_len: float = float(best_ray.get("max_len", 20.0))
 			var gr := SnapResult.new()
 			gr.snapped = true
 			gr.snap_type = SnapResult.SnapType.GUIDELINE
-			gr.position = Vector3(gx, flat_raw.y, gz)
-			if not is_nan(matched_x):
-				gr.guide_start = Vector3(gx, flat_raw.y, gz - 10.0)
-				gr.guide_end = Vector3(gx, flat_raw.y, gz + 10.0)
-				gr.label = "GUIDE_X:%.1f" % gx
-			else:
-				gr.guide_start = Vector3(gx - 10.0, flat_raw.y, gz)
-				gr.guide_end = Vector3(gx + 10.0, flat_raw.y, gz)
-				gr.label = "GUIDE_Z:%.1f" % gz
+			gr.position = Vector3(best_proj.x, flat_raw.y, best_proj.y)
+			gr.guide_start = Vector3(b_orig.x, flat_raw.y, b_orig.y)
+			gr.guide_end = Vector3(b_orig.x + b_dir.x * b_len, flat_raw.y, b_orig.y + b_dir.y * b_len)
+			gr.label = str(best_ray.get("label", "LOCAL_GUIDE"))
 			return gr
+
+	if angle_res != null:
+		return angle_res
 
 	return SnapResult.free_point(flat_raw)
