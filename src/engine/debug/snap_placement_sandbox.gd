@@ -8,8 +8,7 @@ extends Node3D
 var _snap_config: SnapConfig = SnapConfig.new()
 var _nodes: Array[Dictionary] = []
 var _segments: Array[Dictionary] = []
-var _has_start: bool = false
-var _start_pos: Vector3 = Vector3.ZERO
+var _draft_points: Array[Vector3] = []
 var _current_snap: SnapResult = SnapResult.free_point(Vector3.ZERO)
 var _last_logged_snap: String = ""
 
@@ -54,15 +53,18 @@ func _unhandled_input(event: InputEvent) -> void:
 		match k_event.keycode:
 			KEY_1:
 				placement_mode = BezierPlacement.PlacementMode.STRAIGHT
-				print("[MODE] STRAIGHT")
+				_draft_points.clear()
+				print("[MODE] STRAIGHT (2 clicks: Start -> End)")
 				_rebuild_visuals()
 			KEY_2:
 				placement_mode = BezierPlacement.PlacementMode.CURVE
-				print("[MODE] CURVE")
+				_draft_points.clear()
+				print("[MODE] CURVE (3 clicks: Start -> Bend -> End)")
 				_rebuild_visuals()
 			KEY_3:
 				placement_mode = BezierPlacement.PlacementMode.S_CURVE
-				print("[MODE] S_CURVE")
+				_draft_points.clear()
+				print("[MODE] S_CURVE (4 clicks: Start -> Bend1 -> Bend2 -> End)")
 				_rebuild_visuals()
 			KEY_TAB:
 				_log_snap_status()
@@ -72,8 +74,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		var hit: Dictionary = _raycast_ground(m_event.position)
 		if bool(hit.get("valid", false)):
 			var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
+			var has_first: bool = _draft_points.size() > 0
+			var first_pt: Vector3 = _draft_points[0] if has_first else Vector3.ZERO
 			_current_snap = SnapResolver.resolve(
-				hit_pos, _snap_config, _nodes, _segments, _has_start, _start_pos
+				hit_pos, _snap_config, _nodes, _segments, has_first, first_pt
 			)
 			if _current_snap.label != _last_logged_snap:
 				_last_logged_snap = _current_snap.label
@@ -86,32 +90,54 @@ func _unhandled_input(event: InputEvent) -> void:
 			var hit: Dictionary = _raycast_ground(b_event.position)
 			if bool(hit.get("valid", false)):
 				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
+				var has_first: bool = _draft_points.size() > 0
+				var first_pt: Vector3 = _draft_points[0] if has_first else Vector3.ZERO
 				_current_snap = SnapResolver.resolve(
-					hit_pos, _snap_config, _nodes, _segments, _has_start, _start_pos
+					hit_pos, _snap_config, _nodes, _segments, has_first, first_pt
 				)
 				_handle_left_click(_current_snap.position)
 				_rebuild_visuals()
-		elif b_event.button_index == MOUSE_BUTTON_RIGHT and _has_start:
-			_has_start = false
+		elif b_event.button_index == MOUSE_BUTTON_RIGHT and _draft_points.size() > 0:
+			_draft_points.clear()
 			print("[BUILD] Cancelled active placement")
 			_rebuild_visuals()
+			
+func _required_clicks_for_mode() -> int:
+	match placement_mode:
+		BezierPlacement.PlacementMode.STRAIGHT:
+			return 2
+		BezierPlacement.PlacementMode.CURVE:
+			return 3
+		BezierPlacement.PlacementMode.S_CURVE:
+			return 4
+	return 2
 
 func _handle_left_click(pt: Vector3) -> void:
-	if not _has_start:
-		_start_pos = Vector3(pt.x, 0.05, pt.z)
-		_has_start = true
-		print("[BUILD] Start anchor set @ ", _start_pos)
+	var clean_pt: Vector3 = Vector3(pt.x, 0.05, pt.z)
+	if _draft_points.size() > 0:
+		var prev: Vector3 = _draft_points[_draft_points.size() - 1]
+		if prev.distance_to(clean_pt) < 1.0:
+			print("[WARN] Point too close to previous point (<1.0m), ignored")
+			return
+
+	_draft_points.append(clean_pt)
+	var needed: int = _required_clicks_for_mode()
+	print("[BUILD] Point ", _draft_points.size(), "/", needed, " set @ ", clean_pt)
+
+	if _draft_points.size() < needed:
 		return
 
-	var end_pos: Vector3 = Vector3(pt.x, 0.05, pt.z)
-	if _start_pos.distance_to(end_pos) < 1.0:
+	var start_pos: Vector3 = _draft_points[0]
+	var end_pos: Vector3 = _draft_points[_draft_points.size() - 1]
+	if start_pos.distance_to(end_pos) < 1.0:
 		print("[WARN] Segment too short (<1.0m), ignored")
+		_draft_points.clear()
 		return
 
-	var start_id: String = _ensure_node_at(_start_pos)
+	var start_id: String = _ensure_node_at(start_pos)
 	var end_id: String = _ensure_node_at(end_pos)
 	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
-	var ctrl: Dictionary = BezierPlacement.build_control_points(_start_pos, end_pos, placement_mode, bend_offset)
+	var ctrl: Dictionary = BezierPlacement.build_from_click_points(_draft_points, placement_mode, bend_offset)
 
 	var lane_meta: Array[Dictionary] = []
 	for l in rt.lanes:
@@ -122,15 +148,15 @@ func _handle_left_click(pt: Vector3) -> void:
 		"id": seg_id,
 		"start_node": start_id,
 		"end_node": end_id,
-		"p0": ctrl.get("p0", _start_pos),
-		"p1": ctrl.get("p1", _start_pos),
+		"p0": ctrl.get("p0", start_pos),
+		"p1": ctrl.get("p1", start_pos),
 		"p2": ctrl.get("p2", end_pos),
 		"p3": ctrl.get("p3", end_pos),
 		"road_type": rt,
 		"lanes": lane_meta
 	})
 	print("[BUILD] Created ", seg_id, " (", start_id, " -> ", end_id, ") pattern=", rt.pattern)
-	_start_pos = end_pos
+	_draft_points.clear()
 
 func _ensure_node_at(pos: Vector3) -> String:
 	for n_item in _nodes:
@@ -406,19 +432,24 @@ func _rebuild_visuals() -> void:
 				for i in range(samples):
 					_add_line(lpts[i], lpts[i + 1], lcol)
 
-	if _has_start:
-		var preview_end: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
-		var ctrl: Dictionary = BezierPlacement.build_control_points(_start_pos, preview_end, placement_mode, bend_offset)
+	if _draft_points.size() > 0:
+		var preview_pts: Array[Vector3] = []
+		for dp in _draft_points:
+			preview_pts.append(dp)
+		var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
+		preview_pts.append(cursor_pt)
+		var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
 		var ppts: PackedVector3Array = Bezier4.sample_points(
-			ctrl.get("p0", _start_pos),
-			ctrl.get("p1", _start_pos),
-			ctrl.get("p2", preview_end),
-			ctrl.get("p3", preview_end),
+			ctrl.get("p0", _draft_points[0]),
+			ctrl.get("p1", _draft_points[0]),
+			ctrl.get("p2", cursor_pt),
+			ctrl.get("p3", cursor_pt),
 			28
 		)
 		for i in range(28):
 			_add_line(ppts[i], ppts[i + 1], Color(0.4, 1.0, 0.75, 1.0))
-		_add_cross(_start_pos, 0.8, Color(0.2, 1.0, 0.4, 1.0))
+		for dp in _draft_points:
+			_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
 
 	var snap_col: Color = _snap_color(_current_snap.snap_type)
 	_add_cross(_current_snap.position, 1.1, snap_col)

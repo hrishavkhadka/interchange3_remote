@@ -52,6 +52,51 @@ static func build_control_points(
 		"p3": p3
 	}
 
+# Builds cubic control points from multi-click points:
+# - STRAIGHT: [start, end] (2 clicks)
+# - CURVE: [start, mid1, end] (3 clicks)
+# - S_CURVE: [start, mid1, mid2, end] (4 clicks)
+static func build_from_click_points(
+	points: Array[Vector3],
+	mode: PlacementMode,
+	bend_offset: float = 6.0
+) -> Dictionary:
+	if points.size() < 2:
+		var single: Vector3 = points[0] if points.size() == 1 else Vector3.ZERO
+		return {"p0": single, "p1": single, "p2": single, "p3": single}
+
+	var p0: Vector3 = Vector3(points[0].x, points[0].y, points[0].z)
+	var p3: Vector3 = Vector3(points[points.size() - 1].x, points[points.size() - 1].y, points[points.size() - 1].z)
+
+	match mode:
+		PlacementMode.STRAIGHT:
+			return build_control_points(p0, p3, PlacementMode.STRAIGHT, 0.0)
+
+		PlacementMode.CURVE:
+			if points.size() == 2:
+				return build_control_points(p0, p3, PlacementMode.CURVE, bend_offset)
+			var m1: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
+			var p1: Vector3 = p0.lerp(m1, 0.67)
+			var p2: Vector3 = p3.lerp(m1, 0.67)
+			return {"p0": p0, "p1": p1, "p2": p2, "p3": p3}
+
+		PlacementMode.S_CURVE:
+			if points.size() == 2:
+				return build_control_points(p0, p3, PlacementMode.S_CURVE, bend_offset)
+			if points.size() == 3:
+				var mid_a: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
+				var mid_b: Vector3 = mid_a.lerp(p3, 0.5)
+				var h1: Vector3 = p0.lerp(mid_a, 0.67)
+				var h2: Vector3 = p3.lerp(mid_b, 0.67)
+				return {"p0": p0, "p1": h1, "p2": h2, "p3": p3}
+			var s1: Vector3 = Vector3(points[1].x, points[1].y, points[1].z)
+			var s2: Vector3 = Vector3(points[2].x, points[2].y, points[2].z)
+			var sp1: Vector3 = p0.lerp(s1, 0.75)
+			var sp2: Vector3 = p3.lerp(s2, 0.75)
+			return {"p0": p0, "p1": sp1, "p2": sp2, "p3": p3}
+
+	return build_control_points(p0, p3, PlacementMode.STRAIGHT, 0.0)
+	
 # Offsets a sampled curve horizontally by `lateral_offset` meters along the 2D right normal.
 static func offset_curve_points(
 	p0: Vector3,

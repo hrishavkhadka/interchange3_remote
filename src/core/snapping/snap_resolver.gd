@@ -8,6 +8,13 @@ extends RefCounted
 #     "p0": Vector3, "p1": Vector3, "p2": Vector3, "p3": Vector3,
 #     "lanes": Array of {"index": int, "lateral_offset": float}
 #   }
+# Input dictionaries expected for candidates:
+# - nodes: Array of {"id": String, "pos": Vector3}
+# - segments: Array of {
+#     "id": String,
+#     "p0": Vector3, "p1": Vector3, "p2": Vector3, "p3": Vector3,
+#     "lanes": Array of {"index": int, "lateral_offset": float}
+#   }
 static func resolve(
 	raw_pos: Vector3,
 	config: SnapConfig,
@@ -100,7 +107,7 @@ static func resolve(
 		if best_seg_res != null:
 			return best_seg_res
 
-	# 4. ANGLE (when dragging from an anchor start point)
+	# 4. ANGLE (when dragging/aiming from an anchor start point)
 	if has_anchor_start and config.is_active(SnapResult.SnapType.ANGLE):
 		var dx: float = flat_raw.x - anchor_start.x
 		var dz: float = flat_raw.z - anchor_start.z
@@ -125,7 +132,7 @@ static func resolve(
 				ar.label = "ANGLE:%.0fdeg" % snapped_deg
 				return ar
 
-	# 5. GUIDELINES (align X or Z with existing nodes)
+	# 5. GUIDELINES (short local ±10m alignment line with existing nodes)
 	if config.is_active(SnapResult.SnapType.GUIDELINE):
 		var best_gx_dist: float = config.guideline_dist
 		var matched_x: float = NAN
@@ -152,12 +159,12 @@ static func resolve(
 			gr.snap_type = SnapResult.SnapType.GUIDELINE
 			gr.position = Vector3(gx, flat_raw.y, gz)
 			if not is_nan(matched_x):
-				gr.guide_start = Vector3(gx, flat_raw.y, gz - 25.0)
-				gr.guide_end = Vector3(gx, flat_raw.y, gz + 25.0)
+				gr.guide_start = Vector3(gx, flat_raw.y, gz - 10.0)
+				gr.guide_end = Vector3(gx, flat_raw.y, gz + 10.0)
 				gr.label = "GUIDE_X:%.1f" % gx
 			else:
-				gr.guide_start = Vector3(gx - 25.0, flat_raw.y, gz)
-				gr.guide_end = Vector3(gx + 25.0, flat_raw.y, gz)
+				gr.guide_start = Vector3(gx - 10.0, flat_raw.y, gz)
+				gr.guide_end = Vector3(gx + 10.0, flat_raw.y, gz)
 				gr.label = "GUIDE_Z:%.1f" % gz
 			return gr
 
