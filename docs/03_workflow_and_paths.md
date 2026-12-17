@@ -4,13 +4,22 @@
 - **Git Remote:** `https://github.com/hrishavkhadka/interchange3_remote.git`
 - **Primary Branch:** `main`
 - **Shell:** Windows PowerShell
+- **Engine:** Godot 4.8-stable (GDScript)
 
-## Preferences & Rules
-- Use **PowerShell-compatible commands** (`New-Item`, `git ...`, etc.).
-- Build **scenes (`.tscn`), node hierarchies, and project settings in the Godot Editor UI** whenever possible; write code in `.gd` files.
-- Keep `src/core/` free of heavy scene dependencies so geometry, road types, and placement logic stay easy to inspect, test, and share across chats.
+## Established Collaboration Rules
+1. **PowerShell Only:** All shell commands must work natively in Windows PowerShell (`Set-Location`, `New-Item -ItemType Directory -Force`, etc.).
+2. **Godot UI First:** Create `.tscn` scenes, node hierarchies, and project settings in the Godot Editor UI whenever cleaner than raw text.
+3. **Copy-Paste Code Delivery (No `.patch` Files):**
+   - Short files: output full file.
+   - Longer files: output **complete functions** (never partial snippets) with exact file path and placement instructions.
+4. **Strict Typing Always:** Never rely on untyped `:=` inference on Variant returns, dictionary lookups, or `round()`/`clamp()`.
+5. **Step-by-Step Visible Debugging:** Every feature includes both terminal `[TAG]` logs and 3D visual overlays so nothing is black-boxed.
+6. **Proactive Review:** Flag subpar architectural decisions or technical debt early.
 
-## Standard Step Workflow
-1. AI provides `.gd` files / doc updates / optional `.patch` + PowerShell & Godot UI steps.
-2. User saves files in `D:\interchange_versions\interchange3` and sets up/runs in Godot.
-3. User checks terminal output + 3D visual debug lines and reports what works or looks off.
+## Standard Commit Routine (PowerShell)
+```powershell
+Set-Location -Path "D:\interchange_versions\interchange3"
+git status
+git add .
+git commit -m "<type>: <concise description>"
+git push origin main

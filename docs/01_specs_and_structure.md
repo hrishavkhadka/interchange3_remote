@@ -1,25 +1,34 @@
 # Technical Specifications, Requirements & Project Structure — interchange3
 
 ## 1. Core Vision
-- Offline 3D road, junction, and interchange puzzle game (Poly Bridge level structure + Cities: Skylines 2 network/Move-It feel + Highways and Co. lane-drag & offset ergonomics).
-- Includes a level editor from early stages for building and testing puzzle challenges and reproducing edge cases.
+- Offline 3D road, junction, and interchange puzzle game combining **Poly Bridge** level challenges, **Cities: Skylines 2** road/junction/Move-It manipulation, and **Highways and Co.** tactile lane-dragging & offset ergonomics.
+- Built-in **Level Editor** used both for authoring puzzle levels and reproducing edge cases during development/debugging.
 
-## 2. Coordinate & Development Rules
-- **Phase 1–2 (2D-first):** Ground plane is `Y = 0.0`, horizontal plane is `(X, Z)`. Keep vertical elevation (`Y` offsets/grades/bridges) deferred until core curves, snapping, offset ports, junction polygons, and lane routing work cleanly on flat ground.
-- **Separation of Concerns:** `src/core/` holds pure data, math, graph, snapping, junction, routing, traffic, and level logic. `src/engine/` handles 3D meshes, cameras, input tools, Move-It gizmos, UI, and debug overlays.
+## 2. Coordinate & Engineering Rules
+- **Phase 1–4 (2D-First):** Ground plane is `Y = 0.0` (debug visuals at `Y = 0.05`), horizontal plane is `(X, Z)`. Vertical elevation (`Y`, grades, bridges) is deferred until flat topology, offset junctions, lane routing, and traffic work cleanly.
+- **Godot 4.8 Strict GDScript Typing:** Always write explicit types (`var x: float = ...`, `var hit: Dictionary = ...`) rather than untyped `:=` on function calls, dictionary `.get()`, or math builtins like `round()`.
+- **Core / Engine Split:** `src/core/` contains pure `RefCounted` math, graph, snapping, junction, routing, traffic, and level logic. `src/engine/` contains Godot `Node3D` scenes, camera, HUD trays, input tools, 3D mesh builders, and debug renderers.
 
-## 3. Key Feature Requirements
-1. **Road Types:** From 1-lane one-way (`F`, `B`) to wide multilane one-way or two-way, symmetric or asymmetric (e.g., `FFFFBBB`), plus irregular/custom sequences (`BF`, `FFBF`) and a custom road builder.
-2. **Snapping:** Modes for Node, Segment, Lane, Guidelines, Angle, plus an `All` toggle, resolved via an explicit priority hierarchy.
-3. **4-Point Bezier Curves:** Roads use cubic Bezier curves with 4 control points (`P0` start anchor, `P1` start handle, `P2` end handle, `P3` end anchor) and 3 build modes: Straight, Curve, and S-Curve.
-4. **Move-It Tool:** Manipulate node/anchor positions, `Y` height (when enabled), Bezier handle positions/magnitudes, and connection ports.
-5. **Offset Connections & Junctions:** Explicit `ConnectionPort` entities separate from `JunctionNode` center so roads can connect offset to junctions or merge along segments.
-6. **Lane Connectors & Traffic:** Custom default lane-connector generator + manual Lane Connector tool + custom vehicle movement algorithm.
-7. **Editing Tools:** Upgrade/downgrade road type, reverse/flip direction, demolish/bulldoze, and Undo/Redo.
+## 3. Feature Specifications
+1. **Road Types:** Arbitrary left-to-right lane sequences (`F` = Forward `p0->p3`, `B` = Backward `p3->p0`), supporting 1-lane one-way (`F`), symmetric/asymmetric multilane (`FFFFBBB`), irregular patterns (`BF`, `FFBF`), and custom `Array[LaneDef]` building.
+2. **4-Point Cubic Bezier Placement:** Three progressive multi-click modes:
+   - `STRAIGHT` (2 clicks: Start -> End)
+   - `CURVE` (3 clicks: Start -> Bend -> End; straight preview before click 2)
+   - `S_CURVE` (4 clicks: Start -> Bend1 -> Bend2 -> End; straight preview before click 2, simple curve before click 3, S-curve before click 4)
+   - Right-click steps back one point on curves/S-curves (cancels when 1 point remains or in Straight mode).
+3. **Local-Relative Snapping Hierarchy:** Strict priority `NODE > LANE > SEGMENT > ANGLE+GUIDELINE > ANGLE / GUIDELINE > FREE`, with `All` toggle plus individual toggles in a minimizable HUD tray. Zero global-axis fallback; snapping is strictly relative to nearby road geometry, the first-point guideline (for click 2 only), or previous draft leg (for clicks 3 & 4). Angle and guideline snapping coexist via 2D ray-ray intersection.
+4. **Offset Connections & Junctions:** Decoupled `JunctionNode`, `ConnectionPort` (explicit lateral offset & tangent), and `RoadSegment` so offset intersections, lane drops, and highway ramps share one unified model.
+5. **Editing & Manipulation Tools:** Edge lane-dragging (opposite-edge locked), Move-It (nodes, Bezier handles/magnitudes, ports, and later `Y` height), Lane Connector tool, Upgrade/Downgrade, Reverse/Flip, Bulldoze, and Snapshot Undo/Redo.
+6. **Custom Human Algorithms:** Modular hooks for the user's custom default lane-connector algorithm and individual vehicle movement/behavior algorithm.
 
-## 4. Folder Layout
-- `docs/`: Project specs, architecture, workflow, debug notes, algorithm notes.
-- `src/core/`: Pure logic modules (`math`, `roads`, `snapping`, `junctions`, `routing`, `traffic`, `levels`).
-- `src/engine/`: Godot scene scripts, tools, debug drawers, level editor.
-- `src/tests/`: Verification scripts/scenes.
-- `patches/`: Saved `.patch` diffs when needed.
+## 4. Repository Layout
+- `docs/`: Single-source-of-truth specs, architecture, workflow, debug playbook, and decision/algorithm log.
+- `src/core/math/`: `bezier4.gd`, `bezier_placement.gd` (planned: `arc_length_lut.gd`, `geom2d.gd`).
+- `src/core/roads/`: `lane_def.gd`, `road_type.gd` (planned: `road_segment.gd`, `road_graph.gd`).
+- `src/core/snapping/`: `snap_result.gd`, `snap_config.gd`, `snap_resolver.gd`.
+- `src/core/junctions/`: Planned (`connection_port.gd`, `junction_node.gd`, `junction_solver.gd`).
+- `src/core/routing/`: Planned (default lane-connector interface + manual overrides).
+- `src/core/traffic/`: Planned (vehicle agent controller, spawners, sinks).
+- `src/core/levels/`: Planned (level schema, budget/flow goals, win/fail evaluator).
+- `src/engine/`: `debug/` (`orbit_camera.gd`, sandboxes), `tools/`, `editor/`.
+- `src/tests/`: Automated/scripted verification tests.
