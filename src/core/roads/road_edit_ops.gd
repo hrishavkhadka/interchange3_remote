@@ -71,7 +71,6 @@ static func drag_edge_lanes(
 	seg.p3 += right_end * shift_mag
 	seg.rebuild_lut()
 
-	# Keep attached port offsets & node anchors synced with their moved endpoints.
 	for pair in [[seg.start_port_id, seg.p0], [seg.end_port_id, seg.p3]]:
 		var pid: String = str(pair[0])
 		var end_pt: Vector3 = pair[1]
@@ -79,11 +78,23 @@ static func drag_edge_lanes(
 		if port != null:
 			port.world_pos = end_pt
 			var node: JunctionNode = graph.nodes.get(port.node_id)
-			if node != null and node.port_ids.size() == 1:
-				node.anchor_pos = end_pt
+			if node != null:
+				if node.port_ids.size() == 1:
+					node.anchor_pos = end_pt
+					port.offset_mode = ConnectionPort.OffsetMode.CENTER
+					port.local_offset_xz = Vector2.ZERO
+				else:
+					var off: Vector2 = Geom2D.xz(end_pt) - Geom2D.xz(node.anchor_pos)
+					if off.length() > 0.05:
+						port.offset_mode = ConnectionPort.OffsetMode.FREE_LOCAL
+						port.local_offset_xz = off
+					else:
+						port.offset_mode = ConnectionPort.OffsetMode.CENTER
+						port.local_offset_xz = Vector2.ZERO
 				graph.mark_junction_dirty(node.id)
 
 	graph.mark_segment_dirty(seg_id)
+	graph.solve_dirty_junctions()
 	return {"ok": true, "reason": "ok", "actual_delta": actual_delta}
 
 static func upgrade_road_type(graph: RoadGraph, seg_id: String, new_pattern: String, lane_width: float = 3.5) -> bool:
@@ -96,25 +107,66 @@ static func upgrade_road_type(graph: RoadGraph, seg_id: String, new_pattern: Str
 		var port: ConnectionPort = graph.ports.get(pid)
 		if port != null and not port.node_id.is_empty():
 			graph.mark_junction_dirty(port.node_id)
+	graph.solve_dirty_junctions()
 	return true
 
 static func reverse_road_direction(graph: RoadGraph, seg_id: String) -> bool:
 	var seg: RoadSegment = graph.segments.get(seg_id)
-	if seg == null or seg.road_type == null:
+	if seg == null or seg.road_type == null or seg.road_type.lanes.is_empty():
 		return false
-	var flipped: Array[LaneDef] = []
-	for i in range(seg.road_type.lanes.size() - 1, -1, -1):
-		var src: LaneDef = seg.road_type.lanes[i]
-		var nl := LaneDef.new()
-		nl.width = src.width
-		nl.direction = LaneDef.Direction.BACKWARD if src.direction == LaneDef.Direction.FORWARD else LaneDef.Direction.FORWARD
-		flipped.append(nl)
-	seg.road_type = RoadType.from_lanes(seg.road_type.id, flipped)
+
+	var old_lanes: Array[LaneDef] = seg.road_type.lanes
+	var old_pat: String = ""
+	for l in old_lanes:
+		old_pat += "F" if l.direction == LaneDef.Direction.FORWARD else "B"
+
+	# Mirror lane order + invert F <-> B (standard road reversal for asymmetric / one-way roads)
+	var mirrored_pat: String = ""
+	var mirrored_widths: Array[float] = []
+	for i in range(old_lanes.size() - 1, -1, -1):
+		var src: LaneDef = old_lanes[i]
+		mirrored_pat += "B" if src.direction == LaneDef.Direction.FORWARD else "F"
+		mirrored_widths.append(src.width)
+
+	var final_pat: String = mirrored_pat
+	var final_widths: Array[float] = mirrored_widths
+
+	# Symmetric two-way roads (e.g. BF, BBFF) mirror onto themselves; invert in-place instead
+	if final_pat == old_pat:
+		final_pat = ""
+		final_widths = []
+		for src in old_lanes:
+			final_pat += "B" if src.direction == LaneDef.Direction.FORWARD else "F"
+			final_widths.append(src.width)
+
+	var base_w: float = final_widths[0] if not final_widths.is_empty() else 3.5
+	var new_rt: RoadType = RoadType.from_pattern(final_pat, base_w)
+
+	# Preserve any non-uniform lane widths while recomputing offsets cleanly
+	var has_custom_widths: bool = false
+	for w in final_widths:
+		if absf(w - base_w) > 0.001:
+			has_custom_widths = true
+			break
+	if has_custom_widths and new_rt.lanes.size() == final_widths.size():
+		var total_w: float = 0.0
+		for i in range(final_widths.size()):
+			new_rt.lanes[i].width = final_widths[i]
+			total_w += final_widths[i]
+		new_rt.total_width = total_w
+		var cursor: float = -total_w * 0.5
+		for i in range(new_rt.lanes.size()):
+			var lw: float = new_rt.lanes[i].width
+			new_rt.lanes[i].lateral_offset = cursor + lw * 0.5
+			cursor += lw
+
+	seg.road_type = new_rt
 	graph.mark_segment_dirty(seg_id)
 	for pid in [seg.start_port_id, seg.end_port_id]:
 		var port: ConnectionPort = graph.ports.get(pid)
 		if port != null and not port.node_id.is_empty():
 			graph.mark_junction_dirty(port.node_id)
+	graph.solve_dirty_junctions()
 	return true
 
 static func demolish_segment(graph: RoadGraph, seg_id: String) -> bool:

@@ -74,3 +74,48 @@ static func clean_polygon(poly: PackedVector2Array, min_dist: float = 0.02) -> P
 	while out.size() >= 2 and out[0].distance_to(out[out.size() - 1]) < min_dist:
 		out.remove_at(out.size() - 1)
 	return out
+
+static func point_to_polygon_edge_distance(pt: Vector2, poly: PackedVector2Array) -> float:
+	var n: int = poly.size()
+	if n < 2:
+		return INF
+	var best: float = INF
+	for i in range(n):
+		var d: float = point_to_segment_distance(pt, poly[i], poly[(i + 1) % n])
+		if d < best:
+			best = d
+	return best
+
+static func has_self_intersection(poly: PackedVector2Array) -> bool:
+	var n: int = poly.size()
+	if n < 4:
+		return false
+	for i in range(n):
+		var a1: Vector2 = poly[i]
+		var a2: Vector2 = poly[(i + 1) % n]
+		for j in range(i + 2, n):
+			if i == 0 and j == n - 1:
+				continue
+			var b1: Vector2 = poly[j]
+			var b2: Vector2 = poly[(j + 1) % n]
+			var ix: Dictionary = segments_intersect(a1, a2, b1, b2)
+			if bool(ix.get("hit", false)):
+				var u: float = float(ix.get("u", 0.0))
+				var v: float = float(ix.get("v", 0.0))
+				if u > 0.001 and u < 0.999 and v > 0.001 and v < 0.999:
+					return true
+	return false
+
+static func line_line_intersect(p1: Vector2, d1: Vector2, p2: Vector2, d2: Vector2) -> Dictionary:
+	var denom: float = d1.cross(d2)
+	if absf(denom) < 0.00001:
+		return {"hit": false, "u": 0.0, "v": 0.0, "point": Vector2.ZERO}
+	var diff: Vector2 = p2 - p1
+	var u: float = diff.cross(d2) / denom
+	var v: float = diff.cross(d1) / denom
+	return {
+		"hit": true,
+		"u": u,
+		"v": v,
+		"point": p1 + d1 * u
+	}

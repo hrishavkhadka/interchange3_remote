@@ -127,3 +127,32 @@ static func offset_curve_points(
 		out[i] = center_pts[i] + right_xz * lateral_offset
 
 	return out
+
+static func offset_curve_points_range(
+	p0: Vector3,
+	p1: Vector3,
+	p2: Vector3,
+	p3: Vector3,
+	lateral_offset: float,
+	t_start: float,
+	t_end: float,
+	segments: int = 24
+) -> PackedVector3Array:
+	var count: int = maxi(segments, 1)
+	var a: float = clampf(t_start, 0.0, 1.0)
+	var b: float = clampf(t_end, a, 1.0)
+	var pts := PackedVector3Array()
+	pts.resize(count + 1)
+	for i in range(count + 1):
+		var frac: float = float(i) / float(count)
+		var t: float = lerpf(a, b, frac)
+		var base_pt: Vector3 = Bezier4.eval_point(p0, p1, p2, p3, t)
+		var tan: Vector3 = Bezier4.eval_unit_tangent(p0, p1, p2, p3, t)
+		var flat_tan: Vector3 = Vector3(tan.x, 0.0, tan.z)
+		if flat_tan.length_squared() < 0.000001:
+			flat_tan = Vector3(1.0, 0.0, 0.0)
+		else:
+			flat_tan = flat_tan.normalized()
+		var right_vec: Vector3 = flat_tan.cross(Vector3.UP).normalized()
+		pts[i] = base_pt + right_vec * lateral_offset
+	return pts

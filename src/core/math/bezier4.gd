@@ -33,3 +33,23 @@ static func sample_points(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, se
 		var t: float = float(i) / float(count)
 		pts[i] = eval_point(p0, p1, p2, p3, t)
 	return pts
+
+static func sample_points_range(
+	p0: Vector3,
+	p1: Vector3,
+	p2: Vector3,
+	p3: Vector3,
+	t_start: float,
+	t_end: float,
+	segments: int = 24
+) -> PackedVector3Array:
+	var count: int = maxi(segments, 1)
+	var a: float = clampf(t_start, 0.0, 1.0)
+	var b: float = clampf(t_end, a, 1.0)
+	var pts := PackedVector3Array()
+	pts.resize(count + 1)
+	for i in range(count + 1):
+		var frac: float = float(i) / float(count)
+		var t: float = lerpf(a, b, frac)
+		pts[i] = eval_point(p0, p1, p2, p3, t)
+	return pts

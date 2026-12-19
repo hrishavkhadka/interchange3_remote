@@ -82,8 +82,14 @@ func add_segment_between_nodes(
 	start_port.node_id = start_node_id
 	start_port.segment_id = seg_id
 	start_port.is_start = true
-	start_port.offset_mode = ConnectionPort.OffsetMode.CENTER
 	start_port.world_pos = p0
+	var start_off: Vector2 = Geom2D.xz(p0) - Geom2D.xz(start_node.anchor_pos)
+	if start_off.length() > 0.05:
+		start_port.offset_mode = ConnectionPort.OffsetMode.FREE_LOCAL
+		start_port.local_offset_xz = start_off
+	else:
+		start_port.offset_mode = ConnectionPort.OffsetMode.CENTER
+		start_port.local_offset_xz = Vector2.ZERO
 	ports[start_port_id] = start_port
 	start_node.port_ids.append(start_port_id)
 
@@ -94,8 +100,14 @@ func add_segment_between_nodes(
 	end_port.node_id = end_node_id
 	end_port.segment_id = seg_id
 	end_port.is_start = false
-	end_port.offset_mode = ConnectionPort.OffsetMode.CENTER
 	end_port.world_pos = p3
+	var end_off: Vector2 = Geom2D.xz(p3) - Geom2D.xz(end_node.anchor_pos)
+	if end_off.length() > 0.05:
+		end_port.offset_mode = ConnectionPort.OffsetMode.FREE_LOCAL
+		end_port.local_offset_xz = end_off
+	else:
+		end_port.offset_mode = ConnectionPort.OffsetMode.CENTER
+		end_port.local_offset_xz = Vector2.ZERO
 	ports[end_port_id] = end_port
 	end_node.port_ids.append(end_port_id)
 
@@ -116,6 +128,7 @@ func add_segment_between_nodes(
 	mark_segment_dirty(seg_id)
 	mark_junction_dirty(start_node_id)
 	mark_junction_dirty(end_node_id)
+	solve_dirty_junctions()
 	return seg
 
 func _refresh_node_kind(node_id: String) -> void:
@@ -199,35 +212,6 @@ func to_snapshot() -> Dictionary:
 		"next_seg_num": _next_seg_num
 	}
 
-func from_snapshot(snap: Dictionary) -> void:
-	clear()
-	var raw_nodes: Array = snap.get("nodes", [])
-	for n_item in raw_nodes:
-		var n_dict: Dictionary = n_item
-		var n: JunctionNode = JunctionNode.from_dict(n_dict)
-		nodes[n.id] = n
-
-	var raw_ports: Array = snap.get("ports", [])
-	for p_item in raw_ports:
-		var p_dict: Dictionary = p_item
-		var p: ConnectionPort = ConnectionPort.from_dict(p_dict)
-		ports[p.id] = p
-
-	var raw_segs: Array = snap.get("segments", [])
-	for s_item in raw_segs:
-		var s_dict: Dictionary = s_item
-		var s: RoadSegment = RoadSegment.from_dict(s_dict)
-		segments[s.id] = s
-		mark_segment_dirty(s.id)
-
-	_next_node_num = int(snap.get("next_node_num", nodes.size() + 1))
-	_next_port_num = int(snap.get("next_port_num", ports.size() + 1))
-	_next_seg_num = int(snap.get("next_seg_num", segments.size() + 1))
-
-	for n_id_item in nodes.keys():
-		var nid: String = str(n_id_item)
-		_refresh_node_kind(nid)
-		mark_junction_dirty(nid)
 
 func debug_summary() -> String:
 	var total_len: float = 0.0
@@ -289,4 +273,53 @@ func remove_segment(seg_id: String) -> bool:
 		else:
 			_refresh_node_kind(nid)
 
+	solve_dirty_junctions()
 	return true
+
+func solve_dirty_junctions() -> void:
+	var ids_to_solve: Array[String] = []
+	for nid_item in dirty_junctions.keys():
+		ids_to_solve.append(str(nid_item))
+	for nid in ids_to_solve:
+		var node: JunctionNode = nodes.get(nid)
+		if node != null:
+			JunctionSolver.solve_junction(node, self)
+	clear_dirty()
+
+func solve_all_junctions() -> void:
+	for n_item in nodes.values():
+		var node: JunctionNode = n_item
+		JunctionSolver.solve_junction(node, self)
+	clear_dirty()
+
+func from_snapshot(snap: Dictionary) -> void:
+	clear()
+	var raw_nodes: Array = snap.get("nodes", [])
+	for n_item in raw_nodes:
+		var n_dict: Dictionary = n_item
+		var n: JunctionNode = JunctionNode.from_dict(n_dict)
+		nodes[n.id] = n
+
+	var raw_ports: Array = snap.get("ports", [])
+	for p_item in raw_ports:
+		var p_dict: Dictionary = p_item
+		var p: ConnectionPort = ConnectionPort.from_dict(p_dict)
+		ports[p.id] = p
+
+	var raw_segs: Array = snap.get("segments", [])
+	for s_item in raw_segs:
+		var s_dict: Dictionary = s_item
+		var s: RoadSegment = RoadSegment.from_dict(s_dict)
+		segments[s.id] = s
+		mark_segment_dirty(s.id)
+
+	_next_node_num = int(snap.get("next_node_num", nodes.size() + 1))
+	_next_port_num = int(snap.get("next_port_num", ports.size() + 1))
+	_next_seg_num = int(snap.get("next_seg_num", segments.size() + 1))
+
+	for n_id_item in nodes.keys():
+		var nid: String = str(n_id_item)
+		_refresh_node_kind(nid)
+		mark_junction_dirty(nid)
+
+	solve_all_junctions()
