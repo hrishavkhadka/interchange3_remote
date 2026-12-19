@@ -119,6 +119,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				if _draft_points.is_empty():
 					_first_point_guided = false
 					_draft_start_snap = null
+				_invalidate_preview_cache()
 				_sync_tool_buttons()
 				print("[UNDO] Removed draft point. Remaining: ", _draft_points.size())
 				_rebuild_visuals()
@@ -159,6 +160,7 @@ func _unhandled_input(event: InputEvent) -> void:
 					_draft_points.clear()
 					_first_point_guided = false
 					_draft_start_snap = null
+					_invalidate_preview_cache()
 					_sync_tool_buttons()
 					print("[MODE] STRAIGHT (2 clicks: Start -> End)")
 					_rebuild_visuals()
@@ -167,6 +169,7 @@ func _unhandled_input(event: InputEvent) -> void:
 					_draft_points.clear()
 					_first_point_guided = false
 					_draft_start_snap = null
+					_invalidate_preview_cache()
 					_sync_tool_buttons()
 					print("[MODE] CURVE (3 clicks: Start -> Bend -> End)")
 					_rebuild_visuals()
@@ -175,6 +178,7 @@ func _unhandled_input(event: InputEvent) -> void:
 					_draft_points.clear()
 					_first_point_guided = false
 					_draft_start_snap = null
+					_invalidate_preview_cache()
 					_sync_tool_buttons()
 					print("[MODE] S_CURVE (4 clicks: Start -> Bend1 -> Bend2 -> End)")
 					_rebuild_visuals()
@@ -222,9 +226,12 @@ func _unhandled_input(event: InputEvent) -> void:
 				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
 				if _active_tool == ActiveTool.BUILD:
 					if b_event.double_click:
+						print("[BUILD CLICK] Ignored OS double_click")
 						return
 					var now_ms: int = Time.get_ticks_msec()
-					if now_ms - _last_build_click_ms < 160:
+					var dt_ms: int = now_ms - _last_build_click_ms
+					if dt_ms < 250:
+						print("[BUILD CLICK] Ignored rapid click dt_ms=", dt_ms)
 						return
 					_last_build_click_ms = now_ms
 
@@ -239,6 +246,7 @@ func _unhandled_input(event: InputEvent) -> void:
 						has_prev, prev_pt, has_prev_dir, prev_dir,
 						use_guide1, _first_point_guide_dir
 					)
+					print("[BUILD CLICK] dt_ms=", dt_ms, " mode=", int(placement_mode), " draft_before=", _draft_points.size(), " snap=", _current_snap.label, " pos=", _current_snap.position)
 					_handle_left_click(_current_snap.position)
 				else:
 					_handle_tool_left_click(hit_pos)
@@ -280,189 +288,8 @@ func _unhandled_input(event: InputEvent) -> void:
 						_first_point_guided = false
 						_draft_start_snap = null
 					print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
+				_invalidate_preview_cache()
 				_sync_tool_buttons()
-				_rebuild_visuals()
-
-	if event is InputEventMouseMotion:
-		var m_event: InputEventMouseMotion = event
-		var hit: Dictionary = _raycast_ground(m_event.position)
-		if bool(hit.get("valid", false)):
-			var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-			if _active_tool == ActiveTool.BUILD:
-				var count: int = _draft_points.size()
-				var has_prev: bool = count > 0
-				var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
-				var has_prev_dir: bool = count >= 2
-				var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
-				var use_guide1: bool = (count == 1) and _first_point_guided
-				_current_snap = SnapResolver.resolve(
-					hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
-					has_prev, prev_pt, has_prev_dir, prev_dir,
-					use_guide1, _first_point_guide_dir
-				)
-				if _current_snap.label != _last_logged_snap:
-					_last_logged_snap = _current_snap.label
-					print("[SNAP] ", _current_snap.label, " @ ", _current_snap.position)
-			elif _active_tool == ActiveTool.LANE_DRAG:
-				if _dragging_edge:
-					_update_edge_drag_preview(hit_pos)
-				else:
-					_hover_edge = _pick_nearest_edge(hit_pos, 2.8)
-					_hover_seg_id = str(_hover_edge.get("seg_id", ""))
-			else:
-				var picked: Dictionary = _pick_nearest_segment(hit_pos)
-				_hover_seg_id = str(picked.get("seg_id", ""))
-			_rebuild_visuals()
-
-	elif event is InputEventMouseButton:
-		var b_event: InputEventMouseButton = event
-		if b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
-			var hit: Dictionary = _raycast_ground(b_event.position)
-			if bool(hit.get("valid", false)):
-				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-				if _active_tool == ActiveTool.BUILD:
-					var count: int = _draft_points.size()
-					var has_prev: bool = count > 0
-					var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
-					var has_prev_dir: bool = count >= 2
-					var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
-					var use_guide1: bool = (count == 1) and _first_point_guided
-					_current_snap = SnapResolver.resolve(
-						hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
-						has_prev, prev_pt, has_prev_dir, prev_dir,
-						use_guide1, _first_point_guide_dir
-					)
-					_handle_left_click(_current_snap.position)
-				else:
-					_handle_tool_left_click(hit_pos)
-				_rebuild_visuals()
-
-		elif not b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
-			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-				if _drag_preview_delta != 0:
-					_graph.push_undo_snapshot()
-					var res: Dictionary = RoadEditOps.drag_edge_lanes(
-						_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
-					)
-					var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
-					var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
-					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
-						" actual_delta=", int(res.get("actual_delta", 0)),
-						" pattern=", new_pat, " | ", _graph.debug_summary())
-				else:
-					print("[LANE DRAG] No lane change (delta=0)")
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				_rebuild_visuals()
-
-		elif b_event.pressed and b_event.button_index == MOUSE_BUTTON_RIGHT:
-			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				print("[LANE DRAG] Cancelled")
-				_rebuild_visuals()
-			elif _active_tool == ActiveTool.BUILD and _draft_points.size() > 0:
-				if _draft_points.size() == 1 or placement_mode == BezierPlacement.PlacementMode.STRAIGHT:
-					_draft_points.clear()
-					_first_point_guided = false
-					_draft_start_snap = null
-					print("[BUILD] Cancelled active placement")
-				else:
-					_draft_points.pop_back()
-					if _draft_points.is_empty():
-						_first_point_guided = false
-						_draft_start_snap = null
-					print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
-				_rebuild_visuals()
-
-	if event is InputEventMouseMotion:
-		var m_event: InputEventMouseMotion = event
-		var hit: Dictionary = _raycast_ground(m_event.position)
-		if bool(hit.get("valid", false)):
-			var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-			if _active_tool == ActiveTool.BUILD:
-				var count: int = _draft_points.size()
-				var has_prev: bool = count > 0
-				var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
-				var has_prev_dir: bool = count >= 2
-				var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
-				var use_guide1: bool = (count == 1) and _first_point_guided
-				_current_snap = SnapResolver.resolve(
-					hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
-					has_prev, prev_pt, has_prev_dir, prev_dir,
-					use_guide1, _first_point_guide_dir
-				)
-				if _current_snap.label != _last_logged_snap:
-					_last_logged_snap = _current_snap.label
-					print("[SNAP] ", _current_snap.label, " @ ", _current_snap.position)
-			elif _active_tool == ActiveTool.LANE_DRAG:
-				if _dragging_edge:
-					_update_edge_drag_preview(hit_pos)
-				else:
-					_hover_edge = _pick_nearest_edge(hit_pos, 2.8)
-					_hover_seg_id = str(_hover_edge.get("seg_id", ""))
-			else:
-				var picked: Dictionary = _pick_nearest_segment(hit_pos)
-				_hover_seg_id = str(picked.get("seg_id", ""))
-			_rebuild_visuals()
-
-	elif event is InputEventMouseButton:
-		var b_event: InputEventMouseButton = event
-		if b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
-			var hit: Dictionary = _raycast_ground(b_event.position)
-			if bool(hit.get("valid", false)):
-				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-				if _active_tool == ActiveTool.BUILD:
-					var count: int = _draft_points.size()
-					var has_prev: bool = count > 0
-					var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
-					var has_prev_dir: bool = count >= 2
-					var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
-					var use_guide1: bool = (count == 1) and _first_point_guided
-					_current_snap = SnapResolver.resolve(
-						hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
-						has_prev, prev_pt, has_prev_dir, prev_dir,
-						use_guide1, _first_point_guide_dir
-					)
-					_handle_left_click(_current_snap.position)
-				else:
-					_handle_tool_left_click(hit_pos)
-				_rebuild_visuals()
-
-		elif not b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
-			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-				if _drag_preview_delta != 0:
-					_graph.push_undo_snapshot()
-					var res: Dictionary = RoadEditOps.drag_edge_lanes(
-						_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
-					)
-					var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
-					var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
-					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
-						" actual_delta=", int(res.get("actual_delta", 0)),
-						" pattern=", new_pat, " | ", _graph.debug_summary())
-				else:
-					print("[LANE DRAG] No lane change (delta=0)")
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				_rebuild_visuals()
-
-		elif b_event.pressed and b_event.button_index == MOUSE_BUTTON_RIGHT:
-			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				print("[LANE DRAG] Cancelled")
-				_rebuild_visuals()
-			elif _active_tool == ActiveTool.BUILD and _draft_points.size() > 0:
-				if _draft_points.size() == 1 or placement_mode == BezierPlacement.PlacementMode.STRAIGHT:
-					_draft_points.clear()
-					_first_point_guided = false
-					print("[BUILD] Cancelled active placement")
-				else:
-					_draft_points.pop_back()
-					if _draft_points.is_empty():
-						_first_point_guided = false
-					print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
 				_rebuild_visuals()
 			
 func _required_clicks_for_mode() -> int:
@@ -696,6 +523,8 @@ func _set_active_tool(tool: ActiveTool) -> void:
 	_active_tool = tool
 	_draft_points.clear()
 	_first_point_guided = false
+	_draft_start_snap = null
+	_invalidate_preview_cache()
 	_dragging_edge = false
 	_drag_preview_delta = 0
 	_hover_seg_id = ""
@@ -1161,8 +990,8 @@ func _handle_left_click(pt: Vector3) -> void:
 	var clean_pt: Vector3 = Vector3(pt.x, 0.05, pt.z)
 	if _draft_points.size() > 0:
 		var prev: Vector3 = _draft_points[_draft_points.size() - 1]
-		if prev.distance_to(clean_pt) < 1.0:
-			print("[WARN] Point too close to previous point (<1.0m), ignored")
+		if prev.distance_to(clean_pt) < 1.5:
+			print("[WARN] Point too close to previous point (<1.5m), ignored")
 			return
 
 	if _draft_points.is_empty():
@@ -1194,8 +1023,8 @@ func _handle_left_click(pt: Vector3) -> void:
 
 	var start_pos: Vector3 = _draft_points[0]
 	var end_pos: Vector3 = _draft_points[_draft_points.size() - 1]
-	if start_pos.distance_to(end_pos) < 1.0:
-		print("[WARN] Segment too short (<1.0m), ignored")
+	if start_pos.distance_to(end_pos) < 1.5:
+		print("[WARN] Segment too short (<1.5m), ignored")
 		_draft_points.clear()
 		_first_point_guided = false
 		_draft_start_snap = null
@@ -1230,6 +1059,7 @@ func _handle_left_click(pt: Vector3) -> void:
 	var p1: Vector3 = ctrl.get("p1", final_pts[0])
 	var p2: Vector3 = ctrl.get("p2", final_pts[final_pts.size() - 1])
 	var p3: Vector3 = ctrl.get("p3", final_pts[final_pts.size() - 1])
+	print("[BUILD COMMIT] mode=", int(placement_mode), " clicks=", final_pts, " -> p0=", p0, " p1=", p1, " p2=", p2, " p3=", p3)
 
 	var seg: RoadSegment = _graph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
 	if seg != null:

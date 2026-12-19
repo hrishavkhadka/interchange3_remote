@@ -1,11 +1,13 @@
 class_name JunctionSolver
 extends RefCounted
 
-const MAX_CUTBACK_METERS: float = 28.0
-const MAX_SEGMENT_CUT_RATIO: float = 0.45
+const MAX_CUTBACK_METERS: float = 44.0
+const MAX_SHARED_SEGMENT_CUT_RATIO: float = 0.48
+const MIN_REMAINING_SEGMENT_BODY: float = 3.0
 const ACUTE_GAP_DEG: float = 24.0
 const OPPOSING_MIN_DEG: float = 158.0
-const REFLEX_OUTER_DEG: float = 175.0
+const COLLINEAR_MIN_DEG: float = 165.0
+const COLLINEAR_MAX_DEG: float = 195.0
 const CONTINUATION_MIN_DEG: float = 170.0
 const PARALLEL_TIE_DEG: float = 8.0
 
@@ -114,7 +116,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	# Step 1: Sort ports clockwise by outward heading (with parallel lateral tie-breaker)
 	leg_entries.sort_custom(Callable(JunctionSolver, "_sort_legs_cw"))
 
-	# Step 2: Initialize cutback bounds per leg
+	# Step 2: Initialize far-end-aware cutback bounds per leg
 	var cutbacks: PackedFloat32Array = PackedFloat32Array()
 	cutbacks.resize(n_legs)
 	var max_cutbacks: PackedFloat32Array = PackedFloat32Array()
@@ -122,13 +124,14 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 
 	for i in range(n_legs):
 		var seg_i: RoadSegment = leg_entries[i]["seg"]
-		max_cutbacks[i] = minf(MAX_CUTBACK_METERS, seg_i.get_length() * MAX_SEGMENT_CUT_RATIO)
+		var port_i: ConnectionPort = leg_entries[i]["port"]
+		max_cutbacks[i] = _compute_leg_max_cutback(seg_i, port_i, graph)
 		cutbacks[i] = minf(1.0, max_cutbacks[i])
 
 	var acute_rad: float = deg_to_rad(ACUTE_GAP_DEG)
 	var opposing_rad: float = deg_to_rad(OPPOSING_MIN_DEG)
 
-	# Step 2A: ALL-PAIRS traffic-compatible & parallel-taper cutbacks (fixes Junction A & B!)
+	# Step 2A: All-pairs traffic-compatible & parallel-taper cutbacks
 	for i in range(n_legs):
 		for j in range(i + 1, n_legs):
 			var a: Dictionary = leg_entries[i]
@@ -139,16 +142,14 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 			var compatible: bool = _legs_have_compatible_flow(a, b)
 
 			if ang_ij >= opposing_rad:
-				# Opposing parallel/collinear legs (Junction B splits/merges & 2-leg width transitions)
 				if compatible:
 					var lat_shift: float = _max_compatible_lateral_shift(a, b)
 					var half_diff: float = absf(float(a["half_w"]) - float(b["half_w"]))
 					var effective_shift: float = maxf(lat_shift, half_diff)
 					if effective_shift > 0.25 or n_legs == 2:
-						var req_total: float = clampf(maxf(4.0, 1.45 * effective_shift), 4.0, 20.0)
+						var req_total: float = clampf(maxf(4.0, 1.45 * effective_shift), 4.0, 22.0)
 						var share_a: float = minf(req_total * 0.5, max_cutbacks[i])
 						var share_b: float = minf(req_total * 0.5, max_cutbacks[j])
-						# If one leg is short, transfer remaining taper length to the opposing leg
 						var deficit_a: float = req_total * 0.5 - share_a
 						var deficit_b: float = req_total * 0.5 - share_b
 						share_b = minf(share_b + deficit_a, max_cutbacks[j])
@@ -156,7 +157,6 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 						cutbacks[i] = maxf(cutbacks[i], share_a)
 						cutbacks[j] = maxf(cutbacks[j], share_b)
 			elif ang_ij <= acute_rad:
-				# Same-direction parallel/acute fork: physical gore separation only, no fake turn curve
 				var seg_a: RoadSegment = a["seg"]
 				var seg_b: RoadSegment = b["seg"]
 				var port_a: ConnectionPort = a["port"]
@@ -169,18 +169,16 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 					cutbacks[i] = maxf(cutbacks[i], gore_dist)
 					cutbacks[j] = maxf(cutbacks[j], gore_dist)
 			else:
-				# Angled pair: check compatible lane-to-lane line intersections (all pairs, offset-safe!)
 				if compatible:
-					var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + 10.0, 22.0)
-					var pair_cap: float = minf(MAX_CUTBACK_METERS, minf(max_cutbacks[i], max_cutbacks[j]) + 6.0)
+					var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + 14.0, 28.0)
 					var lane_setback: float = clampf(2.2 * sin(ang_ij * 0.5), 1.5, 3.0)
 					var req_pair: Vector2 = _compatible_lane_intersection_cutbacks(a, b, max_reach, lane_setback)
 					if req_pair.x > 0.0:
-						cutbacks[i] = maxf(cutbacks[i], minf(req_pair.x, pair_cap))
+						cutbacks[i] = maxf(cutbacks[i], minf(req_pair.x, max_cutbacks[i]))
 					if req_pair.y > 0.0:
-						cutbacks[j] = maxf(cutbacks[j], minf(req_pair.y, pair_cap))
+						cutbacks[j] = maxf(cutbacks[j], minf(req_pair.y, max_cutbacks[j]))
 
-	# Step 2B: Adjacent clockwise curb-line intersections (catches offset apexes like Point E!)
+	# Step 2B: Adjacent clockwise curb-line intersections
 	var pair_meta: Array[Dictionary] = []
 	for i in range(n_legs):
 		var j: int = (i + 1) % n_legs
@@ -200,27 +198,23 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		var compatible: bool = _legs_have_compatible_flow(a, b)
 		var ctype: String = "DIRECT_SPAN"
 
-		if gap >= deg_to_rad(REFLEX_OUTER_DEG):
+		if gap >= deg_to_rad(COLLINEAR_MAX_DEG):
+			ctype = "OUTER_BEND"
+		elif gap >= deg_to_rad(COLLINEAR_MIN_DEG):
 			ctype = "OUTER_SPAN"
 		elif gap <= acute_rad:
 			ctype = "GORE_SEAM"
 		else:
-			# Infinite line-line intersection catches offset corners where one side is behind its port (u>0, v<0)
 			var ix: Dictionary = Geom2D.line_line_intersect(r0_a, out_a, l0_b, out_b)
 			if bool(ix.get("hit", false)):
 				var u: float = float(ix.get("u", -999.0))
 				var v: float = float(ix.get("v", -999.0))
-				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + 10.0, 22.0)
-				var fillet_r: float = clampf(2.6 * sin(gap * 0.5), 1.3, 3.6) if compatible else 0.6
-				var sym_cap: float = MAX_CUTBACK_METERS
-				# For sharp acute bends (like C1/C2), keep both legs balanced to the shorter leg's budget
-				if gap < deg_to_rad(65.0):
-					sym_cap = minf(max_cutbacks[i], max_cutbacks[j]) + 2.5
-
-				if u > 0.0 and u <= MAX_CUTBACK_METERS and v > -max_reach and v <= max_reach:
-					cutbacks[i] = maxf(cutbacks[i], minf(u + fillet_r, sym_cap))
-				if v > 0.0 and v <= MAX_CUTBACK_METERS and u > -max_reach and u <= max_reach:
-					cutbacks[j] = maxf(cutbacks[j], minf(v + fillet_r, sym_cap))
+				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + 16.0, 32.0)
+				var fillet_r: float = clampf(2.6 * sin(gap * 0.5), 1.4, 3.6) if compatible else 0.75
+				if u > 0.0 and u <= MAX_CUTBACK_METERS and v > -max_reach and v <= MAX_CUTBACK_METERS:
+					cutbacks[i] = maxf(cutbacks[i], minf(u + fillet_r, max_cutbacks[i]))
+				if v > 0.0 and v <= MAX_CUTBACK_METERS and u > -max_reach and u <= MAX_CUTBACK_METERS:
+					cutbacks[j] = maxf(cutbacks[j], minf(v + fillet_r, max_cutbacks[j]))
 				ctype = "FILLET_CORNER" if compatible else "DIRECT_SPAN"
 
 		pair_meta.append({
@@ -236,33 +230,41 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	for i in range(n_legs):
 		cutbacks[i] = clampf(cutbacks[i], 0.0, max_cutbacks[i])
 
-	# Step 3: Iterative physical clearance so curved mouths & ribbons never overlap
+	# Step 3: Iterative clearance + Forward-Facing Corner Invariant (rebalances ALL legs!)
 	var mouth_data: Array[Dictionary] = _evaluate_all_mouths(leg_entries, cutbacks)
-	for _iter in range(14):
+	for _iter in range(16):
 		var adjusted: bool = false
+
+		# 3A: Push any leg whose mouth is overhung by an adjacent leg's pushed-out mouth
+		if _enforce_forward_facing_corners(mouth_data, pair_meta, cutbacks, max_cutbacks):
+			adjusted = true
+
+		# 3B: Physical ribbon/mouth non-overlap clearance
 		for a_idx in range(n_legs):
 			for b_idx in range(a_idx + 1, n_legs):
 				if _do_mouths_or_ribbons_collide(leg_entries, mouth_data, cutbacks, a_idx, b_idx):
 					var can_a: bool = cutbacks[a_idx] + 0.01 < max_cutbacks[a_idx]
 					var can_b: bool = cutbacks[b_idx] + 0.01 < max_cutbacks[b_idx]
-					# Grow the shorter cutback first to avoid wildly lopsided acute bends (C1)
-					if can_a and (not can_b or cutbacks[a_idx] <= cutbacks[b_idx] + 2.0):
+					# Avoid pushing one leg wildly further than a capped neighbor on sharp 2-leg bends
+					var imbalance_limit: float = 4.0 if n_legs == 2 else 16.0
+					if can_a and (not can_b and cutbacks[a_idx] - cutbacks[b_idx] < imbalance_limit or can_b and cutbacks[a_idx] <= cutbacks[b_idx] + 2.0):
 						cutbacks[a_idx] = minf(cutbacks[a_idx] + 1.0, max_cutbacks[a_idx])
 						adjusted = true
-					if can_b and (not can_a or cutbacks[b_idx] <= cutbacks[a_idx] + 2.0):
+					if can_b and (not can_a and cutbacks[b_idx] - cutbacks[a_idx] < imbalance_limit or can_a and cutbacks[b_idx] <= cutbacks[a_idx] + 2.0):
 						cutbacks[b_idx] = minf(cutbacks[b_idx] + 1.0, max_cutbacks[b_idx])
 						adjusted = true
+
 		if not adjusted:
 			break
 		mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
 
-	# Step 4: Assemble boundary polygon with reflex-safe, length-independent fillets
-	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(leg_entries, mouth_data, pair_meta, node.corner_records, true)
+	# Step 4: Assemble boundary polygon with smooth fillets & restored natural outer bend
+	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
 	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
 
 	if clean_poly.size() >= 4 and Geom2D.has_self_intersection(clean_poly):
 		var straight_records: Array[Dictionary] = []
-		var straight_raw: PackedVector2Array = _assemble_boundary_polygon(leg_entries, mouth_data, pair_meta, straight_records, false)
+		var straight_raw: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, straight_records, false)
 		var straight_clean: PackedVector2Array = Geom2D.clean_polygon(straight_raw, 0.04)
 		if straight_clean.size() >= 3 and not Geom2D.has_self_intersection(straight_clean):
 			clean_poly = straight_clean
@@ -283,6 +285,73 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	else:
 		node.is_degenerate = false
 		node.boundary_poly = clean_poly
+
+static func _compute_leg_max_cutback(seg: RoadSegment, port: ConnectionPort, graph: RoadGraph) -> float:
+	var seg_len: float = seg.get_length()
+	if seg_len <= MIN_REMAINING_SEGMENT_BODY:
+		return 0.0
+
+	var other_pid: String = seg.end_port_id if port.is_start else seg.start_port_id
+	var other_port: ConnectionPort = graph.ports.get(other_pid)
+	var other_node: JunctionNode = graph.nodes.get(other_port.node_id) if other_port != null else null
+
+	# If the far end is a free endpoint or seamless continuation, use full segment length minus a small body
+	if other_node == null or other_node.port_ids.size() <= 1 or other_node.kind == JunctionNode.NodeKind.CONTINUATION:
+		return minf(MAX_CUTBACK_METERS, maxf(0.0, seg_len - MIN_REMAINING_SEGMENT_BODY))
+
+	# Far end is another junction/transition: respect its existing cutback or split budget cleanly
+	var other_cut: float = other_port.cutback_dist if other_port != null else 0.0
+	if other_cut > 0.05:
+		return minf(MAX_CUTBACK_METERS, maxf(0.0, seg_len - other_cut - MIN_REMAINING_SEGMENT_BODY))
+	return minf(MAX_CUTBACK_METERS, seg_len * MAX_SHARED_SEGMENT_CUT_RATIO)
+
+static func _enforce_forward_facing_corners(
+	mouth_data: Array[Dictionary],
+	pair_meta: Array[Dictionary],
+	cutbacks: PackedFloat32Array,
+	max_cutbacks: PackedFloat32Array
+) -> bool:
+	var changed: bool = false
+	var n_legs: int = mouth_data.size()
+	var acute_rad: float = deg_to_rad(ACUTE_GAP_DEG)
+	var col_min_rad: float = deg_to_rad(COLLINEAR_MIN_DEG)
+
+	for i in range(n_legs):
+		var j: int = (i + 1) % n_legs
+		var pm: Dictionary = pair_meta[i]
+		var gap_rad: float = float(pm.get("gap_rad", PI * 0.5))
+		if gap_rad <= acute_rad or gap_rad >= col_min_rad:
+			continue
+
+		var ma: Dictionary = mouth_data[i]
+		var mb: Dictionary = mouth_data[j]
+		var r_a: Vector2 = ma["r_cut"]
+		var in_a: Vector2 = -ma["out_cut"]
+		var l_b: Vector2 = mb["l_cut"]
+		var in_b: Vector2 = -mb["out_cut"]
+
+		var ix: Dictionary = Geom2D.line_line_intersect(r_a, in_a, l_b, in_b)
+		if not bool(ix.get("hit", false)):
+			continue
+
+		var u_in: float = float(ix.get("u", 0.0))
+		var v_in: float = float(ix.get("v", 0.0))
+		var compatible: bool = bool(pm.get("compatible", true))
+		var min_arm: float = 1.6 if compatible else 0.75
+
+		# If Leg B's mouth is behind/overhung by Leg A's mouth (v_in < min_arm), push Leg B outward
+		if v_in < min_arm and cutbacks[j] + 0.02 < max_cutbacks[j]:
+			var step_b: float = minf(min_arm - v_in, 4.5)
+			cutbacks[j] = minf(cutbacks[j] + step_b, max_cutbacks[j])
+			changed = true
+
+		# If Leg A's mouth is behind/overhung by Leg B's mouth (u_in < min_arm), push Leg A outward
+		if u_in < min_arm and cutbacks[i] + 0.02 < max_cutbacks[i]:
+			var step_a: float = minf(min_arm - u_in, 4.5)
+			cutbacks[i] = minf(cutbacks[i] + step_a, max_cutbacks[i])
+			changed = true
+
+	return changed
 
 static func _legs_have_compatible_flow(a: Dictionary, b: Dictionary) -> bool:
 	var a_in: Array = a["in_lane_pts"]
@@ -343,9 +412,9 @@ static func _compatible_lane_intersection_cutbacks(
 				if bool(ix.get("hit", false)):
 					var u: float = float(ix.get("u", -999.0))
 					var v: float = float(ix.get("v", -999.0))
-					if u > 0.0 and u <= MAX_CUTBACK_METERS and v > -max_reach and v <= max_reach:
+					if u > 0.0 and u <= MAX_CUTBACK_METERS and v > -max_reach and v <= MAX_CUTBACK_METERS:
 						req_a = maxf(req_a, u + setback)
-					if v > 0.0 and v <= MAX_CUTBACK_METERS and u > -max_reach and u <= max_reach:
+					if v > 0.0 and v <= MAX_CUTBACK_METERS and u > -max_reach and u <= MAX_CUTBACK_METERS:
 						req_b = maxf(req_b, v + setback)
 
 	return Vector2(req_a, req_b)
@@ -420,7 +489,6 @@ static func _sample_curb_pair(seg: RoadSegment, port: ConnectionPort, dist_from_
 	}
 
 static func _assemble_boundary_polygon(
-	leg_entries: Array[Dictionary],
 	mouth_data: Array[Dictionary],
 	pair_meta: Array[Dictionary],
 	out_records: Array[Dictionary],
@@ -429,7 +497,8 @@ static func _assemble_boundary_polygon(
 	out_records.clear()
 	var raw_poly := PackedVector2Array()
 	var n_legs: int = mouth_data.size()
-	var reflex_rad: float = deg_to_rad(REFLEX_OUTER_DEG)
+	var col_min_rad: float = deg_to_rad(COLLINEAR_MIN_DEG)
+	var col_max_rad: float = deg_to_rad(COLLINEAR_MAX_DEG)
 	var acute_rad: float = deg_to_rad(ACUTE_GAP_DEG)
 
 	for i in range(n_legs):
@@ -464,30 +533,38 @@ static func _assemble_boundary_polygon(
 		raw_poly.append(r_a)
 
 		if use_fillets and span_dist > 0.2:
-			if gap_rad >= reflex_rad:
-				# Outer / reflex edge (T-top, parallel taper like Junction B, or outside of sharp bend C1/C2).
-				# NEVER shoot handles out to a far ray intersection; keep handle length strictly bounded!
-				var max_hw: float = maxf(float(leg_entries[i]["half_w"]), float(leg_entries[j]["half_w"]))
+			if gap_rad >= col_min_rad and gap_rad <= col_max_rad:
+				# Nearly collinear opposing span (T-junction back or parallel ramp taper)
 				var chord_dir: Vector2 = (l_b - r_a) / span_dist
 				var proj_a: float = in_a.dot(chord_dir)
 				var proj_b: float = in_b.dot(-chord_dir)
-				if proj_a > 0.25 and proj_b > 0.25:
-					# Smooth S-curve taper (Junction B outer ramps / T-junction straight spans)
-					var h_taper: float = clampf(span_dist * 0.36, 0.6, 6.5)
+				if proj_a > 0.2 and proj_b > 0.2:
+					var h_taper: float = clampf(span_dist * 0.36, 0.6, 7.5)
 					_append_cubic_bridge_2d(raw_poly, r_a, r_a + in_a * h_taper, l_b + in_b * h_taper, l_b, 6)
-				else:
-					# Sharp outer elbow (C1 / C2 outside): tight rounded cap independent of road length
-					var h_cap: float = minf(span_dist * 0.42, maxf(max_hw * 1.15, 2.5))
-					_append_cubic_bridge_2d(raw_poly, r_a, r_a + in_a * h_cap, l_b + in_b * h_cap, l_b, 6)
 				rec["corner_type"] = "OUTER_SPAN"
+			elif gap_rad > col_max_rad:
+				# Reflex outer bend (e.g. outside of sharp 2-leg bend): follow natural outer curb apex smoothly
+				var ix_out: Dictionary = Geom2D.line_line_intersect(r_a, in_a, l_b, in_b)
+				var built_outer: bool = false
+				if bool(ix_out.get("hit", false)):
+					var u_o: float = float(ix_out.get("u", -1.0))
+					var v_o: float = float(ix_out.get("v", -1.0))
+					if u_o > 0.05 and v_o > 0.05:
+						var h_a: float = minf(u_o * 0.65, span_dist * 1.35)
+						var h_b: float = minf(v_o * 0.65, span_dist * 1.35)
+						_append_cubic_bridge_2d(raw_poly, r_a, r_a + in_a * h_a, l_b + in_b * h_b, l_b, 8)
+						built_outer = true
+				if not built_outer:
+					var h_fallback: float = span_dist * 0.45
+					_append_cubic_bridge_2d(raw_poly, r_a, r_a + in_a * h_fallback, l_b + in_b * h_fallback, l_b, 6)
+				rec["corner_type"] = "OUTER_BEND"
 			elif gap_rad <= acute_rad and not compatible:
-				# Incompatible same-direction fork (e.g., Road 5 <-> Road 6): clean straight gore edge
 				rec["corner_type"] = "GORE_SEAM"
 			else:
-				# Inner corner: recompute exact inward intersection AT FINAL MOUTHS with strict bounds
+				# Standard / inner corner: tangent-matched fillet toward the final-mouth inward curb apex
 				var ix: Dictionary = Geom2D.line_line_intersect(r_a, in_a, l_b, in_b)
 				var used_corner_arc: bool = false
-				var max_arm: float = minf(span_dist * 0.85, 10.0)
+				var max_arm: float = maxf(span_dist * 1.15, 14.0)
 				if bool(ix.get("hit", false)):
 					var u_in: float = float(ix.get("u", -1.0))
 					var v_in: float = float(ix.get("v", -1.0))
@@ -507,7 +584,7 @@ static func _assemble_boundary_polygon(
 					var proj_a: float = in_a.dot(chord_dir)
 					var proj_b: float = in_b.dot(-chord_dir)
 					if proj_a > 0.15 and proj_b > 0.15:
-						var h_len: float = minf(span_dist * 0.32, 5.5)
+						var h_len: float = minf(span_dist * 0.32, 6.0)
 						_append_cubic_bridge_2d(raw_poly, r_a, r_a + in_a * h_len, l_b + in_b * h_len, l_b, 5)
 
 		out_records.append(rec)
@@ -573,10 +650,7 @@ static func _compute_acute_gore_cutback(
 	ref_right_a: Vector2,
 	max_dist: float
 ) -> float:
-	var limit_a: float = minf(max_dist, seg_a.get_length() * MAX_SEGMENT_CUT_RATIO)
-	var limit_b: float = minf(max_dist, seg_b.get_length() * MAX_SEGMENT_CUT_RATIO)
-	var limit: float = minf(limit_a, limit_b)
-
+	var limit: float = max_dist
 	var s: float = 0.5
 	while s <= limit:
 		var ca: Dictionary = _sample_curb_pair(seg_a, port_a, s)
