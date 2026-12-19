@@ -242,3 +242,51 @@ func debug_summary() -> String:
 		_undo_stack.size(),
 		_redo_stack.size()
 	]
+
+func get_segment_right_xz(seg_id: String, t: float = 0.5) -> Vector3:
+	var seg: RoadSegment = segments.get(seg_id)
+	if seg == null:
+		return Vector3.RIGHT
+	var tan: Vector3 = Bezier4.eval_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t)
+	var flat_tan: Vector3 = Vector3(tan.x, 0.0, tan.z)
+	if flat_tan.length_squared() < 0.000001:
+		flat_tan = Vector3(seg.p3.x - seg.p0.x, 0.0, seg.p3.z - seg.p0.z)
+	if flat_tan.length_squared() < 0.000001:
+		return Vector3.RIGHT
+	var right_v: Vector3 = flat_tan.normalized().cross(Vector3.UP)
+	return Vector3(right_v.x, 0.0, right_v.z).normalized()
+
+func remove_segment(seg_id: String) -> bool:
+	var seg: RoadSegment = segments.get(seg_id)
+	if seg == null:
+		return false
+
+	var affected_node_ids: Array[String] = []
+	for pid in [seg.start_port_id, seg.end_port_id]:
+		if pid.is_empty():
+			continue
+		var port: ConnectionPort = ports.get(pid)
+		if port != null:
+			var nid: String = port.node_id
+			if not nid.is_empty() and not affected_node_ids.has(nid):
+				affected_node_ids.append(nid)
+			var node: JunctionNode = nodes.get(nid)
+			if node != null:
+				node.port_ids.erase(pid)
+				mark_junction_dirty(nid)
+			ports.erase(pid)
+
+	segments.erase(seg_id)
+	dirty_segments.erase(seg_id)
+
+	for nid in affected_node_ids:
+		var node: JunctionNode = nodes.get(nid)
+		if node == null:
+			continue
+		if node.port_ids.is_empty():
+			nodes.erase(nid)
+			dirty_junctions.erase(nid)
+		else:
+			_refresh_node_kind(nid)
+
+	return true
