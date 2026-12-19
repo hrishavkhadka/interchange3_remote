@@ -6,8 +6,7 @@ extends Node3D
 @export var bend_offset: float = 6.0
 
 var _snap_config: SnapConfig = SnapConfig.new()
-var _nodes: Array[Dictionary] = []
-var _segments: Array[Dictionary] = []
+var _graph: RoadGraph = RoadGraph.new()
 var _draft_points: Array[Vector3] = []
 var _first_point_guided: bool = false
 var _first_point_guide_dir: Vector3 = Vector3.ZERO
@@ -52,6 +51,27 @@ func _ready() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		var k_event: InputEventKey = event
+		if k_event.ctrl_pressed and k_event.keycode == KEY_Z:
+			if k_event.shift_pressed:
+				if _graph.redo():
+					print("[REDO] ", _graph.debug_summary())
+					_rebuild_visuals()
+			elif _draft_points.size() > 0:
+				_draft_points.pop_back()
+				if _draft_points.is_empty():
+					_first_point_guided = false
+				print("[UNDO] Removed draft point. Remaining: ", _draft_points.size())
+				_rebuild_visuals()
+			elif _graph.undo():
+				print("[UNDO] ", _graph.debug_summary())
+				_rebuild_visuals()
+			return
+		elif k_event.ctrl_pressed and k_event.keycode == KEY_Y:
+			if _graph.redo():
+				print("[REDO] ", _graph.debug_summary())
+				_rebuild_visuals()
+			return
+
 		match k_event.keycode:
 			KEY_1:
 				placement_mode = BezierPlacement.PlacementMode.STRAIGHT
@@ -71,6 +91,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				_first_point_guided = false
 				print("[MODE] S_CURVE (4 clicks: Start -> Bend1 -> Bend2 -> End)")
 				_rebuild_visuals()
+			KEY_P:
+				print("[GRAPH] ", _graph.debug_summary())
 			KEY_TAB:
 				_log_snap_status()
 
@@ -86,7 +108,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
 			var use_guide1: bool = (count == 1) and _first_point_guided
 			_current_snap = SnapResolver.resolve(
-				hit_pos, _snap_config, _nodes, _segments,
+				hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
 				has_prev, prev_pt, has_prev_dir, prev_dir,
 				use_guide1, _first_point_guide_dir
 			)
@@ -108,7 +130,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
 				var use_guide1: bool = (count == 1) and _first_point_guided
 				_current_snap = SnapResolver.resolve(
-					hit_pos, _snap_config, _nodes, _segments,
+					hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
 					has_prev, prev_pt, has_prev_dir, prev_dir,
 					use_guide1, _first_point_guide_dir
 				)
@@ -121,7 +143,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				print("[BUILD] Cancelled active placement")
 			else:
 				_draft_points.pop_back()
-				if _draft_points.size() == 0:
+				if _draft_points.is_empty():
 					_first_point_guided = false
 				print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
 			_rebuild_visuals()
@@ -134,8 +156,7 @@ func _handle_left_click(pt: Vector3) -> void:
 			print("[WARN] Point too close to previous point (<1.0m), ignored")
 			return
 
-	# If placing the 1st point while snapped to a guideline, capture that guideline's direction for point 2
-	if _draft_points.size() == 0:
+	if _draft_points.is_empty():
 		_first_point_guided = false
 		_first_point_guide_dir = Vector3.ZERO
 		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE:
@@ -168,28 +189,25 @@ func _handle_left_click(pt: Vector3) -> void:
 		_first_point_guided = false
 		return
 
-	var start_id: String = _ensure_node_at(start_pos)
-	var end_id: String = _ensure_node_at(end_pos)
+	_graph.push_undo_snapshot()
+	var start_id: String = _graph.ensure_node_at(start_pos)
+	var end_id: String = _graph.ensure_node_at(end_pos)
 	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
 	var ctrl: Dictionary = BezierPlacement.build_from_click_points(_draft_points, placement_mode, bend_offset)
+	var p0: Vector3 = ctrl.get("p0", start_pos)
+	var p1: Vector3 = ctrl.get("p1", start_pos)
+	var p2: Vector3 = ctrl.get("p2", end_pos)
+	var p3: Vector3 = ctrl.get("p3", end_pos)
 
-	var lane_meta: Array[Dictionary] = []
-	for l in rt.lanes:
-		lane_meta.append({"index": l.index, "lateral_offset": l.lateral_offset, "dir": l.direction_label()})
+	var seg: RoadSegment = _graph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+	if seg != null:
+		var start_node: JunctionNode = _graph.nodes.get(start_id)
+		var end_node: JunctionNode = _graph.nodes.get(end_id)
+		var s_kind: String = start_node.kind_label() if start_node != null else "?"
+		var e_kind: String = end_node.kind_label() if end_node != null else "?"
+		print("[GRAPH] Created ", seg.id, " (", start_id, "[", s_kind, "] -> ", end_id, "[", e_kind, "]) len=", snappedf(seg.get_length(), 0.01), "m pattern=", rt.pattern)
+		print("[GRAPH] ", _graph.debug_summary())
 
-	var seg_id: String = "seg_%d" % (_segments.size() + 1)
-	_segments.append({
-		"id": seg_id,
-		"start_node": start_id,
-		"end_node": end_id,
-		"p0": ctrl.get("p0", start_pos),
-		"p1": ctrl.get("p1", start_pos),
-		"p2": ctrl.get("p2", end_pos),
-		"p3": ctrl.get("p3", end_pos),
-		"road_type": rt,
-		"lanes": lane_meta
-	})
-	print("[BUILD] Created ", seg_id, " (", start_id, " -> ", end_id, ") pattern=", rt.pattern)
 	_draft_points.clear()
 	_first_point_guided = false
 			
@@ -202,18 +220,6 @@ func _required_clicks_for_mode() -> int:
 		BezierPlacement.PlacementMode.S_CURVE:
 			return 4
 	return 2
-
-
-
-func _ensure_node_at(pos: Vector3) -> String:
-	for n_item in _nodes:
-		var n: Dictionary = n_item
-		var npos: Vector3 = n.get("pos", Vector3.ZERO)
-		if Vector2(npos.x - pos.x, npos.z - pos.z).length() < 0.25:
-			return str(n.get("id", ""))
-	var nid: String = "node_%d" % (_nodes.size() + 1)
-	_nodes.append({"id": nid, "pos": Vector3(pos.x, 0.05, pos.z)})
-	return nid
 
 func _raycast_ground(screen_pos: Vector2) -> Dictionary:
 	if _cam_node == null:
@@ -228,24 +234,24 @@ func _raycast_ground(screen_pos: Vector2) -> Dictionary:
 	return {"valid": true, "pos": origin + dir * t}
 
 func _seed_sample_network() -> void:
+	_graph.clear()
+	_graph.clear_history()
 	var a: Vector3 = Vector3(-18.0, 0.05, -10.0)
 	var b: Vector3 = Vector3(18.0, 0.05, -10.0)
-	_nodes.append({"id": "node_seed_1", "pos": a})
-	_nodes.append({"id": "node_seed_2", "pos": b})
+	var na: String = _graph.ensure_node_at(a)
+	var nb: String = _graph.ensure_node_at(b)
 	var rt: RoadType = RoadType.from_pattern("FFFFBBB", 3.5)
 	var ctrl: Dictionary = BezierPlacement.build_control_points(a, b, BezierPlacement.PlacementMode.STRAIGHT, 0.0)
-	var lane_meta: Array[Dictionary] = []
-	for l in rt.lanes:
-		lane_meta.append({"index": l.index, "lateral_offset": l.lateral_offset})
-	_segments.append({
-		"id": "seg_seed_1",
-		"p0": ctrl.get("p0", a),
-		"p1": ctrl.get("p1", a),
-		"p2": ctrl.get("p2", b),
-		"p3": ctrl.get("p3", b),
-		"road_type": rt,
-		"lanes": lane_meta
-	})
+	var seg: RoadSegment = _graph.add_segment_between_nodes(
+		na, nb,
+		ctrl.get("p0", a),
+		ctrl.get("p1", a),
+		ctrl.get("p2", b),
+		ctrl.get("p3", b),
+		rt
+	)
+	if seg != null:
+		print("[GRAPH] Seeded ", seg.id, " len=", snappedf(seg.get_length(), 0.01), "m | ", _graph.debug_summary())
 
 func _setup_ui_trays() -> void:
 	var layer := CanvasLayer.new()
@@ -456,18 +462,22 @@ func _rebuild_visuals() -> void:
 		_add_line(Vector3(fi, 0.01, -50.0), Vector3(fi, 0.01, 50.0), grid_col)
 		_add_line(Vector3(-50.0, 0.01, fi), Vector3(50.0, 0.01, fi), grid_col)
 
-	for n_item in _nodes:
-		var n: Dictionary = n_item
-		var npos: Vector3 = n.get("pos", Vector3.ZERO)
-		_add_cross(npos, 0.9, Color(0.2, 1.0, 0.45, 1.0))
+	for n_item in _graph.nodes.values():
+		var n: JunctionNode = n_item
+		var ncol: Color = Color(0.2, 1.0, 0.45, 1.0)
+		if n.kind == JunctionNode.NodeKind.JUNCTION:
+			ncol = Color(1.0, 0.9, 0.2, 1.0)
+		elif n.kind == JunctionNode.NodeKind.TRANSITION:
+			ncol = Color(1.0, 0.55, 0.2, 1.0)
+		_add_cross(n.anchor_pos, 0.9, ncol)
 
-	for seg_item in _segments:
-		var seg: Dictionary = seg_item
-		var p0: Vector3 = seg.get("p0", Vector3.ZERO)
-		var p1: Vector3 = seg.get("p1", Vector3.ZERO)
-		var p2: Vector3 = seg.get("p2", Vector3.ZERO)
-		var p3: Vector3 = seg.get("p3", Vector3.ZERO)
-		var rt: RoadType = seg.get("road_type")
+	for s_item in _graph.segments.values():
+		var seg: RoadSegment = s_item
+		var p0: Vector3 = seg.p0
+		var p1: Vector3 = seg.p1
+		var p2: Vector3 = seg.p2
+		var p3: Vector3 = seg.p3
+		var rt: RoadType = seg.road_type
 		var samples: int = 28
 		var center_pts: PackedVector3Array = Bezier4.sample_points(p0, p1, p2, p3, samples)
 		for i in range(samples):
