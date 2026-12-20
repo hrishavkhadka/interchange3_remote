@@ -31,6 +31,11 @@ var _hover_junction_id: String = ""
 
 var _last_build_click_ms: int = 0
 
+var _snap_align_valid: bool = false
+var _snap_align_left: Vector3 = Vector3.ZERO
+var _snap_align_right: Vector3 = Vector3.ZERO
+var _snap_align_tangent: Vector3 = Vector3.RIGHT
+
 # UI references
 var _road_panel: PanelContainer = null
 var _road_tray_btn: Button = null
@@ -204,16 +209,19 @@ func _unhandled_input(event: InputEvent) -> void:
 					has_prev, prev_pt, has_prev_dir, prev_dir,
 					use_guide1, _first_point_guide_dir
 				)
+				_refine_lane_block_snap(_current_snap, hit_pos)
 				if _current_snap.label != _last_logged_snap:
 					_last_logged_snap = _current_snap.label
 					print("[SNAP] ", _current_snap.label, " @ ", _current_snap.position)
 			elif _active_tool == ActiveTool.LANE_DRAG:
+				_snap_align_valid = false
 				if _dragging_edge:
 					_update_edge_drag_preview(hit_pos)
 				else:
 					_hover_edge = _pick_nearest_edge(hit_pos, 2.8)
 					_hover_seg_id = str(_hover_edge.get("seg_id", ""))
 			else:
+				_snap_align_valid = false
 				var picked: Dictionary = _pick_nearest_segment(hit_pos)
 				_hover_seg_id = str(picked.get("seg_id", ""))
 			_rebuild_visuals()
@@ -246,6 +254,7 @@ func _unhandled_input(event: InputEvent) -> void:
 						has_prev, prev_pt, has_prev_dir, prev_dir,
 						use_guide1, _first_point_guide_dir
 					)
+					_refine_lane_block_snap(_current_snap, hit_pos)
 					print("[BUILD CLICK] dt_ms=", dt_ms, " mode=", int(placement_mode), " draft_before=", _draft_points.size(), " snap=", _current_snap.label, " pos=", _current_snap.position)
 					_handle_left_click(_current_snap.position)
 				else:
@@ -1242,7 +1251,6 @@ func _rebuild_visuals() -> void:
 				for hi in range(hp.size()):
 					_add_line(Geom2D.to_v3(hp[hi], 0.11), Geom2D.to_v3(hp[(hi + 1) % hp.size()], 0.11), Color(0.25, 1.0, 0.72, 1.0))
 
-	# Draw existing segments (using preview cutbacks for legs attached to a previewed junction)
 	for s_item in _graph.segments.values():
 		var seg: RoadSegment = s_item
 		var draw_seg: RoadSegment = seg
@@ -1321,7 +1329,6 @@ func _rebuild_visuals() -> void:
 
 	if _active_tool == ActiveTool.BUILD:
 		if has_live_preview:
-			# Draw live preview junction outlines & cutbacks
 			for pnid in _preview_affected_nodes:
 				var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
 				if pnode != null and pnode.boundary_poly.size() >= 3:
@@ -1330,7 +1337,6 @@ func _rebuild_visuals() -> void:
 					for pi in range(pp.size()):
 						_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
 
-			# Draw full-width trimmed preview of the draft road
 			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
 			if pseg != null and pseg.road_type != null:
 				var phw: float = pseg.road_type.total_width * 0.5
@@ -1367,6 +1373,23 @@ func _rebuild_visuals() -> void:
 			for dp in _draft_points:
 				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
 
+		if _draft_points.size() > 0 and placement_mode != BezierPlacement.PlacementMode.STRAIGHT:
+			var cursor_guide: Vector3 = Vector3(_current_snap.position.x, 0.09, _current_snap.position.z)
+			var guide_col := Color(1.0, 0.9, 0.25, 1.0)
+			for di in range(_draft_points.size() - 1):
+				_add_line(_draft_points[di], _draft_points[di + 1], guide_col)
+				_add_diamond(_draft_points[di + 1], 0.55, guide_col)
+			_add_line(_draft_points[_draft_points.size() - 1], cursor_guide, guide_col)
+
+		# Visual curb-flush / lane-block alignment bracket at cursor
+		if _snap_align_valid:
+			var acol := Color(0.25, 1.0, 0.65, 1.0)
+			var al: Vector3 = Vector3(_snap_align_left.x, 0.12, _snap_align_left.z)
+			var ar: Vector3 = Vector3(_snap_align_right.x, 0.12, _snap_align_right.z)
+			_add_line(al, ar, acol)
+			_add_line(al - _snap_align_tangent * 1.4, al + _snap_align_tangent * 1.4, acol)
+			_add_line(ar - _snap_align_tangent * 1.4, ar + _snap_align_tangent * 1.4, acol)
+
 		var snap_col: Color = _snap_color(_current_snap.snap_type)
 		_add_cross(_current_snap.position, 1.1, snap_col)
 		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE or _current_snap.snap_type == SnapResult.SnapType.ANGLE:
@@ -1377,3 +1400,91 @@ func _rebuild_visuals() -> void:
 
 	_line_mesh.surface_end()
 	_rebuild_junction_polygons()
+
+func _build_lane_block_offsets(exist_rt: RoadType, new_half_w: float) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if exist_rt == null or exist_rt.lanes.is_empty():
+		return out
+
+	var exist_hw: float = exist_rt.total_width * 0.5
+	var boundaries: Array[float] = [-exist_hw]
+	var cursor: float = -exist_hw
+	for l in exist_rt.lanes:
+		cursor += l.width
+		boundaries.append(cursor)
+
+	var seen: Array[float] = []
+	var push_unique := func(val: float, tag: String) -> void:
+		for s in seen:
+			if absf(s - val) < 0.05:
+				return
+		seen.append(val)
+		out.append({"offset": val, "tag": tag})
+
+	# Always include exact flush-left and flush-right border alignments (works for narrower OR wider new roads!)
+	push_unique.call(-exist_hw + new_half_w, "LANE_FLUSH_L")
+	push_unique.call(exist_hw - new_half_w, "LANE_FLUSH_R")
+
+	# Contiguous interior lane-to-lane alignments along every existing lane boundary
+	for b in boundaries:
+		var cand_l: float = b + new_half_w
+		if cand_l >= -exist_hw + new_half_w - 0.05 and cand_l <= exist_hw - new_half_w + 0.05:
+			push_unique.call(cand_l, "LANE_ALIGN")
+		var cand_r: float = b - new_half_w
+		if cand_r >= -exist_hw + new_half_w - 0.05 and cand_r <= exist_hw - new_half_w + 0.05:
+			push_unique.call(cand_r, "LANE_ALIGN")
+
+	push_unique.call(0.0, "LANE_CENTER")
+	return out
+
+func _refine_lane_block_snap(snap: SnapResult, raw_hit: Vector3) -> void:
+	_snap_align_valid = false
+	if snap == null or snap.snap_type != SnapResult.SnapType.LANE:
+		return
+	var seg: RoadSegment = _graph.segments.get(snap.target_id)
+	if seg == null or seg.road_type == null:
+		return
+
+	var t_use: float = clampf(snap.curve_t, 0.0, 1.0)
+	var start_thresh: float = maxf(0.08, seg.t_cut_start + 0.03)
+	var end_thresh: float = minf(0.92, seg.t_cut_end - 0.03)
+	if t_use <= start_thresh:
+		t_use = 0.0
+	elif t_use >= end_thresh:
+		t_use = 1.0
+
+	var base_pt: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
+	var tan_v: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
+	var flat_tan: Vector3 = Vector3(tan_v.x, 0.0, tan_v.z)
+	if flat_tan.length_squared() < 0.00001:
+		return
+	flat_tan = flat_tan.normalized()
+	var right_v: Vector3 = flat_tan.cross(Vector3.UP).normalized()
+
+	var new_rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+	var new_hw: float = new_rt.total_width * 0.5
+	var cands: Array[Dictionary] = _build_lane_block_offsets(seg.road_type, new_hw)
+	if cands.is_empty():
+		return
+
+	var raw_lat: float = (Vector3(raw_hit.x, 0.0, raw_hit.z) - Vector3(base_pt.x, 0.0, base_pt.z)).dot(right_v)
+	var best_off: float = float(cands[0]["offset"])
+	var best_tag: String = str(cands[0]["tag"])
+	var best_dist: float = absf(raw_lat - best_off)
+	for c in cands:
+		var coff: float = float(c["offset"])
+		var d: float = absf(raw_lat - coff)
+		if d < best_dist:
+			best_dist = d
+			best_off = coff
+			best_tag = str(c["tag"])
+
+	var snapped_pt: Vector3 = base_pt + right_v * best_off
+	snap.position = Vector3(snapped_pt.x, 0.05, snapped_pt.z)
+	snap.curve_t = t_use
+	snap.label = "%s(%s)" % [best_tag, seg.id]
+
+	_snap_align_valid = true
+	_snap_align_left = snap.position - right_v * new_hw
+	_snap_align_right = snap.position + right_v * new_hw
+	_snap_align_tangent = flat_tan
