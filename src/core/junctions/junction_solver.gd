@@ -624,7 +624,12 @@ static func _sample_curb_pair(seg: RoadSegment, port: ConnectionPort, dist_from_
 		"r_pt": c2 + r2 * hw
 	}
 
-static func _compute_safe_inward_depth(mouth_data: Array[Dictionary], r_a: Vector2, l_b: Vector2) -> float:
+static func _compute_safe_inward_depth(
+	mouth_data: Array[Dictionary],
+	r_a: Vector2,
+	l_b: Vector2,
+	depth_ratio: float = 0.58
+) -> float:
 	var chord: Vector2 = l_b - r_a
 	if chord.length_squared() < 0.0001:
 		return 2.0
@@ -636,7 +641,7 @@ static func _compute_safe_inward_depth(mouth_data: Array[Dictionary], r_a: Vecto
 			var d: float = (pt - r_a).dot(chord_in)
 			if d > max_other_depth:
 				max_other_depth = d
-	return clampf(max_other_depth * 0.58, 1.5, 22.0)
+	return clampf(max_other_depth * depth_ratio, 1.5, 22.0)
 
 static func _assemble_boundary_polygon(
 	mouth_data: Array[Dictionary],
@@ -689,7 +694,7 @@ static func _assemble_boundary_polygon(
 				var proj_a: float = in_a.dot(chord_dir)
 				var proj_b: float = in_b.dot(-chord_dir)
 				if proj_a > 0.2 and proj_b > 0.2:
-					var h_taper: float = clampf(span_dist * 0.36, 0.6, 7.5)
+					var h_taper: float = clampf(span_dist * 0.40, 0.6, 12.0)
 					_append_cubic_bridge_2d(raw_poly, r_a, r_a + in_a * h_taper, l_b + in_b * h_taper, l_b, 6)
 				rec["corner_type"] = "OUTER_SPAN"
 			elif gap_rad > col_max_rad:
@@ -722,7 +727,8 @@ static func _assemble_boundary_polygon(
 						var apex: Vector2 = ix.get("point", Vector2.ZERO)
 						var chord_in: Vector2 = Geom2D.right_normal((l_b - r_a) / span_dist)
 						var apex_depth: float = (apex - r_a).dot(chord_in)
-						var safe_depth: float = _compute_safe_inward_depth(mouth_data, r_a, l_b)
+						var depth_ratio: float = 0.58 if compatible else 0.34
+						var safe_depth: float = _compute_safe_inward_depth(mouth_data, r_a, l_b, depth_ratio)
 						var depth_scale: float = 1.0
 						if apex_depth > safe_depth and apex_depth > 0.01:
 							depth_scale = safe_depth / apex_depth
