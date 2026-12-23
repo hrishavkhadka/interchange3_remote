@@ -15,9 +15,10 @@ var anchor_pos: Vector3 = Vector3.ZERO
 var port_ids: Array[String] = []
 var manual_lane_connections: Array[Dictionary] = []
 
-# Computed solver fields (populated by JunctionSolver in Phase 3)
+# Computed solver fields (populated by JunctionSolver)
 var kind: NodeKind = NodeKind.ORPHAN
 var boundary_poly: PackedVector2Array = PackedVector2Array()
+var boundary_polys: Array[PackedVector2Array] = []
 var corner_records: Array[Dictionary] = []
 var is_degenerate: bool = false
 var default_lane_connections: Array[Dictionary] = []
