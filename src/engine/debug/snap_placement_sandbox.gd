@@ -25,6 +25,8 @@ var _draft_start_snap: SnapResult = null
 
 var _preview_graph: RoadGraph = null
 var _preview_cache_key: String = ""
+var _preview_replaced_segs: Array[String] = []
+var _preview_extra_segs: Array[String] = []
 var _preview_affected_nodes: Array[String] = []
 var _preview_seg_id: String = ""
 var _hover_junction_id: String = ""
@@ -862,12 +864,6 @@ func _draw_junction_debug_overlay(node: JunctionNode) -> void:
 			_add_line(tip_3, tip_3 - dir_3 * 0.4 - right_3 * 0.3, acol)
 			_add_line(tip_3, tip_3 - dir_3 * 0.4 + right_3 * 0.3, acol)
 
-func _invalidate_preview_cache() -> void:
-	_preview_graph = null
-	_preview_cache_key = ""
-	_preview_affected_nodes.clear()
-	_preview_seg_id = ""
-
 func _find_junction_containing_point(graph: RoadGraph, pos: Vector3) -> String:
 	var flat_pt: Vector2 = Geom2D.xz(pos)
 	# 1. Inside or within 1.25m of any solved Junction/Transition boundary polygon
@@ -900,195 +896,6 @@ func _find_junction_containing_point(graph: RoadGraph, pos: Vector3) -> String:
 					return node.id
 
 	return ""
-
-func _resolve_endpoint_attachment(graph: RoadGraph, snap: SnapResult, fallback_pos: Vector3) -> Dictionary:
-	if snap != null:
-		if snap.snap_type == SnapResult.SnapType.NODE and graph.nodes.has(snap.target_id):
-			var n: JunctionNode = graph.nodes.get(snap.target_id)
-			return {"node_id": n.id, "pos": n.anchor_pos, "offset_attached": false}
-
-		if (snap.snap_type == SnapResult.SnapType.LANE or snap.snap_type == SnapResult.SnapType.SEGMENT) and graph.segments.has(snap.target_id):
-			var hseg: RoadSegment = graph.segments.get(snap.target_id)
-			if hseg != null:
-				var start_thresh: float = maxf(0.08, hseg.t_cut_start + 0.02)
-				var end_thresh: float = minf(0.92, hseg.t_cut_end - 0.02)
-				if snap.curve_t <= start_thresh:
-					var sp: ConnectionPort = graph.ports.get(hseg.start_port_id)
-					if sp != null and graph.nodes.has(sp.node_id):
-						return {"node_id": sp.node_id, "pos": fallback_pos, "offset_attached": true}
-				elif snap.curve_t >= end_thresh:
-					var ep: ConnectionPort = graph.ports.get(hseg.end_port_id)
-					if ep != null and graph.nodes.has(ep.node_id):
-						return {"node_id": ep.node_id, "pos": fallback_pos, "offset_attached": true}
-
-	var containing_id: String = _find_junction_containing_point(graph, fallback_pos)
-	if not containing_id.is_empty():
-		var cnode: JunctionNode = graph.nodes.get(containing_id)
-		var is_off: bool = Geom2D.xz(fallback_pos).distance_to(Geom2D.xz(cnode.anchor_pos)) > 0.25
-		return {"node_id": containing_id, "pos": fallback_pos, "offset_attached": is_off}
-
-	var nid: String = graph.ensure_node_at(fallback_pos)
-	return {"node_id": nid, "pos": fallback_pos, "offset_attached": false}
-
-func _refresh_live_preview() -> void:
-	if _active_tool != ActiveTool.BUILD or _draft_points.is_empty():
-		_invalidate_preview_cache()
-		return
-
-	var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
-	if _draft_points[0].distance_to(cursor_pt) < 1.0:
-		_invalidate_preview_cache()
-		return
-
-	var key_parts: Array[String] = [
-		str(int(placement_mode)),
-		road_pattern,
-		str(_graph.nodes.size()),
-		str(_graph.segments.size()),
-		str(_draft_points.size()),
-		"%.2f,%.2f" % [cursor_pt.x, cursor_pt.z],
-		_current_snap.label
-	]
-	for dp in _draft_points:
-		key_parts.append("%.2f,%.2f" % [dp.x, dp.z])
-	var cache_key: String = "|".join(key_parts)
-	if cache_key == _preview_cache_key and _preview_graph != null:
-		return
-
-	_preview_cache_key = cache_key
-	_preview_affected_nodes.clear()
-	_preview_seg_id = ""
-
-	var pgraph := RoadGraph.new()
-	pgraph.from_snapshot(_graph.to_snapshot())
-
-	var preview_pts: Array[Vector3] = []
-	for dp in _draft_points:
-		preview_pts.append(dp)
-	preview_pts.append(cursor_pt)
-
-	var start_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _draft_start_snap, preview_pts[0])
-	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _current_snap, cursor_pt)
-	var start_id: String = str(start_attach.get("node_id", ""))
-	var end_id: String = str(end_attach.get("node_id", ""))
-	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
-		_preview_graph = null
-		return
-
-	preview_pts[0] = start_attach.get("pos", preview_pts[0])
-	preview_pts[preview_pts.size() - 1] = end_attach.get("pos", cursor_pt)
-
-	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
-	var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
-	var p0: Vector3 = ctrl.get("p0", preview_pts[0])
-	var p1: Vector3 = ctrl.get("p1", preview_pts[0])
-	var p2: Vector3 = ctrl.get("p2", preview_pts[preview_pts.size() - 1])
-	var p3: Vector3 = ctrl.get("p3", preview_pts[preview_pts.size() - 1])
-
-	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
-	if pseg == null:
-		_preview_graph = null
-		return
-
-	_preview_graph = pgraph
-	_preview_seg_id = pseg.id
-	_preview_affected_nodes.append(start_id)
-	_preview_affected_nodes.append(end_id)
-
-func _handle_left_click(pt: Vector3) -> void:
-	var clean_pt: Vector3 = Vector3(pt.x, 0.05, pt.z)
-	if _draft_points.size() > 0:
-		var prev: Vector3 = _draft_points[_draft_points.size() - 1]
-		if prev.distance_to(clean_pt) < 1.5:
-			print("[WARN] Point too close to previous point (<1.5m), ignored")
-			return
-
-	if _draft_points.is_empty():
-		_first_point_guided = false
-		_first_point_guide_dir = Vector3.ZERO
-		_draft_start_snap = _current_snap
-		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE:
-			var g_vec: Vector3 = _current_snap.guide_end - _current_snap.guide_start
-			g_vec.y = 0.0
-			if g_vec.length_squared() > 0.0001:
-				_first_point_guided = true
-				_first_point_guide_dir = g_vec.normalized()
-				print("[GUIDE1] Captured guideline dir for 2nd point: ", _first_point_guide_dir)
-
-	_draft_points.append(clean_pt)
-	var needed: int = _required_clicks_for_mode()
-	print("[BUILD] Point ", _draft_points.size(), "/", needed, " set @ ", clean_pt)
-
-	if _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
-		print("[PREVIEW] Now showing SIMPLE CURVE until 3rd click")
-	elif _draft_points.size() == 3 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
-		print("[PREVIEW] Now showing S-CURVE until 4th click")
-	elif _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.CURVE:
-		print("[PREVIEW] Now showing CURVE until 3rd click")
-
-	if _draft_points.size() < needed:
-		_sync_tool_buttons()
-		return
-
-	var start_pos: Vector3 = _draft_points[0]
-	var end_pos: Vector3 = _draft_points[_draft_points.size() - 1]
-	if start_pos.distance_to(end_pos) < 1.5:
-		print("[WARN] Segment too short (<1.5m), ignored")
-		_draft_points.clear()
-		_first_point_guided = false
-		_draft_start_snap = null
-		_invalidate_preview_cache()
-		_sync_tool_buttons()
-		return
-
-	_graph.push_undo_snapshot()
-	var start_attach: Dictionary = _resolve_endpoint_attachment(_graph, _draft_start_snap, start_pos)
-	var end_attach: Dictionary = _resolve_endpoint_attachment(_graph, _current_snap, end_pos)
-	var start_id: String = str(start_attach.get("node_id", ""))
-	var end_id: String = str(end_attach.get("node_id", ""))
-	if start_id == end_id:
-		print("[WARN] Self-loop on same node (", start_id, ") ignored")
-		_graph.undo()
-		_draft_points.clear()
-		_first_point_guided = false
-		_draft_start_snap = null
-		_invalidate_preview_cache()
-		_sync_tool_buttons()
-		return
-
-	var final_pts: Array[Vector3] = []
-	for dp in _draft_points:
-		final_pts.append(dp)
-	final_pts[0] = start_attach.get("pos", start_pos)
-	final_pts[final_pts.size() - 1] = end_attach.get("pos", end_pos)
-
-	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
-	var ctrl: Dictionary = BezierPlacement.build_from_click_points(final_pts, placement_mode, bend_offset)
-	var p0: Vector3 = ctrl.get("p0", final_pts[0])
-	var p1: Vector3 = ctrl.get("p1", final_pts[0])
-	var p2: Vector3 = ctrl.get("p2", final_pts[final_pts.size() - 1])
-	var p3: Vector3 = ctrl.get("p3", final_pts[final_pts.size() - 1])
-	print("[BUILD COMMIT] mode=", int(placement_mode), " clicks=", final_pts, " -> p0=", p0, " p1=", p1, " p2=", p2, " p3=", p3)
-
-	var seg: RoadSegment = _graph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
-	if seg != null:
-		var start_node: JunctionNode = _graph.nodes.get(start_id)
-		var end_node: JunctionNode = _graph.nodes.get(end_id)
-		var s_kind: String = start_node.kind_label() if start_node != null else "?"
-		var e_kind: String = end_node.kind_label() if end_node != null else "?"
-		var off_tag: String = ""
-		if bool(start_attach.get("offset_attached", false)):
-			off_tag += " [OFFSET_START]"
-		if bool(end_attach.get("offset_attached", false)):
-			off_tag += " [OFFSET_END]"
-		print("[GRAPH] Created ", seg.id, " (", start_id, "[", s_kind, "] -> ", end_id, "[", e_kind, "]) len=", snappedf(seg.get_length(), 0.01), "m pattern=", rt.pattern, off_tag)
-		print("[GRAPH] ", _graph.debug_summary())
-
-	_draft_points.clear()
-	_first_point_guided = false
-	_draft_start_snap = null
-	_invalidate_preview_cache()
-	_sync_tool_buttons()
 
 func _handle_tool_left_click(hit_pos: Vector3) -> void:
 	match _active_tool:
@@ -1219,6 +1026,413 @@ func _rebuild_junction_polygons() -> void:
 		_poly_mesh.surface_add_vertex(tri_verts[i])
 	_poly_mesh.surface_end()
 
+func _build_lane_block_offsets(exist_rt: RoadType, new_half_w: float) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if exist_rt == null or exist_rt.lanes.is_empty():
+		return out
+
+	var exist_hw: float = exist_rt.total_width * 0.5
+	var boundaries: Array[float] = [-exist_hw]
+	var cursor: float = -exist_hw
+	for l in exist_rt.lanes:
+		cursor += l.width
+		boundaries.append(cursor)
+
+	var seen: Array[float] = []
+	var push_unique := func(val: float, tag: String) -> void:
+		for s in seen:
+			if absf(s - val) < 0.05:
+				return
+		seen.append(val)
+		out.append({"offset": val, "tag": tag})
+
+	# Always include exact flush-left and flush-right border alignments (works for narrower OR wider new roads!)
+	push_unique.call(-exist_hw + new_half_w, "LANE_FLUSH_L")
+	push_unique.call(exist_hw - new_half_w, "LANE_FLUSH_R")
+
+	# Contiguous interior lane-to-lane alignments along every existing lane boundary
+	for b in boundaries:
+		var cand_l: float = b + new_half_w
+		if cand_l >= -exist_hw + new_half_w - 0.05 and cand_l <= exist_hw - new_half_w + 0.05:
+			push_unique.call(cand_l, "LANE_ALIGN")
+		var cand_r: float = b - new_half_w
+		if cand_r >= -exist_hw + new_half_w - 0.05 and cand_r <= exist_hw - new_half_w + 0.05:
+			push_unique.call(cand_r, "LANE_ALIGN")
+
+	push_unique.call(0.0, "LANE_CENTER")
+	return out
+
+func _refine_lane_block_snap(snap: SnapResult, raw_hit: Vector3) -> void:
+	_snap_align_valid = false
+	if snap == null or snap.snap_type != SnapResult.SnapType.LANE:
+		return
+	var seg: RoadSegment = _graph.segments.get(snap.target_id)
+	if seg == null or seg.road_type == null:
+		return
+
+	var t_use: float = clampf(snap.curve_t, 0.0, 1.0)
+	var start_thresh: float = maxf(0.08, seg.t_cut_start + 0.03)
+	var end_thresh: float = minf(0.92, seg.t_cut_end - 0.03)
+	if t_use <= start_thresh:
+		t_use = 0.0
+	elif t_use >= end_thresh:
+		t_use = 1.0
+
+	var base_pt: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
+	var tan_v: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
+	var flat_tan: Vector3 = Vector3(tan_v.x, 0.0, tan_v.z)
+	if flat_tan.length_squared() < 0.00001:
+		return
+	flat_tan = flat_tan.normalized()
+	var right_v: Vector3 = flat_tan.cross(Vector3.UP).normalized()
+
+	var new_rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+	var new_hw: float = new_rt.total_width * 0.5
+	var cands: Array[Dictionary] = _build_lane_block_offsets(seg.road_type, new_hw)
+	if cands.is_empty():
+		return
+
+	var raw_lat: float = (Vector3(raw_hit.x, 0.0, raw_hit.z) - Vector3(base_pt.x, 0.0, base_pt.z)).dot(right_v)
+	var best_off: float = float(cands[0]["offset"])
+	var best_tag: String = str(cands[0]["tag"])
+	var best_dist: float = absf(raw_lat - best_off)
+	for c in cands:
+		var coff: float = float(c["offset"])
+		var d: float = absf(raw_lat - coff)
+		if d < best_dist:
+			best_dist = d
+			best_off = coff
+			best_tag = str(c["tag"])
+
+	var snapped_pt: Vector3 = base_pt + right_v * best_off
+	snap.position = Vector3(snapped_pt.x, 0.05, snapped_pt.z)
+	snap.curve_t = t_use
+	snap.label = "%s(%s)" % [best_tag, seg.id]
+
+	_snap_align_valid = true
+	_snap_align_left = snap.position - right_v * new_hw
+	_snap_align_right = snap.position + right_v * new_hw
+	_snap_align_tangent = flat_tan
+
+func _invalidate_preview_cache() -> void:
+	_preview_graph = null
+	_preview_cache_key = ""
+	_preview_affected_nodes.clear()
+	_preview_seg_id = ""
+	_preview_replaced_segs.clear()
+	_preview_extra_segs.clear()
+
+func _resolve_endpoint_attachment(
+	graph: RoadGraph,
+	snap: SnapResult,
+	fallback_pos: Vector3,
+	split_history: Dictionary = {}
+) -> Dictionary:
+	if snap != null:
+		if snap.snap_type == SnapResult.SnapType.NODE and graph.nodes.has(snap.target_id):
+			var n: JunctionNode = graph.nodes.get(snap.target_id)
+			return {"node_id": n.id, "pos": n.anchor_pos, "offset_attached": false, "did_split": false}
+
+		if snap.snap_type == SnapResult.SnapType.LANE or snap.snap_type == SnapResult.SnapType.SEGMENT:
+			var target_seg_id: String = snap.target_id
+			var target_t: float = clampf(snap.curve_t, 0.0, 1.0)
+
+			# Remap if an earlier endpoint in the same build just split this exact segment
+			while not graph.segments.has(target_seg_id) and split_history.has(target_seg_id):
+				var rec: Dictionary = split_history.get(target_seg_id, {})
+				var st: float = float(rec.get("split_t", 0.5))
+				if absf(target_t - st) < 0.02:
+					var existing_mid_id: String = str(rec.get("node_id", ""))
+					var existing_mid: JunctionNode = graph.nodes.get(existing_mid_id)
+					if existing_mid != null:
+						var is_mid_off: bool = Geom2D.xz(fallback_pos).distance_to(Geom2D.xz(existing_mid.anchor_pos)) > 0.25
+						var mid_pos: Vector3 = fallback_pos if is_mid_off else existing_mid.anchor_pos
+						return {"node_id": existing_mid_id, "pos": mid_pos, "offset_attached": is_mid_off, "did_split": false}
+					break
+				elif target_t < st:
+					target_seg_id = str(rec.get("left_seg_id", ""))
+					target_t = target_t / maxf(st, 0.0001)
+				else:
+					target_seg_id = str(rec.get("right_seg_id", ""))
+					target_t = (target_t - st) / maxf(1.0 - st, 0.0001)
+
+			if graph.segments.has(target_seg_id):
+				var sres: Dictionary = graph.split_segment_at_t(target_seg_id, target_t)
+				if bool(sres.get("ok", false)):
+					var resolved_nid: String = str(sres.get("node_id", ""))
+					var did_split: bool = bool(sres.get("did_split", false))
+					if did_split:
+						split_history[target_seg_id] = sres
+					var node_ref: JunctionNode = graph.nodes.get(resolved_nid)
+					var attach_pos: Vector3 = fallback_pos
+					var is_off: bool = false
+					if node_ref != null:
+						if snap.snap_type == SnapResult.SnapType.SEGMENT:
+							attach_pos = node_ref.anchor_pos
+							is_off = false
+						else:
+							is_off = Geom2D.xz(attach_pos).distance_to(Geom2D.xz(node_ref.anchor_pos)) > 0.25
+							if not is_off:
+								attach_pos = node_ref.anchor_pos
+					return {
+						"node_id": resolved_nid,
+						"pos": attach_pos,
+						"offset_attached": is_off,
+						"did_split": did_split,
+						"split_info": sres,
+						"orig_seg_id": target_seg_id
+					}
+
+	var containing_id: String = _find_junction_containing_point(graph, fallback_pos)
+	if not containing_id.is_empty():
+		var cnode: JunctionNode = graph.nodes.get(containing_id)
+		var is_off: bool = Geom2D.xz(fallback_pos).distance_to(Geom2D.xz(cnode.anchor_pos)) > 0.25
+		return {"node_id": containing_id, "pos": fallback_pos, "offset_attached": is_off, "did_split": false}
+
+	var nid: String = graph.ensure_node_at(fallback_pos)
+	return {"node_id": nid, "pos": fallback_pos, "offset_attached": false, "did_split": false}
+
+func _refresh_live_preview() -> void:
+	if _active_tool != ActiveTool.BUILD or _draft_points.is_empty():
+		_invalidate_preview_cache()
+		return
+
+	var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
+	if _draft_points[0].distance_to(cursor_pt) < 1.0:
+		_invalidate_preview_cache()
+		return
+
+	var key_parts: Array[String] = [
+		str(int(placement_mode)),
+		road_pattern,
+		str(_graph.nodes.size()),
+		str(_graph.segments.size()),
+		str(_draft_points.size()),
+		"%.2f,%.2f" % [cursor_pt.x, cursor_pt.z],
+		_current_snap.label
+	]
+	for dp in _draft_points:
+		key_parts.append("%.2f,%.2f" % [dp.x, dp.z])
+	var cache_key: String = "|".join(key_parts)
+	if cache_key == _preview_cache_key and _preview_graph != null:
+		return
+
+	_preview_cache_key = cache_key
+	_preview_affected_nodes.clear()
+	_preview_seg_id = ""
+	_preview_replaced_segs.clear()
+	_preview_extra_segs.clear()
+
+	var pgraph := RoadGraph.new()
+	pgraph.from_snapshot(_graph.to_snapshot())
+
+	var preview_pts: Array[Vector3] = []
+	for dp in _draft_points:
+		preview_pts.append(dp)
+	preview_pts.append(cursor_pt)
+
+	var split_history: Dictionary = {}
+	var start_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _draft_start_snap, preview_pts[0], split_history)
+	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _current_snap, cursor_pt, split_history)
+	var start_id: String = str(start_attach.get("node_id", ""))
+	var end_id: String = str(end_attach.get("node_id", ""))
+	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
+		_preview_graph = null
+		return
+
+	preview_pts[0] = start_attach.get("pos", preview_pts[0])
+	preview_pts[preview_pts.size() - 1] = end_attach.get("pos", cursor_pt)
+
+	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+	var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
+	var p0: Vector3 = ctrl.get("p0", preview_pts[0])
+	var p1: Vector3 = ctrl.get("p1", preview_pts[0])
+	var p2: Vector3 = ctrl.get("p2", preview_pts[preview_pts.size() - 1])
+	var p3: Vector3 = ctrl.get("p3", preview_pts[preview_pts.size() - 1])
+
+	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+	if pseg == null:
+		_preview_graph = null
+		return
+
+	_preview_graph = pgraph
+	_preview_seg_id = pseg.id
+	_preview_affected_nodes.append(start_id)
+	if not _preview_affected_nodes.has(end_id):
+		_preview_affected_nodes.append(end_id)
+
+	for orig_key in split_history.keys():
+		var orig_id: String = str(orig_key)
+		if _graph.segments.has(orig_id) and not _preview_replaced_segs.has(orig_id):
+			_preview_replaced_segs.append(orig_id)
+		var rec: Dictionary = split_history.get(orig_key, {})
+		for child_key in ["left_seg_id", "right_seg_id"]:
+			var cid: String = str(rec.get(child_key, ""))
+			if not cid.is_empty() and pgraph.segments.has(cid) and not _preview_extra_segs.has(cid):
+				_preview_extra_segs.append(cid)
+		for nkey in ["node_id", "start_node_id", "end_node_id"]:
+			var nid: String = str(rec.get(nkey, ""))
+			if not nid.is_empty() and not _preview_affected_nodes.has(nid):
+				_preview_affected_nodes.append(nid)
+
+func _handle_left_click(pt: Vector3) -> void:
+	var clean_pt: Vector3 = Vector3(pt.x, 0.05, pt.z)
+	if _draft_points.size() > 0:
+		var prev: Vector3 = _draft_points[_draft_points.size() - 1]
+		if prev.distance_to(clean_pt) < 1.5:
+			print("[WARN] Point too close to previous point (<1.5m), ignored")
+			return
+
+	if _draft_points.is_empty():
+		_first_point_guided = false
+		_first_point_guide_dir = Vector3.ZERO
+		_draft_start_snap = _current_snap
+		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE:
+			var g_vec: Vector3 = _current_snap.guide_end - _current_snap.guide_start
+			g_vec.y = 0.0
+			if g_vec.length_squared() > 0.0001:
+				_first_point_guided = true
+				_first_point_guide_dir = g_vec.normalized()
+				print("[GUIDE1] Captured guideline dir for 2nd point: ", _first_point_guide_dir)
+
+	_draft_points.append(clean_pt)
+	var needed: int = _required_clicks_for_mode()
+	print("[BUILD] Point ", _draft_points.size(), "/", needed, " set @ ", clean_pt)
+
+	if _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+		print("[PREVIEW] Now showing SIMPLE CURVE until 3rd click")
+	elif _draft_points.size() == 3 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+		print("[PREVIEW] Now showing S-CURVE until 4th click")
+	elif _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.CURVE:
+		print("[PREVIEW] Now showing CURVE until 3rd click")
+
+	if _draft_points.size() < needed:
+		_sync_tool_buttons()
+		return
+
+	var start_pos: Vector3 = _draft_points[0]
+	var end_pos: Vector3 = _draft_points[_draft_points.size() - 1]
+	if start_pos.distance_to(end_pos) < 1.5:
+		print("[WARN] Segment too short (<1.5m), ignored")
+		_draft_points.clear()
+		_first_point_guided = false
+		_draft_start_snap = null
+		_invalidate_preview_cache()
+		_sync_tool_buttons()
+		return
+
+	_graph.push_undo_snapshot()
+	var split_history: Dictionary = {}
+	var start_attach: Dictionary = _resolve_endpoint_attachment(_graph, _draft_start_snap, start_pos, split_history)
+	var end_attach: Dictionary = _resolve_endpoint_attachment(_graph, _current_snap, end_pos, split_history)
+	var start_id: String = str(start_attach.get("node_id", ""))
+	var end_id: String = str(end_attach.get("node_id", ""))
+	if start_id == end_id:
+		print("[WARN] Self-loop on same node (", start_id, ") ignored")
+		_graph.undo()
+		_draft_points.clear()
+		_first_point_guided = false
+		_draft_start_snap = null
+		_invalidate_preview_cache()
+		_sync_tool_buttons()
+		return
+
+	for orig_key in split_history.keys():
+		var srec: Dictionary = split_history.get(orig_key, {})
+		print("[GRAPH] Split ", str(orig_key), " @ t=", snappedf(float(srec.get("split_t", 0.0)), 0.01),
+			" -> ", str(srec.get("node_id", "")),
+			" (", str(srec.get("left_seg_id", "")), " + ", str(srec.get("right_seg_id", "")), ")")
+
+	var final_pts: Array[Vector3] = []
+	for dp in _draft_points:
+		final_pts.append(dp)
+	final_pts[0] = start_attach.get("pos", start_pos)
+	final_pts[final_pts.size() - 1] = end_attach.get("pos", end_pos)
+
+	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+	var ctrl: Dictionary = BezierPlacement.build_from_click_points(final_pts, placement_mode, bend_offset)
+	var p0: Vector3 = ctrl.get("p0", final_pts[0])
+	var p1: Vector3 = ctrl.get("p1", final_pts[0])
+	var p2: Vector3 = ctrl.get("p2", final_pts[final_pts.size() - 1])
+	var p3: Vector3 = ctrl.get("p3", final_pts[final_pts.size() - 1])
+	print("[BUILD COMMIT] mode=", int(placement_mode), " clicks=", final_pts, " -> p0=", p0, " p1=", p1, " p2=", p2, " p3=", p3)
+
+	var seg: RoadSegment = _graph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+	if seg != null:
+		var start_node: JunctionNode = _graph.nodes.get(start_id)
+		var end_node: JunctionNode = _graph.nodes.get(end_id)
+		var s_kind: String = start_node.kind_label() if start_node != null else "?"
+		var e_kind: String = end_node.kind_label() if end_node != null else "?"
+		var off_tag: String = ""
+		if bool(start_attach.get("offset_attached", false)):
+			off_tag += " [OFFSET_START]"
+		if bool(end_attach.get("offset_attached", false)):
+			off_tag += " [OFFSET_END]"
+		print("[GRAPH] Created ", seg.id, " (", start_id, "[", s_kind, "] -> ", end_id, "[", e_kind, "]) len=", snappedf(seg.get_length(), 0.01), "m pattern=", rt.pattern, off_tag)
+		print("[GRAPH] ", _graph.debug_summary())
+
+	_draft_points.clear()
+	_first_point_guided = false
+	_draft_start_snap = null
+	_invalidate_preview_cache()
+	_sync_tool_buttons()
+
+func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
+	if draw_seg == null:
+		return
+	var p0: Vector3 = draw_seg.p0
+	var p1: Vector3 = draw_seg.p1
+	var p2: Vector3 = draw_seg.p2
+	var p3: Vector3 = draw_seg.p3
+	var t0: float = draw_seg.t_cut_start
+	var t1: float = draw_seg.t_cut_end
+	var rt: RoadType = draw_seg.road_type
+	var samples: int = 28
+
+	var center_col: Color = Color(1.0, 0.85, 0.25, 1.0)
+	if is_hovered:
+		if _active_tool == ActiveTool.DEMOLISH:
+			center_col = Color(1.0, 0.2, 0.2, 1.0)
+		elif _active_tool == ActiveTool.UPGRADE:
+			center_col = Color(0.4, 1.0, 0.5, 1.0)
+		elif _active_tool == ActiveTool.FLIP:
+			center_col = Color(1.0, 0.5, 1.0, 1.0)
+
+	var center_pts: PackedVector3Array = Bezier4.sample_points_range(p0, p1, p2, p3, t0, t1, samples)
+	for i in range(samples):
+		_add_line(center_pts[i], center_pts[i + 1], center_col)
+
+	if rt != null:
+		var half_w: float = rt.total_width * 0.5
+		var left_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, -half_w, t0, t1, samples)
+		var right_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, half_w, t0, t1, samples)
+		var base_edge_col: Color = Color(0.85, 0.85, 0.85, 1.0)
+		if is_hovered:
+			base_edge_col = center_col
+
+		var left_col: Color = base_edge_col
+		var right_col: Color = base_edge_col
+		if _active_tool == ActiveTool.LANE_DRAG and not _dragging_edge and str(_hover_edge.get("seg_id", "")) == draw_seg.id:
+			var h_side: RoadEditOps.EdgeSide = _hover_edge.get("side", RoadEditOps.EdgeSide.RIGHT) as RoadEditOps.EdgeSide
+			if h_side == RoadEditOps.EdgeSide.LEFT:
+				left_col = Color(0.2, 1.0, 0.4, 1.0)
+			else:
+				right_col = Color(0.2, 1.0, 0.4, 1.0)
+
+		for i in range(samples):
+			_add_line(left_edge[i], left_edge[i + 1], left_col)
+			_add_line(right_edge[i], right_edge[i + 1], right_col)
+
+		for l in rt.lanes:
+			var lpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, l.lateral_offset, t0, t1, samples)
+			var is_fwd: bool = (l.direction == LaneDef.Direction.FORWARD)
+			var lcol: Color = Color(0.25, 0.82, 1.0, 1.0) if is_fwd else Color(1.0, 0.4, 0.25, 1.0)
+			if is_hovered and _active_tool == ActiveTool.DEMOLISH:
+				lcol = Color(1.0, 0.25, 0.25, 1.0)
+			for i in range(samples):
+				_add_line(lpts[i], lpts[i + 1], lcol)
+			_draw_lane_direction_arrows(lpts, is_fwd, lcol)
+
 func _rebuild_visuals() -> void:
 	_refresh_live_preview()
 	_hover_junction_id = _find_junction_containing_point(_graph, _current_snap.position) if _active_tool == ActiveTool.BUILD else ""
@@ -1253,62 +1467,19 @@ func _rebuild_visuals() -> void:
 
 	for s_item in _graph.segments.values():
 		var seg: RoadSegment = s_item
+		if has_live_preview and _preview_replaced_segs.has(seg.id):
+			continue
 		var draw_seg: RoadSegment = seg
 		if has_live_preview and _preview_graph.segments.has(seg.id):
 			draw_seg = _preview_graph.segments.get(seg.id)
-		var p0: Vector3 = draw_seg.p0
-		var p1: Vector3 = draw_seg.p1
-		var p2: Vector3 = draw_seg.p2
-		var p3: Vector3 = draw_seg.p3
-		var t0: float = draw_seg.t_cut_start
-		var t1: float = draw_seg.t_cut_end
-		var rt: RoadType = draw_seg.road_type
-		var samples: int = 28
-
 		var is_hovered: bool = (seg.id == _hover_seg_id) and (_active_tool != ActiveTool.BUILD) and (_active_tool != ActiveTool.LANE_DRAG)
-		var center_col: Color = Color(1.0, 0.85, 0.25, 1.0)
-		if is_hovered:
-			if _active_tool == ActiveTool.DEMOLISH:
-				center_col = Color(1.0, 0.2, 0.2, 1.0)
-			elif _active_tool == ActiveTool.UPGRADE:
-				center_col = Color(0.4, 1.0, 0.5, 1.0)
-			elif _active_tool == ActiveTool.FLIP:
-				center_col = Color(1.0, 0.5, 1.0, 1.0)
+		_draw_road_segment(draw_seg, is_hovered)
 
-		var center_pts: PackedVector3Array = Bezier4.sample_points_range(p0, p1, p2, p3, t0, t1, samples)
-		for i in range(samples):
-			_add_line(center_pts[i], center_pts[i + 1], center_col)
-
-		if rt != null:
-			var half_w: float = rt.total_width * 0.5
-			var left_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, -half_w, t0, t1, samples)
-			var right_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, half_w, t0, t1, samples)
-			var base_edge_col: Color = Color(0.85, 0.85, 0.85, 1.0)
-			if is_hovered:
-				base_edge_col = center_col
-
-			var left_col: Color = base_edge_col
-			var right_col: Color = base_edge_col
-			if _active_tool == ActiveTool.LANE_DRAG and not _dragging_edge and str(_hover_edge.get("seg_id", "")) == seg.id:
-				var h_side: RoadEditOps.EdgeSide = _hover_edge.get("side", RoadEditOps.EdgeSide.RIGHT) as RoadEditOps.EdgeSide
-				if h_side == RoadEditOps.EdgeSide.LEFT:
-					left_col = Color(0.2, 1.0, 0.4, 1.0)
-				else:
-					right_col = Color(0.2, 1.0, 0.4, 1.0)
-
-			for i in range(samples):
-				_add_line(left_edge[i], left_edge[i + 1], left_col)
-				_add_line(right_edge[i], right_edge[i + 1], right_col)
-
-			for l in rt.lanes:
-				var lpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, l.lateral_offset, t0, t1, samples)
-				var is_fwd: bool = (l.direction == LaneDef.Direction.FORWARD)
-				var lcol: Color = Color(0.25, 0.82, 1.0, 1.0) if is_fwd else Color(1.0, 0.4, 0.25, 1.0)
-				if is_hovered and _active_tool == ActiveTool.DEMOLISH:
-					lcol = Color(1.0, 0.25, 0.25, 1.0)
-				for i in range(samples):
-					_add_line(lpts[i], lpts[i + 1], lcol)
-				_draw_lane_direction_arrows(lpts, is_fwd, lcol)
+	if has_live_preview:
+		for esid in _preview_extra_segs:
+			var eseg: RoadSegment = _preview_graph.segments.get(esid)
+			if eseg != null:
+				_draw_road_segment(eseg, false)
 
 	if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
 		var dseg: RoadSegment = _graph.segments.get(_drag_seg_id)
@@ -1400,91 +1571,3 @@ func _rebuild_visuals() -> void:
 
 	_line_mesh.surface_end()
 	_rebuild_junction_polygons()
-
-func _build_lane_block_offsets(exist_rt: RoadType, new_half_w: float) -> Array[Dictionary]:
-	var out: Array[Dictionary] = []
-	if exist_rt == null or exist_rt.lanes.is_empty():
-		return out
-
-	var exist_hw: float = exist_rt.total_width * 0.5
-	var boundaries: Array[float] = [-exist_hw]
-	var cursor: float = -exist_hw
-	for l in exist_rt.lanes:
-		cursor += l.width
-		boundaries.append(cursor)
-
-	var seen: Array[float] = []
-	var push_unique := func(val: float, tag: String) -> void:
-		for s in seen:
-			if absf(s - val) < 0.05:
-				return
-		seen.append(val)
-		out.append({"offset": val, "tag": tag})
-
-	# Always include exact flush-left and flush-right border alignments (works for narrower OR wider new roads!)
-	push_unique.call(-exist_hw + new_half_w, "LANE_FLUSH_L")
-	push_unique.call(exist_hw - new_half_w, "LANE_FLUSH_R")
-
-	# Contiguous interior lane-to-lane alignments along every existing lane boundary
-	for b in boundaries:
-		var cand_l: float = b + new_half_w
-		if cand_l >= -exist_hw + new_half_w - 0.05 and cand_l <= exist_hw - new_half_w + 0.05:
-			push_unique.call(cand_l, "LANE_ALIGN")
-		var cand_r: float = b - new_half_w
-		if cand_r >= -exist_hw + new_half_w - 0.05 and cand_r <= exist_hw - new_half_w + 0.05:
-			push_unique.call(cand_r, "LANE_ALIGN")
-
-	push_unique.call(0.0, "LANE_CENTER")
-	return out
-
-func _refine_lane_block_snap(snap: SnapResult, raw_hit: Vector3) -> void:
-	_snap_align_valid = false
-	if snap == null or snap.snap_type != SnapResult.SnapType.LANE:
-		return
-	var seg: RoadSegment = _graph.segments.get(snap.target_id)
-	if seg == null or seg.road_type == null:
-		return
-
-	var t_use: float = clampf(snap.curve_t, 0.0, 1.0)
-	var start_thresh: float = maxf(0.08, seg.t_cut_start + 0.03)
-	var end_thresh: float = minf(0.92, seg.t_cut_end - 0.03)
-	if t_use <= start_thresh:
-		t_use = 0.0
-	elif t_use >= end_thresh:
-		t_use = 1.0
-
-	var base_pt: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
-	var tan_v: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
-	var flat_tan: Vector3 = Vector3(tan_v.x, 0.0, tan_v.z)
-	if flat_tan.length_squared() < 0.00001:
-		return
-	flat_tan = flat_tan.normalized()
-	var right_v: Vector3 = flat_tan.cross(Vector3.UP).normalized()
-
-	var new_rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
-	var new_hw: float = new_rt.total_width * 0.5
-	var cands: Array[Dictionary] = _build_lane_block_offsets(seg.road_type, new_hw)
-	if cands.is_empty():
-		return
-
-	var raw_lat: float = (Vector3(raw_hit.x, 0.0, raw_hit.z) - Vector3(base_pt.x, 0.0, base_pt.z)).dot(right_v)
-	var best_off: float = float(cands[0]["offset"])
-	var best_tag: String = str(cands[0]["tag"])
-	var best_dist: float = absf(raw_lat - best_off)
-	for c in cands:
-		var coff: float = float(c["offset"])
-		var d: float = absf(raw_lat - coff)
-		if d < best_dist:
-			best_dist = d
-			best_off = coff
-			best_tag = str(c["tag"])
-
-	var snapped_pt: Vector3 = base_pt + right_v * best_off
-	snap.position = Vector3(snapped_pt.x, 0.05, snapped_pt.z)
-	snap.curve_t = t_use
-	snap.label = "%s(%s)" % [best_tag, seg.id]
-
-	_snap_align_valid = true
-	_snap_align_left = snap.position - right_v * new_hw
-	_snap_align_right = snap.position + right_v * new_hw
-	_snap_align_tangent = flat_tan

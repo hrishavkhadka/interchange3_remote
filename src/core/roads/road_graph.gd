@@ -128,8 +128,158 @@ func add_segment_between_nodes(
 	mark_segment_dirty(seg_id)
 	mark_junction_dirty(start_node_id)
 	mark_junction_dirty(end_node_id)
+	_mark_neighbor_junctions_dirty(start_node_id)
+	_mark_neighbor_junctions_dirty(end_node_id)
 	solve_dirty_junctions()
 	return seg
+
+func _mark_neighbor_junctions_dirty(node_id: String) -> void:
+	var node: JunctionNode = nodes.get(node_id)
+	if node == null:
+		return
+	for pid in node.port_ids:
+		var port: ConnectionPort = ports.get(pid)
+		if port == null:
+			continue
+		var seg: RoadSegment = segments.get(port.segment_id)
+		if seg == null:
+			continue
+		var far_pid: String = seg.end_port_id if port.is_start else seg.start_port_id
+		var far_port: ConnectionPort = ports.get(far_pid)
+		if far_port != null and not far_port.node_id.is_empty():
+			mark_junction_dirty(far_port.node_id)
+
+# Splits an existing segment at parameter t in (0, 1) via exact De Casteljau subdivision.
+# If t falls inside an existing cutback or within min_end_margin_m of either end,
+# returns the existing endpoint node without splitting.
+func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5) -> Dictionary:
+	var seg: RoadSegment = segments.get(seg_id)
+	if seg == null:
+		return {"ok": false, "node_id": "", "did_split": false}
+
+	var old_start_port: ConnectionPort = ports.get(seg.start_port_id)
+	var old_end_port: ConnectionPort = ports.get(seg.end_port_id)
+	if old_start_port == null or old_end_port == null:
+		return {"ok": false, "node_id": "", "did_split": false}
+
+	var start_node_id: String = old_start_port.node_id
+	var end_node_id: String = old_end_port.node_id
+	var ct: float = clampf(t, 0.0, 1.0)
+
+	var total_len: float = seg.get_length()
+	var margin_t: float = clampf(min_end_margin_m / maxf(total_len, 0.1), 0.04, 0.45)
+	var start_guard: float = maxf(margin_t, seg.t_cut_start + 0.02)
+	var end_guard: float = minf(1.0 - margin_t, seg.t_cut_end - 0.02)
+
+	if start_guard >= end_guard:
+		var near_nid: String = start_node_id if ct < 0.5 else end_node_id
+		return {"ok": true, "node_id": near_nid, "did_split": false, "split_t": ct}
+	if ct <= start_guard:
+		return {"ok": true, "node_id": start_node_id, "did_split": false, "split_t": ct}
+	if ct >= end_guard:
+		return {"ok": true, "node_id": end_node_id, "did_split": false, "split_t": ct}
+
+	var sp: Dictionary = Bezier4.split_at(seg.p0, seg.p1, seg.p2, seg.p3, ct)
+	var split_pt_raw: Vector3 = sp.get("point", seg.p0)
+	var split_pt: Vector3 = Vector3(split_pt_raw.x, 0.05, split_pt_raw.z)
+	var left_d: Dictionary = sp.get("left", {})
+	var right_d: Dictionary = sp.get("right", {})
+
+	var mid_nid: String = "node_%d" % _next_node_num
+	_next_node_num += 1
+	var mid_node := JunctionNode.new()
+	mid_node.id = mid_nid
+	mid_node.anchor_pos = split_pt
+	mid_node.kind = JunctionNode.NodeKind.CONTINUATION
+	nodes[mid_nid] = mid_node
+
+	var left_seg_id: String = "seg_%d" % _next_seg_num
+	_next_seg_num += 1
+	var right_seg_id: String = "seg_%d" % _next_seg_num
+	_next_seg_num += 1
+
+	var mid_left_pid: String = "port_%d" % _next_port_num
+	_next_port_num += 1
+	var mid_left_port := ConnectionPort.new()
+	mid_left_port.id = mid_left_pid
+	mid_left_port.node_id = mid_nid
+	mid_left_port.segment_id = left_seg_id
+	mid_left_port.is_start = false
+	mid_left_port.world_pos = split_pt
+	mid_left_port.offset_mode = ConnectionPort.OffsetMode.CENTER
+	mid_left_port.local_offset_xz = Vector2.ZERO
+	ports[mid_left_pid] = mid_left_port
+	mid_node.port_ids.append(mid_left_pid)
+
+	var mid_right_pid: String = "port_%d" % _next_port_num
+	_next_port_num += 1
+	var mid_right_port := ConnectionPort.new()
+	mid_right_port.id = mid_right_pid
+	mid_right_port.node_id = mid_nid
+	mid_right_port.segment_id = right_seg_id
+	mid_right_port.is_start = true
+	mid_right_port.world_pos = split_pt
+	mid_right_port.offset_mode = ConnectionPort.OffsetMode.CENTER
+	mid_right_port.local_offset_xz = Vector2.ZERO
+	ports[mid_right_pid] = mid_right_port
+	mid_node.port_ids.append(mid_right_pid)
+
+	old_start_port.segment_id = left_seg_id
+	old_end_port.segment_id = right_seg_id
+
+	var rt_left: RoadType = null
+	var rt_right: RoadType = null
+	if seg.road_type != null:
+		rt_left = RoadType.from_pattern(seg.road_type.pattern, seg.road_type.lane_width)
+		rt_right = RoadType.from_pattern(seg.road_type.pattern, seg.road_type.lane_width)
+
+	var left_seg := RoadSegment.new()
+	left_seg.id = left_seg_id
+	left_seg.road_type = rt_left
+	left_seg.p0 = left_d.get("p0", seg.p0)
+	left_seg.p1 = left_d.get("p1", seg.p0)
+	left_seg.p2 = left_d.get("p2", split_pt)
+	left_seg.p3 = split_pt
+	left_seg.start_port_id = old_start_port.id
+	left_seg.end_port_id = mid_left_pid
+	left_seg.rebuild_lut()
+
+	var right_seg := RoadSegment.new()
+	right_seg.id = right_seg_id
+	right_seg.road_type = rt_right
+	right_seg.p0 = split_pt
+	right_seg.p1 = right_d.get("p1", split_pt)
+	right_seg.p2 = right_d.get("p2", seg.p3)
+	right_seg.p3 = right_d.get("p3", seg.p3)
+	right_seg.start_port_id = mid_right_pid
+	right_seg.end_port_id = old_end_port.id
+	right_seg.rebuild_lut()
+
+	segments.erase(seg_id)
+	dirty_segments.erase(seg_id)
+	segments[left_seg_id] = left_seg
+	segments[right_seg_id] = right_seg
+
+	_refresh_node_kind(start_node_id)
+	_refresh_node_kind(mid_nid)
+	_refresh_node_kind(end_node_id)
+	mark_segment_dirty(left_seg_id)
+	mark_segment_dirty(right_seg_id)
+	mark_junction_dirty(start_node_id)
+	mark_junction_dirty(mid_nid)
+	mark_junction_dirty(end_node_id)
+	solve_dirty_junctions()
+
+	return {
+		"ok": true,
+		"node_id": mid_nid,
+		"did_split": true,
+		"left_seg_id": left_seg_id,
+		"right_seg_id": right_seg_id,
+		"split_t": ct,
+		"start_node_id": start_node_id,
+		"end_node_id": end_node_id
+	}
 
 func _refresh_node_kind(node_id: String) -> void:
 	var node: JunctionNode = nodes.get(node_id)

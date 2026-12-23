@@ -25,8 +25,25 @@ static func eval_unit_tangent(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3
 		return (p3 - p0).normalized()
 	return tan_vec.normalized()
 
+# Exact De Casteljau subdivision of a cubic Bezier at t in [0.0, 1.0].
+# Left curve parameter u maps to original t = u * ct.
+# Right curve parameter v maps to original t = ct + v * (1.0 - ct).
+static func split_at(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Dictionary:
+	var ct: float = clampf(t, 0.0, 1.0)
+	var q0: Vector3 = p0.lerp(p1, ct)
+	var q1: Vector3 = p1.lerp(p2, ct)
+	var q2: Vector3 = p2.lerp(p3, ct)
+	var r0: Vector3 = q0.lerp(q1, ct)
+	var r1: Vector3 = q1.lerp(q2, ct)
+	var mid: Vector3 = r0.lerp(r1, ct)
+	return {
+		"point": mid,
+		"left": {"p0": p0, "p1": q0, "p2": r0, "p3": mid},
+		"right": {"p0": mid, "p1": r1, "p2": q2, "p3": p3}
+	}
+
 static func sample_points(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, segments: int = 32) -> PackedVector3Array:
-	var count: int = max(segments, 1)
+	var count: int = maxi(segments, 1)
 	var pts := PackedVector3Array()
 	pts.resize(count + 1)
 	for i in range(count + 1):
