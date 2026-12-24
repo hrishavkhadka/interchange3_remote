@@ -263,11 +263,16 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		cutbacks[i] = clampf(cutbacks[i], 0.0, max_cutbacks[i])
 
 	# Step 3: Iterative rebalancing (Forward-Facing Arms + Parallel Sibling Alignment + Ribbon Clearance)
+# Step 3: Iterative rebalancing (Forward-Facing Arms + Lane Turn Clearance + Parallel Sibling Alignment + Ribbon Clearance)
 	var mouth_data: Array[Dictionary] = _evaluate_all_mouths(leg_entries, cutbacks)
 	for _iter in range(20):
 		var adjusted: bool = false
 
 		if _enforce_forward_facing_corners(mouth_data, pair_meta, cutbacks, max_cutbacks):
+			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+			adjusted = true
+
+		if _enforce_lane_turn_clearance(leg_entries, mouth_data, cutbacks, max_cutbacks):
 			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
 			adjusted = true
 
@@ -294,7 +299,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 
 		if not adjusted:
 			break
-
+			
 	# Step 4A: Generate default compatible lane-to-lane Bezier connections at final mouths
 	node.default_lane_connections = _build_default_lane_connections(leg_entries, mouth_data)
 
@@ -397,31 +402,31 @@ static func _get_sorted_port_lanes(port: ConnectionPort, mouth: Dictionary, want
 static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
 	return float(a.get("lat_key", 0.0)) < float(b.get("lat_key", 0.0))
 
-static func _cmp_target_order(a: Dictionary, b: Dictionary) -> bool:
-	var ta: float = float(a.get("turn_rad", 0.0))
-	var tb: float = float(b.get("turn_rad", 0.0))
-	if absf(ta - tb) > deg_to_rad(10.0):
-		return ta < tb
-	return float(a.get("lat_bias", 0.0)) < float(b.get("lat_bias", 0.0))
+#static func _cmp_target_order(a: Dictionary, b: Dictionary) -> bool:
+#	var ta: float = float(a.get("turn_rad", 0.0))
+#	var tb: float = float(b.get("turn_rad", 0.0))
+#	if absf(ta - tb) > deg_to_rad(10.0):
+#		return ta < tb
+#	return float(a.get("lat_bias", 0.0)) < float(b.get("lat_bias", 0.0))
 
-static func _map_lane_slice_monotonic(n_src: int, n_dst: int, src_offset: int) -> Array[Vector2i]:
-	var pairs: Array[Vector2i] = []
-	if n_src <= 0 or n_dst <= 0:
-		return pairs
-	if n_src == n_dst:
-		for k in range(n_src):
-			pairs.append(Vector2i(src_offset + k, k))
-	elif n_src > n_dst:
-		for s in range(n_src):
-			var d: int = int(floor(float(s) * float(n_dst) / float(n_src)))
-			d = clampi(d, 0, n_dst - 1)
-			pairs.append(Vector2i(src_offset + s, d))
-	else:
-		for d in range(n_dst):
-			var s: int = int(floor(float(d) * float(n_src) / float(n_dst)))
-			s = clampi(s, 0, n_src - 1)
-			pairs.append(Vector2i(src_offset + s, d))
-	return pairs
+#static func _map_lane_slice_monotonic(n_src: int, n_dst: int, src_offset: int) -> Array[Vector2i]:
+#	var pairs: Array[Vector2i] = []
+#	if n_src <= 0 or n_dst <= 0:
+#		return pairs
+#	if n_src == n_dst:
+#		for k in range(n_src):
+#			pairs.append(Vector2i(src_offset + k, k))
+#	elif n_src > n_dst:
+#		for s in range(n_src):
+#			var d: int = int(floor(float(s) * float(n_dst) / float(n_src)))
+#			d = clampi(d, 0, n_dst - 1)
+#			pairs.append(Vector2i(src_offset + s, d))
+#	else:
+#		for d in range(n_dst):
+#			var s: int = int(floor(float(d) * float(n_src) / float(n_dst)))
+#			s = clampi(s, 0, n_src - 1)
+#			pairs.append(Vector2i(src_offset + s, d))
+#	return pairs
 
 static func _build_default_lane_connections(
 	leg_entries: Array[Dictionary],
@@ -432,7 +437,7 @@ static func _build_default_lane_connections(
 	var stream_counter: int = 0
 
 	# Temporary all-to-all placeholder: connect every incoming lane on port i
-	# to every outgoing lane on every other port j (j != i), regardless of turn angle.
+	# to every outgoing lane on every other port j (j != i), with stream-consistent Beziers.
 	for i in range(n_legs):
 		var port_a: ConnectionPort = leg_entries[i]["port"]
 		var mouth_a: Dictionary = mouth_data[i]
@@ -450,15 +455,17 @@ static func _build_default_lane_connections(
 				continue
 
 			stream_counter += 1
+			var d0: Vector2 = -mouth_a["out_cut"]
+			var d3: Vector2 = mouth_b["out_cut"]
+			var stream_beziers: Array[Dictionary] = _build_stream_beziers_2d(in_lanes, out_lanes, d0, d3)
+
+			var b_idx: int = 0
 			for s_idx in range(in_lanes.size()):
 				var src_l: Dictionary = in_lanes[s_idx]
-				var p0: Vector2 = src_l["pos"]
-				var d0: Vector2 = src_l["dir"]
 				for d_idx in range(out_lanes.size()):
 					var dst_l: Dictionary = out_lanes[d_idx]
-					var p3: Vector2 = dst_l["pos"]
-					var d3: Vector2 = dst_l["dir"]
-					var bez: Dictionary = _build_lane_bezier_2d(p0, d0, p3, d3)
+					var bez: Dictionary = stream_beziers[b_idx]
+					b_idx += 1
 					var lw: float = maxf(float(src_l["width"]), float(dst_l["width"]))
 					connections.append({
 						"stream_id": stream_counter,
@@ -476,168 +483,56 @@ static func _build_default_lane_connections(
 					})
 
 	return connections
-
-static func _build_lane_bezier_2d(p0: Vector2, d0: Vector2, p3: Vector2, d3: Vector2) -> Dictionary:
-	var chord: Vector2 = p3 - p0
-	var dist: float = chord.length()
-	if dist < 0.05:
-		return {"p0": p0, "p1": p0, "p2": p3, "p3": p3}
-
-	var dot_dir: float = clampf(d0.dot(d3), -1.0, 1.0)
-	if dot_dir > 0.88:
-		var h: float = clampf(dist * 0.40, 0.4, maxf(dist * 0.48, 14.0))
-		return {
-			"p0": p0,
-			"p1": p0 + d0 * h,
-			"p2": p3 - d3 * h,
-			"p3": p3
-		}
-
-	# Sharp turns / hairpins / U-turns (> ~104 deg deflection, e.g. A -> B):
-	# use compact teardrop handles so curves stay neatly inside the junction without overshooting.
-	if dot_dir < -0.25:
-		var h0_u: float = clampf(dist * 0.45 + maxf(0.0, chord.dot(d0)) * 0.35, 1.2, 24.0)
-		var h1_u: float = clampf(dist * 0.45 + maxf(0.0, chord.dot(d3)) * 0.35, 1.2, 24.0)
-		return {
-			"p0": p0,
-			"p1": p0 + d0 * h0_u,
-			"p2": p3 - d3 * h1_u,
-			"p3": p3
-		}
-
-	var ix: Dictionary = Geom2D.line_line_intersect(p0, d0, p3, -d3)
-	if bool(ix.get("hit", false)):
-		var u: float = float(ix.get("u", -1.0))
-		var v: float = float(ix.get("v", -1.0))
-		if u > 0.1 and v > 0.1 and u < dist * 2.5 and v < dist * 2.5:
-			var h0: float = clampf(u * 0.58, 0.35, dist * 1.05)
-			var h1: float = clampf(v * 0.58, 0.35, dist * 1.05)
-			return {
-				"p0": p0,
-				"p1": p0 + d0 * h0,
-				"p2": p3 - d3 * h1,
-				"p3": p3
-			}
-
-	var h_fb: float = clampf(dist * 0.38, 0.4, 16.0)
-	return {
-		"p0": p0,
-		"p1": p0 + d0 * h_fb,
-		"p2": p3 - d3 * h_fb,
-		"p3": p3
-	}
-
-static func _sample_lane_curve_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, steps: int = 16) -> PackedVector2Array:
-	var pts := PackedVector2Array()
-	var d0: Vector2 = p1 - p0
-	var d3: Vector2 = p3 - p2
-	var dist: float = p0.distance_to(p3)
-	pts.append(p0)
-	if d0.length_squared() > 0.0001 and dist > 0.3:
-		pts.append(p0 + d0.normalized() * 0.03)
-	for k in range(1, steps):
-		var t: float = float(k) / float(steps)
-		var u: float = 1.0 - t
-		var pt: Vector2 = (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
-		if pt.distance_to(pts[pts.size() - 1]) > 0.04:
-			pts.append(pt)
-	if d3.length_squared() > 0.0001 and dist > 0.3:
-		var stub3: Vector2 = p3 - d3.normalized() * 0.03
-		if stub3.distance_to(pts[pts.size() - 1]) > 0.04 and stub3.distance_to(p3) > 0.01:
-			pts.append(stub3)
-	if p3.distance_to(pts[pts.size() - 1]) > 0.01:
-		pts.append(p3)
-	return pts
-
-static func _build_between_curves_poly(pts_a: PackedVector2Array, pts_b: PackedVector2Array) -> PackedVector2Array:
-	var poly := PackedVector2Array()
-	for i in range(pts_a.size()):
-		poly.append(pts_a[i])
-	for i in range(pts_b.size() - 1, -1, -1):
-		poly.append(pts_b[i])
-	return poly
-
-static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Array[PackedVector2Array]:
-	var ribbon_polys: Array[PackedVector2Array] = []
-	var streams: Dictionary = {} # stream_id -> Dictionary[Vector2i, PackedVector2Array]
-
-	for conn in connections:
-		var p0: Vector2 = conn["p0"]
-		var p1: Vector2 = conn["p1"]
-		var p2: Vector2 = conn["p2"]
-		var p3: Vector2 = conn["p3"]
-		var lw: float = float(conn.get("width", 3.5))
-		var pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 18)
-		if pts.size() < 2:
-			continue
-
-		# 0.03m seam margin ensures adjacent lanes fuse cleanly in Clipper2 without floating-point cracks
-		var offset_res: Array[PackedVector2Array] = Geometry2D.offset_polyline(
-			pts, lw * 0.5 + 0.03, Geometry2D.JOIN_ROUND, Geometry2D.END_BUTT
-		)
-		for rp in offset_res:
-			if rp.size() >= 3:
-				ribbon_polys.append(rp)
-
-		var sid: int = int(conn.get("stream_id", 0))
-		if not streams.has(sid):
-			streams[sid] = {}
-		var s_map: Dictionary = streams[sid]
-		var key := Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0)))
-		s_map[key] = pts
-
-	# Bridge strictly adjacent fan pairs sharing a source or destination lane
-	# so all-to-all crossing curves never leave pinhole slits or create bowtie strips.
-	for s_map_item in streams.values():
-		var s_map: Dictionary = s_map_item
-		for key_item in s_map.keys():
-			var k: Vector2i = key_item
-			var pts_a: PackedVector2Array = s_map[k]
-			for next_k in [Vector2i(k.x + 1, k.y), Vector2i(k.x, k.y + 1)]:
-				if s_map.has(next_k):
-					var pts_b: PackedVector2Array = s_map[next_k]
-					var strip: PackedVector2Array = _build_between_curves_poly(pts_a, pts_b)
-					var cleaned_strip: PackedVector2Array = Geom2D.clean_polygon(strip, 0.02)
-					if cleaned_strip.size() >= 3 and not Geom2D.has_self_intersection(cleaned_strip):
-						ribbon_polys.append(cleaned_strip)
-
-	return _union_polygons_2d(ribbon_polys)
-
-static func _union_polygons_2d(polys: Array[PackedVector2Array]) -> Array[PackedVector2Array]:
-	var active: Array[PackedVector2Array] = []
-	for raw_poly in polys:
-		var clean_p: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.02)
-		if clean_p.size() < 3:
-			continue
-		if Geometry2D.is_polygon_clockwise(clean_p):
-			clean_p.reverse()
-
-		var cur: PackedVector2Array = clean_p
-		var next_active: Array[PackedVector2Array] = []
-		for existing in active:
-			var merged: Array[PackedVector2Array] = Geometry2D.merge_polygons(cur, existing)
-			var outers: Array[PackedVector2Array] = []
-			for mp in merged:
-				if mp.size() >= 3 and not Geometry2D.is_polygon_clockwise(mp):
-					outers.append(mp)
-			if outers.size() == 1:
-				cur = outers[0]
-			else:
-				next_active.append(existing)
-		next_active.append(cur)
-		active = next_active
-
-	var scored: Array[Dictionary] = []
-	for p in active:
-		var cleaned: PackedVector2Array = Geom2D.clean_polygon(p, 0.04)
-		if cleaned.size() >= 3:
-			scored.append({"poly": cleaned, "area": absf(Geom2D.signed_area(cleaned))})
-	scored.sort_custom(Callable(JunctionSolver, "_cmp_poly_area_desc"))
-
-	var out: Array[PackedVector2Array] = []
-	for item in scored:
-		out.append(item["poly"])
-	return out
+	
+#static func _build_lane_bezier_2d(p0: Vector2, d0: Vector2, p3: Vector2, d3: Vector2) -> Dictionary:
+#	var chord: Vector2 = p3 - p0
+#	var dist: float = chord.length()
+#	if dist < 0.05:
+#		return {"p0": p0, "p1": p0, "p2": p3, "p3": p3}
+#
+#	var dot_dir: float = clampf(d0.dot(d3), -1.0, 1.0)
+#	if dot_dir > 0.88:
+#		var h: float = clampf(dist * 0.40, 0.4, maxf(dist * 0.48, 14.0))
+#		return {
+#			"p0": p0,
+#			"p1": p0 + d0 * h,
+#			"p2": p3 - d3 * h,
+#			"p3": p3
+#		}
+#
+#	# Sharp turns / hairpins / U-turns (> ~104 deg deflection, e.g. A -> B):
+#	# use compact teardrop handles so curves stay neatly inside the junction without overshooting.
+#	if dot_dir < -0.25:
+#		var h0_u: float = clampf(dist * 0.45 + maxf(0.0, chord.dot(d0)) * 0.35, 1.2, 24.0)
+#		var h1_u: float = clampf(dist * 0.45 + maxf(0.0, chord.dot(d3)) * 0.35, 1.2, 24.0)
+#		return {
+#			"p0": p0,
+#			"p1": p0 + d0 * h0_u,
+#			"p2": p3 - d3 * h1_u,
+#			"p3": p3
+#		}
+#
+#	var ix: Dictionary = Geom2D.line_line_intersect(p0, d0, p3, -d3)
+#	if bool(ix.get("hit", false)):
+#		var u: float = float(ix.get("u", -1.0))
+#		var v: float = float(ix.get("v", -1.0))
+#		if u > 0.1 and v > 0.1 and u < dist * 2.5 and v < dist * 2.5:
+#			var h0: float = clampf(u * 0.58, 0.35, dist * 1.05)
+#			var h1: float = clampf(v * 0.58, 0.35, dist * 1.05)
+#			return {
+#				"p0": p0,
+#				"p1": p0 + d0 * h0,
+#				"p2": p3 - d3 * h1,
+#				"p3": p3
+#			}
+#
+#	var h_fb: float = clampf(dist * 0.38, 0.4, 16.0)
+#	return {
+#		"p0": p0,
+#		"p1": p0 + d0 * h_fb,
+#		"p2": p3 - d3 * h_fb,
+#		"p3": p3
+#	}
 
 static func _cmp_poly_area_desc(a: Dictionary, b: Dictionary) -> bool:
 	return float(a.get("area", 0.0)) > float(b.get("area", 0.0))
@@ -1268,3 +1163,440 @@ static func _ports_match_seamlessly_in_world(e0: Dictionary, e1: Dictionary) -> 
 
 static func _cmp_profile_lat(a: Dictionary, b: Dictionary) -> bool:
 	return float(a.get("lat", 0.0)) < float(b.get("lat", 0.0))
+
+static func _sample_lane_curve_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, steps: int = 10) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	var d0: Vector2 = p1 - p0
+	var d3: Vector2 = p3 - p2
+	var dist: float = p0.distance_to(p3)
+	pts.append(p0)
+	if d0.length_squared() > 0.0001 and dist > 0.3:
+		pts.append(p0 + d0.normalized() * 0.03)
+	for k in range(1, steps):
+		var t: float = float(k) / float(steps)
+		var u: float = 1.0 - t
+		var pt: Vector2 = (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
+		if pt.distance_squared_to(pts[pts.size() - 1]) > 0.0016:
+			pts.append(pt)
+	if d3.length_squared() > 0.0001 and dist > 0.3:
+		var stub3: Vector2 = p3 - d3.normalized() * 0.03
+		if stub3.distance_squared_to(pts[pts.size() - 1]) > 0.0016 and stub3.distance_squared_to(p3) > 0.0001:
+			pts.append(stub3)
+	if p3.distance_squared_to(pts[pts.size() - 1]) > 0.0001:
+		pts.append(p3)
+	return pts
+
+static func _build_between_curves_poly(pts_a: PackedVector2Array, pts_b: PackedVector2Array) -> PackedVector2Array:
+	var poly := PackedVector2Array()
+	var na: int = pts_a.size()
+	var nb: int = pts_b.size()
+	poly.resize(na + nb)
+	for i in range(na):
+		poly[i] = pts_a[i]
+	for i in range(nb):
+		poly[na + i] = pts_b[nb - 1 - i]
+	return poly
+
+static func _is_strip_non_crossing_fast(pts_a: PackedVector2Array, pts_b: PackedVector2Array) -> bool:
+	var n: int = pts_a.size()
+	if n < 2 or pts_b.size() != n:
+		return false
+	var ref_sign: float = 0.0
+	for k in range(n - 1):
+		var a0: Vector2 = pts_a[k]
+		var a1: Vector2 = pts_a[k + 1]
+		var b0: Vector2 = pts_b[k]
+		var b1: Vector2 = pts_b[k + 1]
+		var seg_a: Vector2 = a1 - a0
+		var c0: float = seg_a.cross(b0 - a0)
+		var c1: float = seg_a.cross(b1 - a0)
+		if c0 * c1 < -0.01:
+			return false
+		var dominant: float = c0 if absf(c0) >= absf(c1) else c1
+		if absf(dominant) > 0.05:
+			if ref_sign == 0.0:
+				ref_sign = 1.0 if dominant > 0.0 else -1.0
+			elif dominant * ref_sign < -0.05:
+				return false
+	return true
+
+static func _poly_aabb(poly: PackedVector2Array) -> Rect2:
+	if poly.is_empty():
+		return Rect2()
+	var p0: Vector2 = poly[0]
+	var min_x: float = p0.x
+	var max_x: float = p0.x
+	var min_y: float = p0.y
+	var max_y: float = p0.y
+	for i in range(1, poly.size()):
+		var p: Vector2 = poly[i]
+		if p.x < min_x:
+			min_x = p.x
+		elif p.x > max_x:
+			max_x = p.x
+		if p.y < min_y:
+			min_y = p.y
+		elif p.y > max_y:
+			max_y = p.y
+	return Rect2(min_x, min_y, max_x - min_x, max_y - min_y)
+
+static func _merge_two_if_overlapping(a: PackedVector2Array, b: PackedVector2Array) -> PackedVector2Array:
+	var merged: Array[PackedVector2Array] = Geometry2D.merge_polygons(a, b)
+	var outers: Array[PackedVector2Array] = []
+	for mp in merged:
+		if mp.size() >= 3 and not Geometry2D.is_polygon_clockwise(mp):
+			outers.append(mp)
+	if outers.size() == 1:
+		return outers[0]
+	return PackedVector2Array()
+
+static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Array[PackedVector2Array]:
+	var stream_polys: Dictionary = {} # stream_id -> Array[PackedVector2Array]
+	var stream_curves: Dictionary = {} # stream_id -> Dictionary[Vector2i, Dictionary]
+
+	for conn in connections:
+		var p0: Vector2 = conn["p0"]
+		var p1: Vector2 = conn["p1"]
+		var p2: Vector2 = conn["p2"]
+		var p3: Vector2 = conn["p3"]
+		var lw: float = float(conn.get("width", 3.5))
+		var pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 10)
+		if pts.size() < 2:
+			continue
+
+		var sid: int = int(conn.get("stream_id", 0))
+		if not stream_polys.has(sid):
+			stream_polys[sid] = []
+			stream_curves[sid] = {}
+		var sp_arr: Array = stream_polys[sid]
+		var sc_map: Dictionary = stream_curves[sid]
+
+		var offset_res: Array[PackedVector2Array] = Geometry2D.offset_polyline(
+			pts, lw * 0.5 + 0.03, Geometry2D.JOIN_MITER, Geometry2D.END_BUTT
+		)
+		for rp in offset_res:
+			if rp.size() >= 3:
+				if Geometry2D.is_polygon_clockwise(rp):
+					rp.reverse()
+				sp_arr.append(rp)
+
+		var key := Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0)))
+		sc_map[key] = {"pts": pts, "lw": lw}
+
+	# Add pinhole-guard strips only when adjacent ribbons actually drift apart past midpoint overlap
+	for sid_key in stream_curves.keys():
+		var sc_map: Dictionary = stream_curves[sid_key]
+		var sp_arr: Array = stream_polys[sid_key]
+		for key_item in sc_map.keys():
+			var k: Vector2i = key_item
+			var rec_a: Dictionary = sc_map[k]
+			var pts_a: PackedVector2Array = rec_a["pts"]
+			var lw_a: float = float(rec_a["lw"])
+			var mid_a: Vector2 = pts_a[pts_a.size() >> 1]
+			var gap_thresh_sq: float = (lw_a * 0.96) * (lw_a * 0.96)
+
+			for next_k in [Vector2i(k.x + 1, k.y), Vector2i(k.x, k.y + 1)]:
+				if not sc_map.has(next_k):
+					continue
+				var rec_b: Dictionary = sc_map[next_k]
+				var pts_b: PackedVector2Array = rec_b["pts"]
+				var mid_b: Vector2 = pts_b[pts_b.size() >> 1]
+				if mid_a.distance_squared_to(mid_b) <= gap_thresh_sq:
+					continue
+				if not _is_strip_non_crossing_fast(pts_a, pts_b):
+					continue
+				var strip: PackedVector2Array = _build_between_curves_poly(pts_a, pts_b)
+				if strip.size() >= 3:
+					if Geometry2D.is_polygon_clockwise(strip):
+						strip.reverse()
+					sp_arr.append(strip)
+
+	# Hierarchical merge: collapse each stream into 1 polygon first, then union the streams
+	var merged_streams: Array[PackedVector2Array] = []
+	for sp_arr_item in stream_polys.values():
+		var sp_arr: Array = sp_arr_item
+		var typed_arr: Array[PackedVector2Array] = []
+		for p_item in sp_arr:
+			typed_arr.append(p_item)
+		var collapsed: Array[PackedVector2Array] = _union_polygons_tree(typed_arr)
+		for cp in collapsed:
+			merged_streams.append(cp)
+
+	return _union_polygons_2d(merged_streams)
+
+static func _union_polygons_tree(polys: Array[PackedVector2Array]) -> Array[PackedVector2Array]:
+	var work: Array[PackedVector2Array] = []
+	for p in polys:
+		if p.size() >= 3:
+			work.append(p)
+	if work.size() <= 1:
+		return work
+
+	# Pass 1: Fast binary-tree pairwise reduction (optimal for overlapping stream ribbons)
+	var did_merge: bool = true
+	while work.size() > 1 and did_merge:
+		did_merge = false
+		var next_level: Array[PackedVector2Array] = []
+		var i: int = 0
+		var count: int = work.size()
+		while i < count:
+			if i + 1 < count:
+				var a: PackedVector2Array = work[i]
+				var b: PackedVector2Array = work[i + 1]
+				var box_a: Rect2 = _poly_aabb(a)
+				var box_b: Rect2 = _poly_aabb(b)
+				if box_a.intersects(box_b, true):
+					var m: PackedVector2Array = _merge_two_if_overlapping(a, b)
+					if not m.is_empty():
+						next_level.append(m)
+						did_merge = true
+						i += 2
+						continue
+				next_level.append(a)
+				next_level.append(b)
+				i += 2
+			else:
+				next_level.append(work[i])
+				i += 1
+		work = next_level
+
+	# Pass 2: AABB-filtered cleanup for any non-adjacent overlapping components
+	if work.size() > 1:
+		var active: Array[PackedVector2Array] = []
+		var boxes: Array[Rect2] = []
+		for p in work:
+			var cur: PackedVector2Array = p
+			var cur_box: Rect2 = _poly_aabb(cur)
+			var next_active: Array[PackedVector2Array] = []
+			var next_boxes: Array[Rect2] = []
+			for idx in range(active.size()):
+				var ex_box: Rect2 = boxes[idx]
+				if cur_box.intersects(ex_box, true):
+					var m: PackedVector2Array = _merge_two_if_overlapping(cur, active[idx])
+					if not m.is_empty():
+						cur = m
+						cur_box = cur_box.merge(ex_box)
+						continue
+				next_active.append(active[idx])
+				next_boxes.append(ex_box)
+			next_active.append(cur)
+			next_boxes.append(cur_box)
+			active = next_active
+			boxes = next_boxes
+		work = active
+
+	return work
+
+static func _union_polygons_2d(polys: Array[PackedVector2Array]) -> Array[PackedVector2Array]:
+	var merged: Array[PackedVector2Array] = _union_polygons_tree(polys)
+	var scored: Array[Dictionary] = []
+	for p in merged:
+		var cleaned: PackedVector2Array = Geom2D.clean_polygon(p, 0.04)
+		if cleaned.size() >= 3:
+			scored.append({"poly": cleaned, "area": absf(Geom2D.signed_area(cleaned))})
+	scored.sort_custom(Callable(JunctionSolver, "_cmp_poly_area_desc"))
+
+	var out: Array[PackedVector2Array] = []
+	for item in scored:
+		out.append(item["poly"])
+	return out
+
+static func _enforce_lane_turn_clearance(
+	leg_entries: Array[Dictionary],
+	mouth_data: Array[Dictionary],
+	cutbacks: PackedFloat32Array,
+	max_cutbacks: PackedFloat32Array
+) -> bool:
+	var changed: bool = false
+	var n_legs: int = leg_entries.size()
+
+	for i in range(n_legs):
+		var port_a: ConnectionPort = leg_entries[i]["port"]
+		var mouth_a: Dictionary = mouth_data[i]
+		var in_lanes: Array[Dictionary] = _get_sorted_port_lanes(port_a, mouth_a, true)
+		if in_lanes.is_empty():
+			continue
+		var d0: Vector2 = -mouth_a["out_cut"]
+		var raw_in_a: Vector2 = -leg_entries[i]["out_dir"]
+
+		for j in range(n_legs):
+			if j == i:
+				continue
+			var port_b: ConnectionPort = leg_entries[j]["port"]
+			var mouth_b: Dictionary = mouth_data[j]
+			var out_lanes: Array[Dictionary] = _get_sorted_port_lanes(port_b, mouth_b, false)
+			if out_lanes.is_empty():
+				continue
+
+			var d3: Vector2 = mouth_b["out_cut"]
+			var raw_out_b: Vector2 = leg_entries[j]["out_dir"]
+			var cos_th: float = clampf(d0.dot(d3), -1.0, 1.0)
+			var deflect_deg: float = rad_to_deg(acos(cos_th))
+			var raw_deflect_deg: float = rad_to_deg(acos(clampf(raw_in_a.dot(raw_out_b), -1.0, 1.0)))
+
+			# Only enforce ray-apex clearance on genuine turns (leaves parallel forks & hairpins compact)
+			if deflect_deg < 22.0 or deflect_deg > 135.0 or raw_deflect_deg > 135.0:
+				continue
+
+			var obtuse_factor: float = maxf(0.0, -cos_th) * 0.56
+			var turn_cap: float = lerpf(18.0, MAX_CUTBACK_METERS, clampf((deflect_deg - 22.0) / 28.0, 0.0, 1.0))
+			var cap_i: float = minf(max_cutbacks[i], turn_cap)
+			var cap_j: float = minf(max_cutbacks[j], turn_cap)
+
+			var req_step_i: float = 0.0
+			var req_step_j: float = 0.0
+			for src_l in in_lanes:
+				var p0: Vector2 = src_l["pos"]
+				for dst_l in out_lanes:
+					var p3: Vector2 = dst_l["pos"]
+					var ix: Dictionary = Geom2D.line_line_intersect(p0, d0, p3, -d3)
+					if not bool(ix.get("hit", false)):
+						continue
+					var u: float = float(ix.get("u", -999.0))
+					var v: float = float(ix.get("v", -999.0))
+					var need_u: float = maxf(1.6, maxf(v, 0.0) * obtuse_factor)
+					var need_v: float = maxf(1.6, maxf(u, 0.0) * obtuse_factor)
+					if u < need_u - 0.05:
+						req_step_i = maxf(req_step_i, need_u - u)
+					if v < need_v - 0.05:
+						req_step_j = maxf(req_step_j, need_v - v)
+
+			if req_step_i > 0.05 and cutbacks[i] + 0.02 < cap_i:
+				cutbacks[i] = minf(cutbacks[i] + minf(req_step_i, 4.0), cap_i)
+				changed = true
+			if req_step_j > 0.05 and cutbacks[j] + 0.02 < cap_j:
+				cutbacks[j] = minf(cutbacks[j] + minf(req_step_j, 4.0), cap_j)
+				changed = true
+
+	return changed
+
+static func _build_stream_beziers_2d(
+	in_lanes: Array[Dictionary],
+	out_lanes: Array[Dictionary],
+	d0: Vector2,
+	d3: Vector2
+) -> Array[Dictionary]:
+	var pairs: Array[Dictionary] = []
+	var min_dist: float = INF
+	var cos_th: float = clampf(d0.dot(d3), -1.0, 1.0)
+	var theta: float = acos(cos_th)
+	var deflect_deg: float = rad_to_deg(theta)
+
+	var all_apex_valid: bool = (deflect_deg > 16.0 and deflect_deg <= 135.0)
+	var fwd_axis_raw: Vector2 = d0 + d3
+	var fwd_axis: Vector2 = fwd_axis_raw.normalized() if fwd_axis_raw.length_squared() > 0.0001 else d0
+	var min_fwd: float = INF
+
+	for src_l in in_lanes:
+		var p0: Vector2 = src_l["pos"]
+		for dst_l in out_lanes:
+			var p3: Vector2 = dst_l["pos"]
+			var chord: Vector2 = p3 - p0
+			var dist: float = chord.length()
+			if dist < min_dist:
+				min_dist = dist
+			var fwd_d: float = chord.dot(fwd_axis)
+			if fwd_d < min_fwd:
+				min_fwd = fwd_d
+
+			var u: float = -1.0
+			var v: float = -1.0
+			var hit: bool = false
+			if all_apex_valid:
+				var ix: Dictionary = Geom2D.line_line_intersect(p0, d0, p3, -d3)
+				hit = bool(ix.get("hit", false))
+				if hit:
+					u = float(ix.get("u", -1.0))
+					v = float(ix.get("v", -1.0))
+				if (not hit) or u <= 0.05 or v <= 0.05:
+					all_apex_valid = false
+
+			pairs.append({
+				"p0": p0,
+				"p3": p3,
+				"chord": chord,
+				"dist": dist,
+				"u": u,
+				"v": v
+			})
+
+	var results: Array[Dictionary] = []
+
+	# Mode 1: Nearly straight / parallel lane shift (<= 16 deg) -> stream-uniform handles
+	if deflect_deg <= 16.0:
+		var h_straight: float = clampf(maxf(min_fwd, min_dist) * 0.40, 0.3, 14.0)
+		for pr in pairs:
+			var p0: Vector2 = pr["p0"]
+			var p3: Vector2 = pr["p3"]
+			if float(pr["dist"]) < 0.05:
+				results.append({"p0": p0, "p1": p0, "p2": p3, "p3": p3})
+			else:
+				results.append({
+					"p0": p0,
+					"p1": p0 + d0 * h_straight,
+					"p2": p3 - d3 * h_straight,
+					"p3": p3
+				})
+		return results
+
+	# Mode 2: Hairpin / U-turn (> 135 deg) -> homothetic lateral-gap scaling
+	if deflect_deg > 135.0:
+		var lat_axis: Vector2 = Geom2D.right_normal(d0)
+		for pr in pairs:
+			var p0: Vector2 = pr["p0"]
+			var p3: Vector2 = pr["p3"]
+			var chord: Vector2 = pr["chord"]
+			if float(pr["dist"]) < 0.05:
+				results.append({"p0": p0, "p1": p0, "p2": p3, "p3": p3})
+			else:
+				var lat_gap: float = absf(chord.dot(lat_axis))
+				var loop_r: float = maxf(lat_gap * 0.55, 1.2)
+				var h0_u: float = clampf(loop_r + maxf(0.0, chord.dot(d0)) * 0.55, 1.2, 24.0)
+				var h1_u: float = clampf(loop_r + maxf(0.0, chord.dot(d3)) * 0.55, 1.2, 24.0)
+				results.append({
+					"p0": p0,
+					"p1": p0 + d0 * h0_u,
+					"p2": p3 - d3 * h1_u,
+					"p3": p3
+				})
+		return results
+
+	# Mode 3: Clean turning stream (16..135 deg) where every pair has positive (u, v)
+	# Exact circular-arc handle ratio k(theta) guarantees non-crossing, non-overshooting curves.
+	if all_apex_valid:
+		var tan_half: float = tan(theta * 0.5)
+		var k_arc: float = 0.58
+		if absf(tan_half) > 0.0001:
+			k_arc = clampf((4.0 / 3.0) * (tan(theta * 0.25) / tan_half), 0.30, 0.66)
+		for pr in pairs:
+			var p0: Vector2 = pr["p0"]
+			var p3: Vector2 = pr["p3"]
+			if float(pr["dist"]) < 0.05:
+				results.append({"p0": p0, "p1": p0, "p2": p3, "p3": p3})
+			else:
+				var h0: float = float(pr["u"]) * k_arc
+				var h1: float = float(pr["v"]) * k_arc
+				results.append({
+					"p0": p0,
+					"p1": p0 + d0 * h0,
+					"p2": p3 - d3 * h1,
+					"p3": p3
+				})
+		return results
+
+	# Mode 4: Short-segment fallback (when max_cutbacks prevented positive u/v)
+	# Uses one uniform handle magnitude for the entire stream so neighbors never mix formulas.
+	var h_uni: float = clampf(min_dist * 0.36, 0.35, 12.0)
+	for pr in pairs:
+		var p0: Vector2 = pr["p0"]
+		var p3: Vector2 = pr["p3"]
+		if float(pr["dist"]) < 0.05:
+			results.append({"p0": p0, "p1": p0, "p2": p3, "p3": p3})
+		else:
+			results.append({
+				"p0": p0,
+				"p1": p0 + d0 * h_uni,
+				"p2": p3 - d3 * h_uni,
+				"p3": p3
+			})
+	return results
