@@ -1100,15 +1100,18 @@ static func _enforce_lane_turn_clearance(
 			var d3: Vector2 = mouth_b["out_cut"]
 			var raw_out_b: Vector2 = leg_entries[j]["out_dir"]
 			var cos_th: float = clampf(d0.dot(d3), -1.0, 1.0)
-			var deflect_deg: float = rad_to_deg(acos(cos_th))
+			var theta: float = acos(cos_th)
+			var deflect_deg: float = rad_to_deg(theta)
 			var raw_deflect_deg: float = rad_to_deg(acos(clampf(raw_in_a.dot(raw_out_b), -1.0, 1.0)))
 
-			# Enforce ray-apex clearance on all turns up to MAX_COMPATIBLE_TURN_DEG (150 deg / 30 deg arm gap)
+			# Enforce ray-apex clearance on all turns up to MAX_COMPATIBLE_TURN_DEG (150 deg)
 			if deflect_deg < 22.0 or deflect_deg > MAX_COMPATIBLE_TURN_DEG or raw_deflect_deg > MAX_COMPATIBLE_TURN_DEG:
 				continue
 
-			var obtuse_factor: float = clampf(maxf(0.0, -cos_th) * 0.56, 0.0, 0.50)
-			var turn_cap: float = lerpf(18.0, MAX_CUTBACK_METERS, clampf((deflect_deg - 22.0) / 28.0, 0.0, 1.0))
+			# Minimum tangent arm for a smooth R_min = 5.0m turn, plus arm-balance floor across all angles
+			var min_arc_arm: float = clampf(5.0 * tan(theta * 0.5), 2.2, 7.5)
+			var balance_ratio: float = lerpf(0.24, 0.46, clampf((deflect_deg - 22.0) / 100.0, 0.0, 1.0))
+			var turn_cap: float = lerpf(20.0, MAX_CUTBACK_METERS, clampf((deflect_deg - 22.0) / 28.0, 0.0, 1.0))
 			var cap_i: float = minf(max_cutbacks[i], turn_cap)
 			var cap_j: float = minf(max_cutbacks[j], turn_cap)
 
@@ -1123,8 +1126,10 @@ static func _enforce_lane_turn_clearance(
 						continue
 					var u: float = float(ix.get("u", -999.0))
 					var v: float = float(ix.get("v", -999.0))
-					var need_u: float = maxf(1.6, maxf(v, 0.0) * obtuse_factor)
-					var need_v: float = maxf(1.6, maxf(u, 0.0) * obtuse_factor)
+					if u < -24.0 or v < -24.0 or u > MAX_CUTBACK_METERS * 2.0 or v > MAX_CUTBACK_METERS * 2.0:
+						continue
+					var need_u: float = maxf(min_arc_arm, minf(maxf(v, 0.0) * balance_ratio, 8.5))
+					var need_v: float = maxf(min_arc_arm, minf(maxf(u, 0.0) * balance_ratio, 8.5))
 					if u < need_u - 0.05:
 						req_step_i = maxf(req_step_i, need_u - u)
 					if v < need_v - 0.05:
@@ -1177,7 +1182,7 @@ static func _build_stream_beziers_2d(
 				if hit:
 					u = float(ix.get("u", -1.0))
 					v = float(ix.get("v", -1.0))
-				if (not hit) or u <= 0.05 or v <= 0.05:
+				if (not hit) or u <= 0.15 or v <= 0.15:
 					all_apex_valid = false
 
 			pairs.append({
@@ -1230,44 +1235,55 @@ static func _build_stream_beziers_2d(
 				})
 		return results
 
-	# Mode 3: Clean turning stream (16..150 deg) where every pair has positive (u, v)
-	# Exact circular-arc handle ratio k(theta) guarantees non-crossing, non-overshooting curves.
+	# Mode 3: Valid positive tangent-apex intersection -> short-arm circular-arc Bezier
+	# Keeps curvature at the shorter arm equal to a smooth circular arc (eliminates u/v^2 exit whip)
+	# while preserving exact multi-lane concentricity because (u - v) is invariant across parallel lanes.
 	if all_apex_valid:
-		var tan_half: float = tan(theta * 0.5)
-		var k_arc: float = 0.58
-		if absf(tan_half) > 0.0001:
-			k_arc = clampf((4.0 / 3.0) * (tan(theta * 0.25) / tan_half), 0.22, 0.66)
+		var q_tan: float = tan(theta * 0.25)
+		var k_arc: float = clampf((2.0 / 3.0) * (1.0 - q_tan * q_tan), 0.28, 0.66)
 		for pr in pairs:
 			var p0: Vector2 = pr["p0"]
 			var p3: Vector2 = pr["p3"]
-			if float(pr["dist"]) < 0.05:
+			var dist: float = float(pr["dist"])
+			if dist < 0.05:
 				results.append({"p0": p0, "p1": p0, "p2": p3, "p3": p3})
-			else:
-				var h0: float = float(pr["u"]) * k_arc
-				var h1: float = float(pr["v"]) * k_arc
-				results.append({
-					"p0": p0,
-					"p1": p0 + d0 * h0,
-					"p2": p3 - d3 * h1,
-					"p3": p3
-				})
+				continue
+			var u: float = float(pr["u"])
+			var v: float = float(pr["v"])
+			var s_arm: float = minf(u, v)
+			var h0: float = minf(u - (1.0 - k_arc) * s_arm, u * 0.85)
+			var h1: float = minf(v - (1.0 - k_arc) * s_arm, v * 0.85)
+			var min_h: float = minf(dist * 0.18, 0.8)
+			h0 = clampf(h0, min_h, u * 0.92)
+			h1 = clampf(h1, min_h, v * 0.92)
+			results.append({
+				"p0": p0,
+				"p1": p0 + d0 * h0,
+				"p2": p3 - d3 * h1,
+				"p3": p3
+			})
 		return results
 
-	# Mode 4: Short-segment fallback (when max_cutbacks prevented positive u/v)
-	# Uses one uniform handle magnitude for the entire stream so neighbors never mix formulas.
-	var h_uni: float = clampf(min_dist * 0.36, 0.35, 12.0)
+	# Mode 4: Fallback when setback ceiling or neighboring junction forces negative/missing apex
+	# Uses positive floor-bounded proportional chord handles so curves never invert.
 	for pr in pairs:
 		var p0: Vector2 = pr["p0"]
 		var p3: Vector2 = pr["p3"]
-		if float(pr["dist"]) < 0.05:
+		var chord: Vector2 = pr["chord"]
+		var dist: float = float(pr["dist"])
+		if dist < 0.05:
 			results.append({"p0": p0, "p1": p0, "p2": p3, "p3": p3})
-		else:
-			results.append({
-				"p0": p0,
-				"p1": p0 + d0 * h_uni,
-				"p2": p3 - d3 * h_uni,
-				"p3": p3
-			})
+			continue
+		var proj0: float = maxf(0.0, chord.dot(d0))
+		var proj3: float = maxf(0.0, chord.dot(d3))
+		var h0_f: float = clampf(maxf(dist * 0.32, proj0 * 0.42), minf(dist * 0.22, 1.0), 16.0)
+		var h1_f: float = clampf(maxf(dist * 0.32, proj3 * 0.42), minf(dist * 0.22, 1.0), 16.0)
+		results.append({
+			"p0": p0,
+			"p1": p0 + d0 * h0_f,
+			"p2": p3 - d3 * h1_f,
+			"p3": p3
+		})
 	return results
 
 static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
@@ -1972,19 +1988,17 @@ static func _resolve_shared_endpoint_pair(
 	else:
 		try_order = [idx_b, idx_a]
 
-	# Candidate (shared_end_scale, far_end_scale) multipliers relative to current stream scale
+	# Candidate (shared_end_scale, far_end_scale) multipliers relative to current stream scale.
+	# Floor kept >= 0.42 so endpoint curvature stays smooth and parallel to the mouth tangent.
 	var candidates: Array[Vector2] = [
-		Vector2(0.82, 1.00),
-		Vector2(0.68, 1.00),
-		Vector2(0.55, 1.00),
-		Vector2(0.42, 1.00),
-		Vector2(0.30, 1.00),
-		Vector2(0.20, 1.00),
-		Vector2(0.14, 1.00),
-		Vector2(0.28, 0.78),
-		Vector2(0.20, 0.62),
-		Vector2(0.14, 0.48),
-		Vector2(0.12, 0.35)
+		Vector2(0.86, 1.00),
+		Vector2(0.74, 1.00),
+		Vector2(0.62, 1.00),
+		Vector2(0.52, 1.00),
+		Vector2(0.45, 1.00),
+		Vector2(0.56, 0.82),
+		Vector2(0.48, 0.72),
+		Vector2(0.45, 0.60)
 	]
 
 	for target_idx in try_order:
@@ -2000,15 +2014,14 @@ static func _resolve_shared_endpoint_pair(
 		var d3: Vector2 = tm["d3"]
 
 		for cand in candidates:
-			var sc0: float = cur_sc.x * (cand.x if is_diverge else cand.y)
-			var sc1: float = cur_sc.y * (cand.y if is_diverge else cand.x)
+			var sc0: float = maxf(0.42, cur_sc.x * (cand.x if is_diverge else cand.y))
+			var sc1: float = maxf(0.42, cur_sc.y * (cand.y if is_diverge else cand.x))
 			var test_p1: Vector2 = p0 + d0 * (base_h0 * sc0)
 			var test_p2: Vector2 = p3 - d3 * (base_h1 * sc1)
 			var test_pts: PackedVector2Array = _sample_clustered_curve_2d(p0, test_p1, test_p2, p3)
 			if not _polylines_cross_interior(test_pts, other_pts, is_diverge):
-				# Add a small 12% visual-separation margin on the shared handle
-				var final_sc0: float = maxf(0.12, sc0 * (0.88 if is_diverge else 1.0))
-				var final_sc1: float = maxf(0.12, sc1 * (1.0 if is_diverge else 0.88))
+				var final_sc0: float = maxf(0.42, sc0 * (0.94 if is_diverge else 1.0))
+				var final_sc1: float = maxf(0.42, sc1 * (1.0 if is_diverge else 0.94))
 				_apply_stream_handle_scales(connections, meta, stream_indices, stream_scales, t_sid, final_sc0, final_sc1)
 				return true
 

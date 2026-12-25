@@ -14,12 +14,13 @@
    - Longer files: output **complete functions** (never partial snippets) with exact file path and placement instructions.
 4. **Strict Typing Always:** Never rely on untyped `:=` inference on Variant returns, dictionary lookups, or `round()`/`clamp()`.
 5. **Step-by-Step Visible Debugging:** Every feature includes both terminal `[TAG]` logs and 3D visual overlays so nothing is black-boxed.
-6. **Proactive Review:** Flag subpar architectural decisions or technical debt early.
+6. **Proactive Review:** Flag subpar architectural decisions, edge cases, or technical debt early.
+7. **Verify File Paths:** Before modifying an existing script, confirm exact subfolder names under `src/core/` (`roads/`, `junctions/`, `routing/`, `traffic/`).
 
 ## Standard Commit Routine (PowerShell)
 ```powershell
 Set-Location -Path "D:\interchange_versions\interchange3"
 git status
 git add .
-git commit -m "<type>: <concise description>"
+git commit -m "<type>(<scope>): <concise description>"
 git push origin main
