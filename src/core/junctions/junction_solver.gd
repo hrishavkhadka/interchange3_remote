@@ -746,26 +746,38 @@ static func _ports_match_seamlessly_in_world(e0: Dictionary, e1: Dictionary) -> 
 static func _cmp_profile_lat(a: Dictionary, b: Dictionary) -> bool:
 	return float(a.get("lat", 0.0)) < float(b.get("lat", 0.0))
 
-static func _sample_lane_curve_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, steps: int = 10) -> PackedVector2Array:
+static func _sample_lane_curve_2d(
+	p0: Vector2,
+	p1: Vector2,
+	p2: Vector2,
+	p3: Vector2,
+	steps: int = 12,
+	end_tail_m: float = 0.0
+) -> PackedVector2Array:
 	var pts := PackedVector2Array()
 	var d0: Vector2 = p1 - p0
+	if d0.length_squared() < 0.000001:
+		d0 = p3 - p0
 	var d3: Vector2 = p3 - p2
-	var dist: float = p0.distance_to(p3)
+	if d3.length_squared() < 0.000001:
+		d3 = p3 - p0
+
+	if end_tail_m > 0.0 and d0.length_squared() > 0.000001:
+		pts.append(p0 - d0.normalized() * end_tail_m)
+
 	pts.append(p0)
-	if d0.length_squared() > 0.0001 and dist > 0.3:
-		pts.append(p0 + d0.normalized() * 0.03)
 	for k in range(1, steps):
 		var t: float = float(k) / float(steps)
 		var u: float = 1.0 - t
 		var pt: Vector2 = (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
 		if pt.distance_squared_to(pts[pts.size() - 1]) > 0.0016:
 			pts.append(pt)
-	if d3.length_squared() > 0.0001 and dist > 0.3:
-		var stub3: Vector2 = p3 - d3.normalized() * 0.03
-		if stub3.distance_squared_to(pts[pts.size() - 1]) > 0.0016 and stub3.distance_squared_to(p3) > 0.0001:
-			pts.append(stub3)
 	if p3.distance_squared_to(pts[pts.size() - 1]) > 0.0001:
 		pts.append(p3)
+
+	if end_tail_m > 0.0 and d3.length_squared() > 0.000001:
+		pts.append(p3 + d3.normalized() * end_tail_m)
+
 	return pts
 
 static func _build_between_curves_poly(pts_a: PackedVector2Array, pts_b: PackedVector2Array) -> PackedVector2Array:
@@ -832,7 +844,11 @@ static func _merge_two_if_overlapping(a: PackedVector2Array, b: PackedVector2Arr
 		return outers[0]
 	return PackedVector2Array()
 
-static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Array[PackedVector2Array]:
+static func _build_lane_envelope_polygons(
+	connections: Array[Dictionary],
+	leg_entries: Array[Dictionary],
+	mouth_data: Array[Dictionary]
+) -> Array[PackedVector2Array]:
 	var stream_polys: Dictionary = {} # stream_id -> Array[PackedVector2Array]
 	var stream_curves: Dictionary = {} # stream_id -> Dictionary[Vector2i, Dictionary]
 
@@ -842,8 +858,10 @@ static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Arr
 		var p2: Vector2 = conn["p2"]
 		var p3: Vector2 = conn["p3"]
 		var lw: float = float(conn.get("width", 3.5))
-		var pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 10)
-		if pts.size() < 2:
+
+		# Straight 0.35m tangent tails + JOIN_ROUND guarantee orthogonal, miter-spike-free mouths
+		var ribbon_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 12, 0.35)
+		if ribbon_pts.size() < 2:
 			continue
 
 		var sid: int = int(conn.get("stream_id", 0))
@@ -854,7 +872,7 @@ static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Arr
 		var sc_map: Dictionary = stream_curves[sid]
 
 		var offset_res: Array[PackedVector2Array] = Geometry2D.offset_polyline(
-			pts, lw * 0.5 + 0.03, Geometry2D.JOIN_MITER, Geometry2D.END_BUTT
+			ribbon_pts, lw * 0.5 + 0.015, Geometry2D.JOIN_ROUND, Geometry2D.END_BUTT
 		)
 		for rp in offset_res:
 			if rp.size() >= 3:
@@ -862,8 +880,9 @@ static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Arr
 					rp.reverse()
 				sp_arr.append(rp)
 
+		var inner_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 10, 0.0)
 		var key := Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0)))
-		sc_map[key] = {"pts": pts, "lw": lw}
+		sc_map[key] = {"pts": inner_pts, "lw": lw}
 
 	# Add pinhole-guard strips only when adjacent ribbons actually drift apart past midpoint overlap
 	for sid_key in stream_curves.keys():
@@ -904,7 +923,8 @@ static func _build_lane_envelope_polygons(connections: Array[Dictionary]) -> Arr
 		for cp in collapsed:
 			merged_streams.append(cp)
 
-	return _union_polygons_2d(merged_streams)
+	var unioned: Array[PackedVector2Array] = _union_polygons_2d(merged_streams)
+	return _clip_polygons_to_mouths(unioned, leg_entries, mouth_data)
 
 static func _union_polygons_tree(polys: Array[PackedVector2Array]) -> Array[PackedVector2Array]:
 	var work: Array[PackedVector2Array] = []
@@ -1046,6 +1066,8 @@ static func _build_all_lane_connections(
 						"is_sharp_blocked": false
 					})
 
+	# Untangle interior crossings between diverging or merging curves from different streams
+	_untangle_shared_endpoint_curves(connections)
 	return connections
 
 static func _enforce_lane_turn_clearance(
@@ -1577,7 +1599,9 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 
 	# Step 4B: Build complete, fixed Lane-Envelope Junction Patch from ALL possible lane curves
 	if not node.all_lane_connections.is_empty():
-		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(node.all_lane_connections)
+		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
+			node.all_lane_connections, leg_entries, mouth_data
+		)
 		var valid_env: Array[PackedVector2Array] = []
 		for ep in env_polys:
 			if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
@@ -1715,3 +1739,384 @@ static func _resolve_lane_connection_states(
 		node.lane_conflicts.append(c_item)
 	node.connector_conflicts = conflict_res.get("by_connector", {})
 	node.connector_lengths = conflict_res.get("connector_lengths", {})
+
+static func _clip_polygons_to_mouths(
+	polys: Array[PackedVector2Array],
+	leg_entries: Array[Dictionary],
+	mouth_data: Array[Dictionary]
+) -> Array[PackedVector2Array]:
+	if polys.is_empty() or leg_entries.size() != mouth_data.size():
+		return polys
+
+	var current: Array[PackedVector2Array] = []
+	for p in polys:
+		var cp: PackedVector2Array = p
+		if Geometry2D.is_polygon_clockwise(cp):
+			cp.reverse()
+		current.append(cp)
+
+	for i in range(leg_entries.size()):
+		var m: Dictionary = mouth_data[i]
+		var c_cut: Vector2 = m["c_cut"]
+		var out_cut: Vector2 = m["out_cut"]
+		var right_cut: Vector2 = m["right_cut"]
+		var half_w: float = float(leg_entries[i]["half_w"]) + 0.08
+		var depth_out: float = 0.85
+
+		var cutter := PackedVector2Array([
+			c_cut - right_cut * half_w,
+			c_cut + right_cut * half_w,
+			c_cut + right_cut * half_w + out_cut * depth_out,
+			c_cut - right_cut * half_w + out_cut * depth_out
+		])
+		if Geometry2D.is_polygon_clockwise(cutter):
+			cutter.reverse()
+
+		var next_polys: Array[PackedVector2Array] = []
+		for poly in current:
+			var pieces: Array[PackedVector2Array] = Geometry2D.clip_polygons(poly, cutter)
+			for piece in pieces:
+				if piece.size() >= 3 and not Geometry2D.is_polygon_clockwise(piece):
+					if absf(Geom2D.signed_area(piece)) > 0.05:
+						next_polys.append(piece)
+
+		if not next_polys.is_empty():
+			current = next_polys
+
+	var scored: Array[Dictionary] = []
+	for p in current:
+		var cleaned: PackedVector2Array = _simplify_collinear_polygon(Geom2D.clean_polygon(p, 0.04), 0.015)
+		if cleaned.size() >= 3:
+			scored.append({"poly": cleaned, "area": absf(Geom2D.signed_area(cleaned))})
+
+	if scored.is_empty():
+		return polys
+
+	scored.sort_custom(Callable(JunctionSolver, "_cmp_poly_area_desc"))
+	var out: Array[PackedVector2Array] = []
+	for item in scored:
+		out.append(item["poly"])
+	return out
+
+static func _simplify_collinear_polygon(poly: PackedVector2Array, perp_tol: float = 0.015) -> PackedVector2Array:
+	var pts: Array[Vector2] = []
+	for i in range(poly.size()):
+		pts.append(poly[i])
+
+	var changed: bool = true
+	while changed and pts.size() > 3:
+		changed = false
+		var i: int = 0
+		while i < pts.size() and pts.size() > 3:
+			var n: int = pts.size()
+			var a: Vector2 = pts[(i - 1 + n) % n]
+			var b: Vector2 = pts[i]
+			var c: Vector2 = pts[(i + 1) % n]
+			var ac: Vector2 = c - a
+			var ac_len_sq: float = ac.length_squared()
+			if ac_len_sq < 0.0001:
+				pts.remove_at(i)
+				changed = true
+				continue
+			var proj: float = (b - a).dot(ac) / ac_len_sq
+			if proj >= 0.0 and proj <= 1.0:
+				var perp: float = absf(ac.cross(b - a)) / sqrt(ac_len_sq)
+				if perp <= perp_tol:
+					pts.remove_at(i)
+					changed = true
+					continue
+			i += 1
+
+	var out := PackedVector2Array()
+	out.resize(pts.size())
+	for k in range(pts.size()):
+		out[k] = pts[k]
+	return out
+
+static func _untangle_shared_endpoint_curves(connections: Array[Dictionary]) -> void:
+	var n: int = connections.size()
+	if n < 2:
+		return
+
+	# Cache base tangents, handle lengths, deflection angles, and stream membership
+	var meta: Array[Dictionary] = []
+	meta.resize(n)
+	var stream_indices: Dictionary = {} # stream_id -> Array[int]
+	var by_origin: Dictionary = {}      # "from_port|from_lane" -> Array[int]
+	var by_dest: Dictionary = {}        # "to_port|to_lane" -> Array[int]
+
+	for i in range(n):
+		var c: Dictionary = connections[i]
+		var p0: Vector2 = c["p0"]
+		var p1: Vector2 = c["p1"]
+		var p2: Vector2 = c["p2"]
+		var p3: Vector2 = c["p3"]
+		var v0: Vector2 = p1 - p0
+		var v3: Vector2 = p3 - p2
+		var h0: float = v0.length()
+		var h1: float = v3.length()
+		var chord: Vector2 = p3 - p0
+		var fallback_dir: Vector2 = chord.normalized() if chord.length_squared() > 0.000001 else Vector2.RIGHT
+		var d0: Vector2 = (v0 / h0) if h0 > 0.0001 else fallback_dir
+		var d3: Vector2 = (v3 / h1) if h1 > 0.0001 else fallback_dir
+		var turn_deg: float = rad_to_deg(acos(clampf(d0.dot(d3), -1.0, 1.0)))
+		var sid: int = int(c.get("stream_id", 0))
+
+		meta[i] = {
+			"sid": sid,
+			"p0": p0,
+			"p3": p3,
+			"d0": d0,
+			"d3": d3,
+			"base_h0": h0,
+			"base_h1": h1,
+			"turn_deg": turn_deg,
+			"is_hairpin": turn_deg > MAX_COMPATIBLE_TURN_DEG
+		}
+
+		if not stream_indices.has(sid):
+			stream_indices[sid] = []
+		var s_arr: Array = stream_indices[sid]
+		s_arr.append(i)
+
+		var okey: String = "%s|%d" % [str(c["from_port_id"]), int(c["from_lane"])]
+		if not by_origin.has(okey):
+			by_origin[okey] = []
+		var o_arr: Array = by_origin[okey]
+		o_arr.append(i)
+
+		var dkey: String = "%s|%d" % [str(c["to_port_id"]), int(c["to_lane"])]
+		if not by_dest.has(dkey):
+			by_dest[dkey] = []
+		var d_arr: Array = by_dest[dkey]
+		d_arr.append(i)
+
+	# Track uniform (h0_scale, h1_scale) per stream_id so multi-lane streams remain concentric
+	var stream_scales: Dictionary = {} # sid -> Vector2(scale_h0, scale_h1)
+	for sid_key in stream_indices.keys():
+		stream_scales[int(sid_key)] = Vector2(1.0, 1.0)
+
+	# Up to 2 passes to catch any secondary interaction after tightening a stream
+	for _pass in range(2):
+		var any_changed: bool = false
+
+		# Pass A: Cross-stream DIVERGES (shared Entry lane)
+		for group_item in by_origin.values():
+			var group: Array = group_item
+			var g_len: int = group.size()
+			if g_len < 2:
+				continue
+			for a_k in range(g_len):
+				var idx_a: int = int(group[a_k])
+				for b_k in range(a_k + 1, g_len):
+					var idx_b: int = int(group[b_k])
+					if int(meta[idx_a]["sid"]) == int(meta[idx_b]["sid"]):
+						continue
+					if _resolve_shared_endpoint_pair(connections, meta, stream_indices, stream_scales, idx_a, idx_b, true):
+						any_changed = true
+
+		# Pass B: Cross-stream MERGES (shared Exit lane)
+		for group_item in by_dest.values():
+			var group: Array = group_item
+			var g_len: int = group.size()
+			if g_len < 2:
+				continue
+			for a_k in range(g_len):
+				var idx_a: int = int(group[a_k])
+				for b_k in range(a_k + 1, g_len):
+					var idx_b: int = int(group[b_k])
+					if int(meta[idx_a]["sid"]) == int(meta[idx_b]["sid"]):
+						continue
+					if _resolve_shared_endpoint_pair(connections, meta, stream_indices, stream_scales, idx_a, idx_b, false):
+						any_changed = true
+
+		if not any_changed:
+			break
+
+static func _resolve_shared_endpoint_pair(
+	connections: Array[Dictionary],
+	meta: Array[Dictionary],
+	stream_indices: Dictionary,
+	stream_scales: Dictionary,
+	idx_a: int,
+	idx_b: int,
+	is_diverge: bool
+) -> bool:
+	var ma: Dictionary = meta[idx_a]
+	var mb: Dictionary = meta[idx_b]
+	var hair_a: bool = bool(ma["is_hairpin"])
+	var hair_b: bool = bool(mb["is_hairpin"])
+	if hair_a and hair_b:
+		return false
+
+	var ca: Dictionary = connections[idx_a]
+	var cb: Dictionary = connections[idx_b]
+
+	# O(1) Convex Hull half-plane early reject
+	if _are_curves_opposite_sides(ca, cb, ma, is_diverge):
+		return false
+
+	var pts_a: PackedVector2Array = _sample_clustered_curve_2d(ca["p0"], ca["p1"], ca["p2"], ca["p3"])
+	var pts_b: PackedVector2Array = _sample_clustered_curve_2d(cb["p0"], cb["p1"], cb["p2"], cb["p3"])
+	if not _polylines_cross_interior(pts_a, pts_b, is_diverge):
+		return false
+
+	# Prefer tightening the sharper-turning curve first (or the hairpin if one is a hairpin)
+	var try_order: Array[int] = []
+	if hair_a:
+		try_order = [idx_a]
+	elif hair_b:
+		try_order = [idx_b]
+	elif float(ma["turn_deg"]) >= float(mb["turn_deg"]):
+		try_order = [idx_a, idx_b]
+	else:
+		try_order = [idx_b, idx_a]
+
+	# Candidate (shared_end_scale, far_end_scale) multipliers relative to current stream scale
+	var candidates: Array[Vector2] = [
+		Vector2(0.82, 1.00),
+		Vector2(0.68, 1.00),
+		Vector2(0.55, 1.00),
+		Vector2(0.42, 1.00),
+		Vector2(0.30, 1.00),
+		Vector2(0.20, 1.00),
+		Vector2(0.14, 1.00),
+		Vector2(0.28, 0.78),
+		Vector2(0.20, 0.62),
+		Vector2(0.14, 0.48),
+		Vector2(0.12, 0.35)
+	]
+
+	for target_idx in try_order:
+		var other_pts: PackedVector2Array = pts_b if target_idx == idx_a else pts_a
+		var tm: Dictionary = meta[target_idx]
+		var t_sid: int = int(tm["sid"])
+		var cur_sc: Vector2 = stream_scales[t_sid]
+		var base_h0: float = float(tm["base_h0"])
+		var base_h1: float = float(tm["base_h1"])
+		var p0: Vector2 = tm["p0"]
+		var p3: Vector2 = tm["p3"]
+		var d0: Vector2 = tm["d0"]
+		var d3: Vector2 = tm["d3"]
+
+		for cand in candidates:
+			var sc0: float = cur_sc.x * (cand.x if is_diverge else cand.y)
+			var sc1: float = cur_sc.y * (cand.y if is_diverge else cand.x)
+			var test_p1: Vector2 = p0 + d0 * (base_h0 * sc0)
+			var test_p2: Vector2 = p3 - d3 * (base_h1 * sc1)
+			var test_pts: PackedVector2Array = _sample_clustered_curve_2d(p0, test_p1, test_p2, p3)
+			if not _polylines_cross_interior(test_pts, other_pts, is_diverge):
+				# Add a small 12% visual-separation margin on the shared handle
+				var final_sc0: float = maxf(0.12, sc0 * (0.88 if is_diverge else 1.0))
+				var final_sc1: float = maxf(0.12, sc1 * (1.0 if is_diverge else 0.88))
+				_apply_stream_handle_scales(connections, meta, stream_indices, stream_scales, t_sid, final_sc0, final_sc1)
+				return true
+
+	return false
+
+static func _apply_stream_handle_scales(
+	connections: Array[Dictionary],
+	meta: Array[Dictionary],
+	stream_indices: Dictionary,
+	stream_scales: Dictionary,
+	sid: int,
+	new_sc0: float,
+	new_sc1: float
+) -> void:
+	var cur: Vector2 = stream_scales[sid]
+	var sc0: float = minf(cur.x, new_sc0)
+	var sc1: float = minf(cur.y, new_sc1)
+	stream_scales[sid] = Vector2(sc0, sc1)
+
+	var idxs: Array = stream_indices[sid]
+	for idx_item in idxs:
+		var i: int = int(idx_item)
+		var m: Dictionary = meta[i]
+		var c: Dictionary = connections[i]
+		c["p1"] = m["p0"] + m["d0"] * (float(m["base_h0"]) * sc0)
+		c["p2"] = m["p3"] - m["d3"] * (float(m["base_h1"]) * sc1)
+
+static func _are_curves_opposite_sides(
+	ca: Dictionary,
+	cb: Dictionary,
+	ma: Dictionary,
+	is_diverge: bool
+) -> bool:
+	if is_diverge:
+		var origin: Vector2 = ca["p0"]
+		var n: Vector2 = Geom2D.right_normal(ma["d0"])
+		var a2: float = (ca["p2"] - origin).dot(n)
+		var a3: float = (ca["p3"] - origin).dot(n)
+		var b2: float = (cb["p2"] - origin).dot(n)
+		var b3: float = (cb["p3"] - origin).dot(n)
+		if minf(a2, a3) >= -0.002 and maxf(b2, b3) <= 0.002:
+			return true
+		if maxf(a2, a3) <= 0.002 and minf(b2, b3) >= -0.002:
+			return true
+		return false
+
+	var dest: Vector2 = ca["p3"]
+	var n_m: Vector2 = Geom2D.right_normal(ma["d3"])
+	var a0: float = (ca["p0"] - dest).dot(n_m)
+	var a1: float = (ca["p1"] - dest).dot(n_m)
+	var b0: float = (cb["p0"] - dest).dot(n_m)
+	var b1: float = (cb["p1"] - dest).dot(n_m)
+	if minf(a0, a1) >= -0.002 and maxf(b0, b1) <= 0.002:
+		return true
+	if maxf(a0, a1) <= 0.002 and minf(b0, b1) >= -0.002:
+		return true
+	return false
+
+static func _sample_clustered_curve_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2) -> PackedVector2Array:
+	const TS: Array[float] = [0.0, 0.02, 0.06, 0.12, 0.22, 0.35, 0.50, 0.65, 0.78, 0.88, 0.94, 0.98, 1.0]
+	var pts := PackedVector2Array()
+	pts.resize(TS.size())
+	for k in range(TS.size()):
+		var t: float = TS[k]
+		var u: float = 1.0 - t
+		pts[k] = (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
+	return pts
+
+static func _polylines_cross_interior(
+	pts_a: PackedVector2Array,
+	pts_b: PackedVector2Array,
+	is_diverge: bool
+) -> bool:
+	var segs: int = pts_a.size() - 1
+	var last_seg: int = segs - 1
+	for ka in range(segs):
+		var a0: Vector2 = pts_a[ka]
+		var a1: Vector2 = pts_a[ka + 1]
+		var min_ax: float = minf(a0.x, a1.x)
+		var max_ax: float = maxf(a0.x, a1.x)
+		var min_ay: float = minf(a0.y, a1.y)
+		var max_ay: float = maxf(a0.y, a1.y)
+		for kb in range(segs):
+			# Skip the shared endpoint segment pair itself
+			if is_diverge and ka == 0 and kb == 0:
+				continue
+			if (not is_diverge) and ka == last_seg and kb == last_seg:
+				continue
+
+			var b0: Vector2 = pts_b[kb]
+			var b1: Vector2 = pts_b[kb + 1]
+			if max_ax < minf(b0.x, b1.x) or maxf(b0.x, b1.x) < min_ax \
+					or max_ay < minf(b0.y, b1.y) or maxf(b0.y, b1.y) < min_ay:
+				continue
+
+			var r: Vector2 = a1 - a0
+			var s: Vector2 = b1 - b0
+			var denom: float = r.cross(s)
+			if absf(denom) < 0.000001:
+				continue
+			var qp: Vector2 = b0 - a0
+			var u: float = qp.cross(s) / denom
+			var v: float = qp.cross(r) / denom
+			if u >= -0.001 and u <= 1.001 and v >= -0.001 and v <= 1.001:
+				# Ignore grazing right at the shared endpoint vertex
+				if is_diverge and ((ka == 0 and u < 0.05) or (kb == 0 and v < 0.05)):
+					continue
+				if (not is_diverge) and ((ka == last_seg and u > 0.95) or (kb == last_seg and v > 0.95)):
+					continue
+				return true
+	return false
