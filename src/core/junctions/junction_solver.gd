@@ -9,398 +9,36 @@ const ACUTE_GORE_DEG: float = 24.0
 const COLLINEAR_MIN_DEG: float = 162.0
 const COLLINEAR_MAX_DEG: float = 198.0
 const CONTINUATION_MIN_DEG: float = 170.0
-const MAX_DEFAULT_TURN_DEG: float = 120.0
-
-static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
-	if node == null or graph == null:
-		return
-
-	node.boundary_poly = PackedVector2Array()
-	node.boundary_polys.clear()
-	node.corner_records.clear()
-	node.default_lane_connections.clear()
-	node.is_degenerate = false
-
-	var anchor_2d: Vector2 = Geom2D.xz(node.anchor_pos)
-
-	# Collect valid attached ports, outward frames, and lane flow metadata
-	var leg_entries: Array[Dictionary] = []
-	for pid in node.port_ids:
-		var port: ConnectionPort = graph.ports.get(pid)
-		if port == null:
-			continue
-		var seg: RoadSegment = graph.segments.get(port.segment_id)
-		if seg == null or seg.road_type == null:
-			continue
-
-		var t_end_raw: float = 0.0 if port.is_start else 1.0
-		var end_v3: Vector3 = seg.p0 if port.is_start else seg.p3
-		var tan_v3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_end_raw)
-		var out_2d: Vector2 = Geom2D.xz(tan_v3)
-		if not port.is_start:
-			out_2d = -out_2d
-		if out_2d.length_squared() < 0.000001:
-			var chord: Vector2 = Geom2D.xz(seg.p3 - seg.p0)
-			if not port.is_start:
-				chord = -chord
-			out_2d = chord.normalized() if chord.length_squared() > 0.000001 else Vector2.RIGHT
-		else:
-			out_2d = out_2d.normalized()
-
-		var right_2d: Vector2 = Geom2D.right_normal(out_2d)
-		var half_w: float = seg.road_type.total_width * 0.5
-		var pos_2d: Vector2 = Geom2D.xz(end_v3)
-
-		port.world_pos = end_v3
-		port.out_dir = out_2d
-		port.right_dir = right_2d
-		port.cutback_dist = 0.0
-		port.t_cut = t_end_raw
-		port.lane_anchors.clear()
-
-		var in_lane_pts: Array[Vector2] = []
-		var out_lane_pts: Array[Vector2] = []
-		for lane in seg.road_type.lanes:
-			var lat_in_port: float = lane.lateral_offset if port.is_start else -lane.lateral_offset
-			var lpt: Vector2 = pos_2d + right_2d * lat_in_port
-			var is_fwd: bool = (lane.direction == LaneDef.Direction.FORWARD)
-			var is_incoming: bool = (not is_fwd) if port.is_start else is_fwd
-			if is_incoming:
-				in_lane_pts.append(lpt)
-			else:
-				out_lane_pts.append(lpt)
-
-		leg_entries.append({
-			"port": port,
-			"seg": seg,
-			"pos_2d": pos_2d,
-			"out_dir": out_2d,
-			"right_dir": right_2d,
-			"half_w": half_w,
-			"r0": pos_2d + right_2d * half_w,
-			"l0": pos_2d - right_2d * half_w,
-			"in_lane_pts": in_lane_pts,
-			"out_lane_pts": out_lane_pts,
-			"dir_angle": fposmod(atan2(out_2d.y, out_2d.x), TAU),
-			"sort_key": 0.0
-		})
-
-	var n_legs: int = leg_entries.size()
-	if n_legs == 0:
-		node.kind = JunctionNode.NodeKind.ORPHAN
-		return
-
-	if n_legs == 1:
-		node.kind = JunctionNode.NodeKind.ENDPOINT
-		var only_entry: Dictionary = leg_entries[0]
-		_apply_port_cutback(only_entry["port"], only_entry["seg"], 0.0)
-		return
-
-	# Classify degree-2 nodes using localized world-space lane composition (not raw pattern string)
-	if n_legs == 2:
-		var e0: Dictionary = leg_entries[0]
-		var e1: Dictionary = leg_entries[1]
-		var s0: RoadSegment = e0["seg"]
-		var s1: RoadSegment = e1["seg"]
-		var p0_2d: Vector2 = e0["pos_2d"]
-		var p1_2d: Vector2 = e1["pos_2d"]
-		var d0: Vector2 = e0["out_dir"]
-		var d1: Vector2 = e1["out_dir"]
-		var same_world_profile: bool = _ports_match_seamlessly_in_world(e0, e1)
-		var aligned_pos: bool = (p0_2d.distance_to(p1_2d) <= 0.05)
-		var angle_between_deg: float = rad_to_deg(acos(clampf(d0.dot(d1), -1.0, 1.0)))
-		if same_world_profile and aligned_pos and angle_between_deg >= CONTINUATION_MIN_DEG:
-			node.kind = JunctionNode.NodeKind.CONTINUATION
-			_apply_port_cutback(e0["port"], s0, 0.0)
-			_apply_port_cutback(e1["port"], s1, 0.0)
-			return
-		node.kind = JunctionNode.NodeKind.TRANSITION
-	else:
-		node.kind = JunctionNode.NodeKind.JUNCTION
-
-	# Step 1: Perimeter-aware CW sort
-	_sort_leg_entries_cw(leg_entries)
-
-	# Step 1B: Compute exact topological gaps directly from outward vectors
-	var corner_gaps: PackedFloat32Array = _compute_corner_gaps(leg_entries)
-
-	# Step 2: Initialize far-end-aware cutback bounds and anchor-projected baselines
-	var cutbacks: PackedFloat32Array = PackedFloat32Array()
-	cutbacks.resize(n_legs)
-	var max_cutbacks: PackedFloat32Array = PackedFloat32Array()
-	max_cutbacks.resize(n_legs)
-
-	for i in range(n_legs):
-		var seg_i: RoadSegment = leg_entries[i]["seg"]
-		var port_i: ConnectionPort = leg_entries[i]["port"]
-		var pos_i: Vector2 = leg_entries[i]["pos_2d"]
-		var out_i: Vector2 = leg_entries[i]["out_dir"]
-		max_cutbacks[i] = _compute_leg_max_cutback(seg_i, port_i, graph)
-		var proj_along: float = (pos_i - anchor_2d).dot(out_i)
-		var base_cut: float = maxf(1.0, -proj_along + 1.0) if proj_along < 0.0 else 1.0
-		cutbacks[i] = minf(base_cut, max_cutbacks[i])
-
-	var acute_rad: float = deg_to_rad(ACUTE_GORE_DEG)
-
-	# Step 2A: All-pairs continuous taper + angle-capped compatible lane intersections
-	for i in range(n_legs):
-		for j in range(i + 1, n_legs):
-			var a: Dictionary = leg_entries[i]
-			var b: Dictionary = leg_entries[j]
-			var out_a: Vector2 = a["out_dir"]
-			var out_b: Vector2 = b["out_dir"]
-			var ang_ij: float = acos(clampf(out_a.dot(out_b), -1.0, 1.0))
-			var compatible: bool = _legs_have_compatible_flow(a, b, n_legs)
-
-			# Continuous opposing-taper contribution (active smoothly from 115 deg up to 180 deg)
-			if compatible and ang_ij >= deg_to_rad(115.0):
-				var lat_shift: float = _max_compatible_lateral_shift(a, b)
-				var half_diff: float = absf(float(a["half_w"]) - float(b["half_w"]))
-				var effective_shift: float = maxf(lat_shift, half_diff)
-				var taper_weight: float = clampf((rad_to_deg(ang_ij) - 115.0) / 45.0, 0.0, 1.0)
-				if effective_shift > 0.25 or n_legs == 2:
-					var req_total: float = clampf(maxf(4.0, 1.45 * effective_shift), 4.0, 22.0) * taper_weight
-					var axis_raw: Vector2 = out_b - out_a
-					if axis_raw.length_squared() > 0.0001:
-						var axis: Vector2 = axis_raw.normalized()
-						var pos_a: Vector2 = a["pos_2d"]
-						var pos_b: Vector2 = b["pos_2d"]
-						var proj_a: float = (pos_a - anchor_2d).dot(-axis)
-						var proj_b: float = (pos_b - anchor_2d).dot(axis)
-						var target_half: float = req_total * 0.5
-						var raw_need_a: float = maxf(0.0, target_half - proj_a)
-						var raw_need_b: float = maxf(0.0, target_half - proj_b)
-						var share_a: float = minf(raw_need_a, max_cutbacks[i])
-						var share_b: float = minf(raw_need_b, max_cutbacks[j])
-						var deficit_a: float = raw_need_a - share_a
-						var deficit_b: float = raw_need_b - share_b
-						share_b = minf(share_b + deficit_a, max_cutbacks[j])
-						share_a = minf(share_a + deficit_b, max_cutbacks[i])
-						cutbacks[i] = maxf(cutbacks[i], share_a)
-						cutbacks[j] = maxf(cutbacks[j], share_b)
-
-			if ang_ij <= acute_rad:
-				# Same-direction parallel/acute fork: physical gore separation only
-				var seg_a: RoadSegment = a["seg"]
-				var seg_b: RoadSegment = b["seg"]
-				var port_a: ConnectionPort = a["port"]
-				var port_b: ConnectionPort = b["port"]
-				var right_a: Vector2 = a["right_dir"]
-				var lat_dist: float = absf((b["pos_2d"] - a["pos_2d"]).dot(right_a))
-				if lat_dist < (float(a["half_w"]) + float(b["half_w"]) + 0.15):
-					var max_acute: float = minf(minf(max_cutbacks[i], max_cutbacks[j]), 2.0 * maxf(seg_a.road_type.total_width, seg_b.road_type.total_width))
-					var gore_dist: float = _compute_acute_gore_cutback(seg_a, port_a, seg_b, port_b, right_a, max_acute)
-					cutbacks[i] = maxf(cutbacks[i], gore_dist)
-					cutbacks[j] = maxf(cutbacks[j], gore_dist)
-			elif compatible and ang_ij < deg_to_rad(172.0):
-				var lat_shift_c: float = _max_compatible_lateral_shift(a, b)
-				var deflect_deg: float = rad_to_deg(PI - ang_ij)
-				var shallow_cap: float = clampf(maxf(5.5, 0.95 * lat_shift_c), 5.5, 14.5)
-				var blend: float = clampf((deflect_deg - 15.0) / 50.0, 0.0, 1.0)
-				var pair_cap: float = lerpf(shallow_cap, MAX_CUTBACK_METERS, blend * blend)
-				var offset_reach: float = maxf(a["pos_2d"].distance_to(anchor_2d), b["pos_2d"].distance_to(anchor_2d))
-				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + offset_reach + 14.0, 32.0)
-				var lane_setback: float = clampf(2.4 * sin(ang_ij * 0.5), 1.6, 3.2)
-				var req_pair: Vector2 = _compatible_lane_intersection_cutbacks(a, b, max_reach, lane_setback)
-				if req_pair.x > 0.0:
-					cutbacks[i] = maxf(cutbacks[i], minf(minf(req_pair.x, pair_cap), max_cutbacks[i]))
-				if req_pair.y > 0.0:
-					cutbacks[j] = maxf(cutbacks[j], minf(minf(req_pair.y, pair_cap), max_cutbacks[j]))
-
-	# Step 2B: Adjacent clockwise curb-line intersections with smooth shallow-angle cap
-	var pair_meta: Array[Dictionary] = []
-	for i in range(n_legs):
-		var j: int = (i + 1) % n_legs
-		var a: Dictionary = leg_entries[i]
-		var b: Dictionary = leg_entries[j]
-
-		var gap: float = corner_gaps[i]
-		var r0_a: Vector2 = a["r0"]
-		var l0_b: Vector2 = b["l0"]
-		var out_a: Vector2 = a["out_dir"]
-		var out_b: Vector2 = b["out_dir"]
-		var compatible: bool = _legs_have_compatible_flow(a, b, n_legs)
-		var ctype: String = "DIRECT_SPAN"
-
-		if gap >= deg_to_rad(COLLINEAR_MAX_DEG):
-			ctype = "OUTER_BEND"
-		elif gap >= deg_to_rad(COLLINEAR_MIN_DEG):
-			ctype = "OUTER_SPAN"
-		elif gap <= deg_to_rad(PARALLEL_GORE_DEG):
-			ctype = "GORE_SEAM"
-		else:
-			var ix: Dictionary = Geom2D.line_line_intersect(r0_a, out_a, l0_b, out_b)
-			if bool(ix.get("hit", false)):
-				var u: float = float(ix.get("u", -999.0))
-				var v: float = float(ix.get("v", -999.0))
-				var offset_reach: float = maxf(a["pos_2d"].distance_to(anchor_2d), b["pos_2d"].distance_to(anchor_2d))
-				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + offset_reach + 16.0, 36.0)
-				var fillet_arm: float = _desired_fillet_arm(gap, compatible)
-				var gap_deg: float = rad_to_deg(gap)
-				var edge_cap: float = MAX_CUTBACK_METERS
-				if gap_deg > 130.0:
-					var obt_t: float = clampf((162.0 - gap_deg) / 32.0, 0.0, 1.0)
-					edge_cap = lerpf(12.0, MAX_CUTBACK_METERS, obt_t * obt_t)
-				elif gap_deg < 24.0:
-					edge_cap = 14.0
-				if u > 0.0 and u <= edge_cap and v > -max_reach and v <= MAX_CUTBACK_METERS:
-					cutbacks[i] = maxf(cutbacks[i], minf(minf(u + fillet_arm, edge_cap), max_cutbacks[i]))
-				if v > 0.0 and v <= edge_cap and u > -max_reach and u <= MAX_CUTBACK_METERS:
-					cutbacks[j] = maxf(cutbacks[j], minf(minf(v + fillet_arm, edge_cap), max_cutbacks[j]))
-				ctype = "FILLET_CORNER" if compatible else "GORE_CORNER"
-
-		pair_meta.append({
-			"leg_a": i,
-			"leg_b": j,
-			"gap_rad": gap,
-			"compatible": compatible,
-			"corner_type": ctype,
-			"r0_a": r0_a,
-			"l0_b": l0_b
-		})
-
-	for i in range(n_legs):
-		cutbacks[i] = clampf(cutbacks[i], 0.0, max_cutbacks[i])
-
-	# Step 3: Iterative rebalancing (Forward-Facing Arms + Parallel Sibling Alignment + Ribbon Clearance)
-# Step 3: Iterative rebalancing (Forward-Facing Arms + Lane Turn Clearance + Parallel Sibling Alignment + Ribbon Clearance)
-	var mouth_data: Array[Dictionary] = _evaluate_all_mouths(leg_entries, cutbacks)
-	for _iter in range(20):
-		var adjusted: bool = false
-
-		if _enforce_forward_facing_corners(mouth_data, pair_meta, cutbacks, max_cutbacks):
-			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
-			adjusted = true
-
-		if _enforce_lane_turn_clearance(leg_entries, mouth_data, cutbacks, max_cutbacks):
-			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
-			adjusted = true
-
-		if _align_parallel_sibling_mouths(leg_entries, anchor_2d, cutbacks, max_cutbacks):
-			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
-			adjusted = true
-
-		var collided: bool = false
-		for a_idx in range(n_legs):
-			for b_idx in range(a_idx + 1, n_legs):
-				if _do_mouths_or_ribbons_collide(leg_entries, mouth_data, cutbacks, a_idx, b_idx):
-					var can_a: bool = cutbacks[a_idx] + 0.01 < max_cutbacks[a_idx]
-					var can_b: bool = cutbacks[b_idx] + 0.01 < max_cutbacks[b_idx]
-					var imbalance_limit: float = 4.0 if n_legs == 2 else 16.0
-					if can_a and (not can_b and cutbacks[a_idx] - cutbacks[b_idx] < imbalance_limit or can_b and cutbacks[a_idx] <= cutbacks[b_idx] + 2.0):
-						cutbacks[a_idx] = minf(cutbacks[a_idx] + 1.0, max_cutbacks[a_idx])
-						collided = true
-					if can_b and (not can_a and cutbacks[b_idx] - cutbacks[a_idx] < imbalance_limit or can_a and cutbacks[b_idx] <= cutbacks[a_idx] + 2.0):
-						cutbacks[b_idx] = minf(cutbacks[b_idx] + 1.0, max_cutbacks[b_idx])
-						collided = true
-		if collided:
-			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
-			adjusted = true
-
-		if not adjusted:
-			break
-			
-	# Step 4A: Generate default compatible lane-to-lane Bezier connections at final mouths
-	node.default_lane_connections = _build_default_lane_connections(leg_entries, mouth_data)
-
-	# Populate mouth-bar corner records for the J debug overlay
-	for i in range(n_legs):
-		var j: int = (i + 1) % n_legs
-		var ma: Dictionary = mouth_data[i]
-		var mb: Dictionary = mouth_data[j]
-		node.corner_records.append({
-			"leg_a": i,
-			"leg_b": j,
-			"corner_type": "LANE_ENVELOPE",
-			"has_apex": false,
-			"apex": Vector2.ZERO,
-			"r0_a": ma["r_cut"],
-			"l0_b": mb["l_cut"],
-			"l_cut_a": ma["l_cut"],
-			"r_cut_a": ma["r_cut"],
-			"l_cut_b": mb["l_cut"]
-		})
-
-	# Step 4B: Build Lane-Envelope-Driven Junction Patch from compatible lane curves
-	if not node.default_lane_connections.is_empty():
-		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(node.default_lane_connections)
-		var valid_env: Array[PackedVector2Array] = []
-		for ep in env_polys:
-			if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
-				valid_env.append(ep)
-		if not valid_env.is_empty():
-			node.boundary_polys = valid_env
-			node.boundary_poly = valid_env[0]
-			node.is_degenerate = false
-			return
-
-	# Step 4C: Curb-based fallback (when junction has zero compatible lane flows)
-	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
-	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
-
-	if clean_poly.size() >= 4 and Geom2D.has_self_intersection(clean_poly):
-		var straight_records: Array[Dictionary] = []
-		var straight_raw: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, straight_records, false)
-		var straight_clean: PackedVector2Array = Geom2D.clean_polygon(straight_raw, 0.04)
-		if straight_clean.size() >= 3 and not Geom2D.has_self_intersection(straight_clean):
-			clean_poly = straight_clean
-			node.corner_records = straight_records
-
-	if clean_poly.size() < 3:
-		node.is_degenerate = true
-		node.boundary_poly = clean_poly
-		if not clean_poly.is_empty():
-			node.boundary_polys = [clean_poly]
-		print("[WARN] Junction ", node.id, " has <3 boundary vertices")
-		return
-
-	var has_cross: bool = Geom2D.has_self_intersection(clean_poly)
-	var tris: PackedInt32Array = Geometry2D.triangulate_polygon(clean_poly)
-	if has_cross or tris.is_empty():
-		node.is_degenerate = true
-		var hull: PackedVector2Array = Geometry2D.convex_hull(clean_poly)
-		node.boundary_poly = hull
-		node.boundary_polys = [hull]
-		print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
-	else:
-		node.is_degenerate = false
-		node.boundary_poly = clean_poly
-		node.boundary_polys = [clean_poly]
+const MAX_COMPATIBLE_TURN_DEG: float = 150.0
 
 # --- Lane Connection & Envelope Builders ---
 
-static func _is_turn_allowed_default(travel_in: Vector2, travel_out: Vector2, n_legs: int) -> bool:
-	if n_legs <= 2:
-		return travel_in.dot(travel_out) > -0.98
-	var min_dot: float = cos(deg_to_rad(MAX_DEFAULT_TURN_DEG))
-	return travel_in.dot(travel_out) >= min_dot
+#static func _get_sorted_port_lanes(port: ConnectionPort, mouth: Dictionary, want_incoming: bool) -> Array[Dictionary]:
+#	var out_cut: Vector2 = mouth["out_cut"]
+#	var c_cut: Vector2 = mouth["c_cut"]
+#	var travel_ref: Vector2 = -out_cut if want_incoming else out_cut
+#	var driver_right: Vector2 = Geom2D.right_normal(travel_ref)
+#
+#	var items: Array[Dictionary] = []
+#	for a_item in port.lane_anchors:
+#		var a_dict: Dictionary = a_item
+#		if bool(a_dict.get("is_incoming", false)) != want_incoming:
+#			continue
+#		var pos_2d: Vector2 = a_dict.get("pos", Vector2.ZERO)
+#		var lat_key: float = (pos_2d - c_cut).dot(driver_right)
+#		items.append({
+#			"lane_index": int(a_dict.get("lane_index", 0)),
+#			"pos": pos_2d,
+#			"dir": a_dict.get("dir", travel_ref),
+#			"width": float(a_dict.get("width", 3.5)),
+#			"lat_key": lat_key
+#		})
+#
+#	items.sort_custom(Callable(JunctionSolver, "_cmp_lat_key"))
+#	return items
 
-static func _get_sorted_port_lanes(port: ConnectionPort, mouth: Dictionary, want_incoming: bool) -> Array[Dictionary]:
-	var out_cut: Vector2 = mouth["out_cut"]
-	var c_cut: Vector2 = mouth["c_cut"]
-	var travel_ref: Vector2 = -out_cut if want_incoming else out_cut
-	var driver_right: Vector2 = Geom2D.right_normal(travel_ref)
-
-	var items: Array[Dictionary] = []
-	for a_item in port.lane_anchors:
-		var a_dict: Dictionary = a_item
-		if bool(a_dict.get("is_incoming", false)) != want_incoming:
-			continue
-		var pos_2d: Vector2 = a_dict.get("pos", Vector2.ZERO)
-		var lat_key: float = (pos_2d - c_cut).dot(driver_right)
-		items.append({
-			"lane_index": int(a_dict.get("lane_index", 0)),
-			"pos": pos_2d,
-			"dir": a_dict.get("dir", travel_ref),
-			"width": float(a_dict.get("width", 3.5)),
-			"lat_key": lat_key
-		})
-
-	items.sort_custom(Callable(JunctionSolver, "_cmp_lat_key"))
-	return items
-
-static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
-	return float(a.get("lat_key", 0.0)) < float(b.get("lat_key", 0.0))
+#static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
+#	return float(a.get("lat_key", 0.0)) < float(b.get("lat_key", 0.0))
 
 #static func _cmp_target_order(a: Dictionary, b: Dictionary) -> bool:
 #	var ta: float = float(a.get("turn_rad", 0.0))
@@ -427,62 +65,6 @@ static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
 #			s = clampi(s, 0, n_src - 1)
 #			pairs.append(Vector2i(src_offset + s, d))
 #	return pairs
-
-static func _build_default_lane_connections(
-	leg_entries: Array[Dictionary],
-	mouth_data: Array[Dictionary]
-) -> Array[Dictionary]:
-	var connections: Array[Dictionary] = []
-	var n_legs: int = leg_entries.size()
-	var stream_counter: int = 0
-
-	# Temporary all-to-all placeholder: connect every incoming lane on port i
-	# to every outgoing lane on every other port j (j != i), with stream-consistent Beziers.
-	for i in range(n_legs):
-		var port_a: ConnectionPort = leg_entries[i]["port"]
-		var mouth_a: Dictionary = mouth_data[i]
-		var in_lanes: Array[Dictionary] = _get_sorted_port_lanes(port_a, mouth_a, true)
-		if in_lanes.is_empty():
-			continue
-
-		for j in range(n_legs):
-			if j == i:
-				continue
-			var port_b: ConnectionPort = leg_entries[j]["port"]
-			var mouth_b: Dictionary = mouth_data[j]
-			var out_lanes: Array[Dictionary] = _get_sorted_port_lanes(port_b, mouth_b, false)
-			if out_lanes.is_empty():
-				continue
-
-			stream_counter += 1
-			var d0: Vector2 = -mouth_a["out_cut"]
-			var d3: Vector2 = mouth_b["out_cut"]
-			var stream_beziers: Array[Dictionary] = _build_stream_beziers_2d(in_lanes, out_lanes, d0, d3)
-
-			var b_idx: int = 0
-			for s_idx in range(in_lanes.size()):
-				var src_l: Dictionary = in_lanes[s_idx]
-				for d_idx in range(out_lanes.size()):
-					var dst_l: Dictionary = out_lanes[d_idx]
-					var bez: Dictionary = stream_beziers[b_idx]
-					b_idx += 1
-					var lw: float = maxf(float(src_l["width"]), float(dst_l["width"]))
-					connections.append({
-						"stream_id": stream_counter,
-						"src_idx": s_idx,
-						"dst_idx": d_idx,
-						"from_port_id": port_a.id,
-						"from_lane": int(src_l["lane_index"]),
-						"to_port_id": port_b.id,
-						"to_lane": int(dst_l["lane_index"]),
-						"width": lw,
-						"p0": bez["p0"],
-						"p1": bez["p1"],
-						"p2": bez["p2"],
-						"p3": bez["p3"]
-					})
-
-	return connections
 	
 #static func _build_lane_bezier_2d(p0: Vector2, d0: Vector2, p3: Vector2, d3: Vector2) -> Dictionary:
 #	var chord: Vector2 = p3 - p0
@@ -1401,6 +983,492 @@ static func _union_polygons_2d(polys: Array[PackedVector2Array]) -> Array[Packed
 		out.append(item["poly"])
 	return out
 
+static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
+	if node == null or graph == null:
+		return
+
+	node.boundary_poly = PackedVector2Array()
+	node.boundary_polys.clear()
+	node.corner_records.clear()
+	node.all_lane_connections.clear()
+	node.default_lane_connections.clear()
+	node.active_lane_connections.clear()
+	node.is_degenerate = false
+
+	var anchor_2d: Vector2 = Geom2D.xz(node.anchor_pos)
+
+	# Collect valid attached ports, outward frames, and lane flow metadata
+	var leg_entries: Array[Dictionary] = []
+	for pid in node.port_ids:
+		var port: ConnectionPort = graph.ports.get(pid)
+		if port == null:
+			continue
+		var seg: RoadSegment = graph.segments.get(port.segment_id)
+		if seg == null or seg.road_type == null:
+			continue
+
+		var t_end_raw: float = 0.0 if port.is_start else 1.0
+		var end_v3: Vector3 = seg.p0 if port.is_start else seg.p3
+		var tan_v3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_end_raw)
+		var out_2d: Vector2 = Geom2D.xz(tan_v3)
+		if not port.is_start:
+			out_2d = -out_2d
+		if out_2d.length_squared() < 0.000001:
+			var chord: Vector2 = Geom2D.xz(seg.p3 - seg.p0)
+			if not port.is_start:
+				chord = -chord
+			out_2d = chord.normalized() if chord.length_squared() > 0.000001 else Vector2.RIGHT
+		else:
+			out_2d = out_2d.normalized()
+
+		var right_2d: Vector2 = Geom2D.right_normal(out_2d)
+		var half_w: float = seg.road_type.total_width * 0.5
+		var pos_2d: Vector2 = Geom2D.xz(end_v3)
+
+		port.world_pos = end_v3
+		port.out_dir = out_2d
+		port.right_dir = right_2d
+		port.cutback_dist = 0.0
+		port.t_cut = t_end_raw
+		port.lane_anchors.clear()
+
+		var in_lane_pts: Array[Vector2] = []
+		var out_lane_pts: Array[Vector2] = []
+		for lane in seg.road_type.lanes:
+			var lat_in_port: float = lane.lateral_offset if port.is_start else -lane.lateral_offset
+			var lpt: Vector2 = pos_2d + right_2d * lat_in_port
+			var is_fwd: bool = (lane.direction == LaneDef.Direction.FORWARD)
+			var is_incoming: bool = (not is_fwd) if port.is_start else is_fwd
+			if is_incoming:
+				in_lane_pts.append(lpt)
+			else:
+				out_lane_pts.append(lpt)
+
+		leg_entries.append({
+			"port": port,
+			"seg": seg,
+			"pos_2d": pos_2d,
+			"out_dir": out_2d,
+			"right_dir": right_2d,
+			"half_w": half_w,
+			"r0": pos_2d + right_2d * half_w,
+			"l0": pos_2d - right_2d * half_w,
+			"in_lane_pts": in_lane_pts,
+			"out_lane_pts": out_lane_pts,
+			"dir_angle": fposmod(atan2(out_2d.y, out_2d.x), TAU),
+			"sort_key": 0.0
+		})
+
+	var n_legs: int = leg_entries.size()
+	if n_legs == 0:
+		node.kind = JunctionNode.NodeKind.ORPHAN
+		return
+
+	if n_legs == 1:
+		node.kind = JunctionNode.NodeKind.ENDPOINT
+		var only_entry: Dictionary = leg_entries[0]
+		_apply_port_cutback(only_entry["port"], only_entry["seg"], 0.0)
+		return
+
+	# Classify degree-2 nodes using localized world-space lane composition (not raw pattern string)
+	if n_legs == 2:
+		var e0: Dictionary = leg_entries[0]
+		var e1: Dictionary = leg_entries[1]
+		var s0: RoadSegment = e0["seg"]
+		var s1: RoadSegment = e1["seg"]
+		var p0_2d: Vector2 = e0["pos_2d"]
+		var p1_2d: Vector2 = e1["pos_2d"]
+		var d0: Vector2 = e0["out_dir"]
+		var d1: Vector2 = e1["out_dir"]
+		var same_world_profile: bool = _ports_match_seamlessly_in_world(e0, e1)
+		var aligned_pos: bool = (p0_2d.distance_to(p1_2d) <= 0.05)
+		var angle_between_deg: float = rad_to_deg(acos(clampf(d0.dot(d1), -1.0, 1.0)))
+		if same_world_profile and aligned_pos and angle_between_deg >= CONTINUATION_MIN_DEG:
+			node.kind = JunctionNode.NodeKind.CONTINUATION
+			_apply_port_cutback(e0["port"], s0, 0.0)
+			_apply_port_cutback(e1["port"], s1, 0.0)
+			return
+		node.kind = JunctionNode.NodeKind.TRANSITION
+	else:
+		node.kind = JunctionNode.NodeKind.JUNCTION
+
+	# Step 1: Perimeter-aware CW sort
+	_sort_leg_entries_cw(leg_entries)
+
+	# Step 1B: Compute exact topological gaps directly from outward vectors
+	var corner_gaps: PackedFloat32Array = _compute_corner_gaps(leg_entries)
+
+	# Step 2: Initialize far-end-aware cutback bounds and anchor-projected baselines
+	var cutbacks: PackedFloat32Array = PackedFloat32Array()
+	cutbacks.resize(n_legs)
+	var max_cutbacks: PackedFloat32Array = PackedFloat32Array()
+	max_cutbacks.resize(n_legs)
+
+	for i in range(n_legs):
+		var seg_i: RoadSegment = leg_entries[i]["seg"]
+		var port_i: ConnectionPort = leg_entries[i]["port"]
+		var pos_i: Vector2 = leg_entries[i]["pos_2d"]
+		var out_i: Vector2 = leg_entries[i]["out_dir"]
+		max_cutbacks[i] = _compute_leg_max_cutback(seg_i, port_i, graph)
+		var proj_along: float = (pos_i - anchor_2d).dot(out_i)
+		var base_cut: float = maxf(1.0, -proj_along + 1.0) if proj_along < 0.0 else 1.0
+		cutbacks[i] = minf(base_cut, max_cutbacks[i])
+
+	var acute_rad: float = deg_to_rad(ACUTE_GORE_DEG)
+
+	# Step 2A: All-pairs continuous taper + angle-capped compatible lane intersections
+	for i in range(n_legs):
+		for j in range(i + 1, n_legs):
+			var a: Dictionary = leg_entries[i]
+			var b: Dictionary = leg_entries[j]
+			var out_a: Vector2 = a["out_dir"]
+			var out_b: Vector2 = b["out_dir"]
+			var ang_ij: float = acos(clampf(out_a.dot(out_b), -1.0, 1.0))
+			var compatible: bool = _legs_have_compatible_flow(a, b, n_legs)
+
+			# Continuous opposing-taper contribution (active smoothly from 115 deg up to 180 deg)
+			if compatible and ang_ij >= deg_to_rad(115.0):
+				var lat_shift: float = _max_compatible_lateral_shift(a, b)
+				var half_diff: float = absf(float(a["half_w"]) - float(b["half_w"]))
+				var effective_shift: float = maxf(lat_shift, half_diff)
+				var taper_weight: float = clampf((rad_to_deg(ang_ij) - 115.0) / 45.0, 0.0, 1.0)
+				if effective_shift > 0.25 or n_legs == 2:
+					var req_total: float = clampf(maxf(4.0, 1.45 * effective_shift), 4.0, 22.0) * taper_weight
+					var axis_raw: Vector2 = out_b - out_a
+					if axis_raw.length_squared() > 0.0001:
+						var axis: Vector2 = axis_raw.normalized()
+						var pos_a: Vector2 = a["pos_2d"]
+						var pos_b: Vector2 = b["pos_2d"]
+						var proj_a: float = (pos_a - anchor_2d).dot(-axis)
+						var proj_b: float = (pos_b - anchor_2d).dot(axis)
+						var target_half: float = req_total * 0.5
+						var raw_need_a: float = maxf(0.0, target_half - proj_a)
+						var raw_need_b: float = maxf(0.0, target_half - proj_b)
+						var share_a: float = minf(raw_need_a, max_cutbacks[i])
+						var share_b: float = minf(raw_need_b, max_cutbacks[j])
+						var deficit_a: float = raw_need_a - share_a
+						var deficit_b: float = raw_need_b - share_b
+						share_b = minf(share_b + deficit_a, max_cutbacks[j])
+						share_a = minf(share_a + deficit_b, max_cutbacks[i])
+						cutbacks[i] = maxf(cutbacks[i], share_a)
+						cutbacks[j] = maxf(cutbacks[j], share_b)
+
+			if ang_ij <= acute_rad:
+				# Same-direction parallel/acute fork: physical gore separation only
+				var seg_a: RoadSegment = a["seg"]
+				var seg_b: RoadSegment = b["seg"]
+				var port_a: ConnectionPort = a["port"]
+				var port_b: ConnectionPort = b["port"]
+				var right_a: Vector2 = a["right_dir"]
+				var lat_dist: float = absf((b["pos_2d"] - a["pos_2d"]).dot(right_a))
+				if lat_dist < (float(a["half_w"]) + float(b["half_w"]) + 0.15):
+					var max_acute: float = minf(minf(max_cutbacks[i], max_cutbacks[j]), 2.0 * maxf(seg_a.road_type.total_width, seg_b.road_type.total_width))
+					var gore_dist: float = _compute_acute_gore_cutback(seg_a, port_a, seg_b, port_b, right_a, max_acute)
+					cutbacks[i] = maxf(cutbacks[i], gore_dist)
+					cutbacks[j] = maxf(cutbacks[j], gore_dist)
+			elif compatible and ang_ij < deg_to_rad(172.0):
+				var lat_shift_c: float = _max_compatible_lateral_shift(a, b)
+				var deflect_deg: float = rad_to_deg(PI - ang_ij)
+				var shallow_cap: float = clampf(maxf(5.5, 0.95 * lat_shift_c), 5.5, 14.5)
+				var blend: float = clampf((deflect_deg - 15.0) / 50.0, 0.0, 1.0)
+				var pair_cap: float = lerpf(shallow_cap, MAX_CUTBACK_METERS, blend * blend)
+				var offset_reach: float = maxf(a["pos_2d"].distance_to(anchor_2d), b["pos_2d"].distance_to(anchor_2d))
+				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + offset_reach + 14.0, 32.0)
+				var lane_setback: float = clampf(2.4 * sin(ang_ij * 0.5), 1.6, 3.2)
+				var req_pair: Vector2 = _compatible_lane_intersection_cutbacks(a, b, max_reach, lane_setback)
+				if req_pair.x > 0.0:
+					cutbacks[i] = maxf(cutbacks[i], minf(minf(req_pair.x, pair_cap), max_cutbacks[i]))
+				if req_pair.y > 0.0:
+					cutbacks[j] = maxf(cutbacks[j], minf(minf(req_pair.y, pair_cap), max_cutbacks[j]))
+
+	# Step 2B: Adjacent clockwise curb-line intersections with smooth shallow-angle cap
+	var pair_meta: Array[Dictionary] = []
+	for i in range(n_legs):
+		var j: int = (i + 1) % n_legs
+		var a: Dictionary = leg_entries[i]
+		var b: Dictionary = leg_entries[j]
+
+		var gap: float = corner_gaps[i]
+		var r0_a: Vector2 = a["r0"]
+		var l0_b: Vector2 = b["l0"]
+		var out_a: Vector2 = a["out_dir"]
+		var out_b: Vector2 = b["out_dir"]
+		var compatible: bool = _legs_have_compatible_flow(a, b, n_legs)
+		var ctype: String = "DIRECT_SPAN"
+
+		if gap >= deg_to_rad(COLLINEAR_MAX_DEG):
+			ctype = "OUTER_BEND"
+		elif gap >= deg_to_rad(COLLINEAR_MIN_DEG):
+			ctype = "OUTER_SPAN"
+		elif gap <= deg_to_rad(PARALLEL_GORE_DEG):
+			ctype = "GORE_SEAM"
+		else:
+			var ix: Dictionary = Geom2D.line_line_intersect(r0_a, out_a, l0_b, out_b)
+			if bool(ix.get("hit", false)):
+				var u: float = float(ix.get("u", -999.0))
+				var v: float = float(ix.get("v", -999.0))
+				var offset_reach: float = maxf(a["pos_2d"].distance_to(anchor_2d), b["pos_2d"].distance_to(anchor_2d))
+				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + offset_reach + 16.0, 36.0)
+				var fillet_arm: float = _desired_fillet_arm(gap, compatible)
+				var gap_deg: float = rad_to_deg(gap)
+				var edge_cap: float = MAX_CUTBACK_METERS
+				if gap_deg > 130.0:
+					var obt_t: float = clampf((162.0 - gap_deg) / 32.0, 0.0, 1.0)
+					edge_cap = lerpf(12.0, MAX_CUTBACK_METERS, obt_t * obt_t)
+				elif gap_deg < 24.0:
+					edge_cap = 14.0
+				if u > 0.0 and u <= edge_cap and v > -max_reach and v <= MAX_CUTBACK_METERS:
+					cutbacks[i] = maxf(cutbacks[i], minf(minf(u + fillet_arm, edge_cap), max_cutbacks[i]))
+				if v > 0.0 and v <= edge_cap and u > -max_reach and u <= MAX_CUTBACK_METERS:
+					cutbacks[j] = maxf(cutbacks[j], minf(minf(v + fillet_arm, edge_cap), max_cutbacks[j]))
+				ctype = "FILLET_CORNER" if compatible else "GORE_CORNER"
+
+		pair_meta.append({
+			"leg_a": i,
+			"leg_b": j,
+			"gap_rad": gap,
+			"compatible": compatible,
+			"corner_type": ctype,
+			"r0_a": r0_a,
+			"l0_b": l0_b
+		})
+
+	for i in range(n_legs):
+		cutbacks[i] = clampf(cutbacks[i], 0.0, max_cutbacks[i])
+
+	# Step 3: Iterative rebalancing (Forward-Facing Arms + Lane Turn Clearance + Parallel Sibling Alignment + Ribbon Clearance)
+	var mouth_data: Array[Dictionary] = _evaluate_all_mouths(leg_entries, cutbacks)
+	for _iter in range(20):
+		var adjusted: bool = false
+
+		if _enforce_forward_facing_corners(mouth_data, pair_meta, cutbacks, max_cutbacks):
+			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+			adjusted = true
+
+		if _enforce_lane_turn_clearance(leg_entries, mouth_data, cutbacks, max_cutbacks):
+			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+			adjusted = true
+
+		if _align_parallel_sibling_mouths(leg_entries, anchor_2d, cutbacks, max_cutbacks):
+			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+			adjusted = true
+
+		var collided: bool = false
+		for a_idx in range(n_legs):
+			for b_idx in range(a_idx + 1, n_legs):
+				if _do_mouths_or_ribbons_collide(leg_entries, mouth_data, cutbacks, a_idx, b_idx):
+					var can_a: bool = cutbacks[a_idx] + 0.01 < max_cutbacks[a_idx]
+					var can_b: bool = cutbacks[b_idx] + 0.01 < max_cutbacks[b_idx]
+					var imbalance_limit: float = 4.0 if n_legs == 2 else 16.0
+					if can_a and (not can_b and cutbacks[a_idx] - cutbacks[b_idx] < imbalance_limit or can_b and cutbacks[a_idx] <= cutbacks[b_idx] + 2.0):
+						cutbacks[a_idx] = minf(cutbacks[a_idx] + 1.0, max_cutbacks[a_idx])
+						collided = true
+					if can_b and (not can_a and cutbacks[b_idx] - cutbacks[a_idx] < imbalance_limit or can_a and cutbacks[b_idx] <= cutbacks[a_idx] + 2.0):
+						cutbacks[b_idx] = minf(cutbacks[b_idx] + 1.0, max_cutbacks[b_idx])
+						collided = true
+		if collided:
+			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+			adjusted = true
+
+		if not adjusted:
+			break
+
+	# Step 4A: Generate ALL possible cross-port lane connections (fixed geometry pool)
+	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data)
+
+	# Compute default active connections (Promise Matrix) and apply manual overrides
+	# ONLY on committed graphs — skipped during live cursor previews.
+	if not graph.is_preview_graph:
+		_resolve_lane_connection_states(node, leg_entries, mouth_data)
+
+	# Populate mouth-bar corner records for the J debug overlay
+	for i in range(n_legs):
+		var j: int = (i + 1) % n_legs
+		var ma: Dictionary = mouth_data[i]
+		var mb: Dictionary = mouth_data[j]
+		node.corner_records.append({
+			"leg_a": i,
+			"leg_b": j,
+			"corner_type": "LANE_ENVELOPE",
+			"has_apex": false,
+			"apex": Vector2.ZERO,
+			"r0_a": ma["r_cut"],
+			"l0_b": mb["l_cut"],
+			"l_cut_a": ma["l_cut"],
+			"r_cut_a": ma["r_cut"],
+			"l_cut_b": mb["l_cut"]
+		})
+
+	# Step 4B: Build complete, fixed Lane-Envelope Junction Patch from ALL possible lane curves
+	if not node.all_lane_connections.is_empty():
+		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(node.all_lane_connections)
+		var valid_env: Array[PackedVector2Array] = []
+		for ep in env_polys:
+			if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
+				valid_env.append(ep)
+		if not valid_env.is_empty():
+			node.boundary_polys = valid_env
+			node.boundary_poly = valid_env[0]
+			node.is_degenerate = false
+			return
+
+	# Step 4C: Curb-based fallback (when junction has zero compatible lane flows)
+	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
+	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
+
+	if clean_poly.size() >= 4 and Geom2D.has_self_intersection(clean_poly):
+		var straight_records: Array[Dictionary] = []
+		var straight_raw: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, straight_records, false)
+		var straight_clean: PackedVector2Array = Geom2D.clean_polygon(straight_raw, 0.04)
+		if straight_clean.size() >= 3 and not Geom2D.has_self_intersection(straight_clean):
+			clean_poly = straight_clean
+			node.corner_records = straight_records
+
+	if clean_poly.size() < 3:
+		node.is_degenerate = true
+		node.boundary_poly = clean_poly
+		if not clean_poly.is_empty():
+			node.boundary_polys = [clean_poly]
+		print("[WARN] Junction ", node.id, " has <3 boundary vertices")
+		return
+
+	var has_cross: bool = Geom2D.has_self_intersection(clean_poly)
+	var tris: PackedInt32Array = Geometry2D.triangulate_polygon(clean_poly)
+	if has_cross or tris.is_empty():
+		node.is_degenerate = true
+		var hull: PackedVector2Array = Geometry2D.convex_hull(clean_poly)
+		node.boundary_poly = hull
+		node.boundary_polys = [hull]
+		print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
+	else:
+		node.is_degenerate = false
+		node.boundary_poly = clean_poly
+		node.boundary_polys = [clean_poly]
+
+static func _is_turn_allowed_default(travel_in: Vector2, travel_out: Vector2, n_legs: int) -> bool:
+	if n_legs <= 2:
+		return travel_in.dot(travel_out) > -0.98
+	var min_dot: float = cos(deg_to_rad(MAX_COMPATIBLE_TURN_DEG))
+	return travel_in.dot(travel_out) >= min_dot
+
+static func _build_all_lane_connections(
+	leg_entries: Array[Dictionary],
+	mouth_data: Array[Dictionary]
+) -> Array[Dictionary]:
+	var connections: Array[Dictionary] = []
+	var n_legs: int = leg_entries.size()
+	var stream_counter: int = 0
+
+	# Build every possible cross-port lane connection (j != i) with stream-consistent Beziers.
+	# These form the complete geometric connection pool and fixed junction asphalt envelope.
+	for i in range(n_legs):
+		var port_a: ConnectionPort = leg_entries[i]["port"]
+		var mouth_a: Dictionary = mouth_data[i]
+		var in_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, true)
+		if in_lanes.is_empty():
+			continue
+
+		for j in range(n_legs):
+			if j == i:
+				continue
+			var port_b: ConnectionPort = leg_entries[j]["port"]
+			var mouth_b: Dictionary = mouth_data[j]
+			var out_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_b, mouth_b, false)
+			if out_lanes.is_empty():
+				continue
+
+			stream_counter += 1
+			var d0: Vector2 = -mouth_a["out_cut"]
+			var d3: Vector2 = mouth_b["out_cut"]
+			var stream_beziers: Array[Dictionary] = _build_stream_beziers_2d(in_lanes, out_lanes, d0, d3)
+
+			var b_idx: int = 0
+			for s_idx in range(in_lanes.size()):
+				var src_l: Dictionary = in_lanes[s_idx]
+				for d_idx in range(out_lanes.size()):
+					var dst_l: Dictionary = out_lanes[d_idx]
+					var bez: Dictionary = stream_beziers[b_idx]
+					b_idx += 1
+					var lw: float = maxf(float(src_l["width"]), float(dst_l["width"]))
+					connections.append({
+						"stream_id": stream_counter,
+						"src_idx": s_idx,
+						"dst_idx": d_idx,
+						"from_port_id": port_a.id,
+						"from_lane": int(src_l["lane_index"]),
+						"to_port_id": port_b.id,
+						"to_lane": int(dst_l["lane_index"]),
+						"width": lw,
+						"p0": bez["p0"],
+						"p1": bez["p1"],
+						"p2": bez["p2"],
+						"p3": bez["p3"],
+						"is_default_active": false,
+						"is_active": false,
+						"is_sharp_blocked": false
+					})
+
+	return connections
+
+static func _resolve_lane_connection_states(
+	node: JunctionNode,
+	leg_entries: Array[Dictionary],
+	mouth_data: Array[Dictionary]
+) -> void:
+	var routing_res: Dictionary = LaneConnectorAlgo.compute_default_connections(leg_entries, mouth_data)
+	var default_keys: Dictionary = routing_res.get("active_keys", {})
+	var sharp_streams: Dictionary = routing_res.get("sharp_blocked_streams", {})
+
+	var valid_keys: Dictionary = {}
+	for conn in node.all_lane_connections:
+		var f_pid: String = str(conn["from_port_id"])
+		var f_lane: int = int(conn["from_lane"])
+		var t_pid: String = str(conn["to_port_id"])
+		var t_lane: int = int(conn["to_lane"])
+		var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+		var skey: String = LaneConnectorAlgo.make_stream_key(f_pid, t_pid)
+		valid_keys[ckey] = true
+
+		var is_def: bool = default_keys.has(ckey)
+		var is_sharp: bool = sharp_streams.has(skey)
+		conn["is_default_active"] = is_def
+		conn["is_sharp_blocked"] = is_sharp
+		if is_def:
+			node.default_lane_connections.append(conn)
+
+	var active_key_set: Dictionary = default_keys
+	if node.has_manual_overrides:
+		var pruned_manual: Array[Dictionary] = []
+		var manual_key_set: Dictionary = {}
+		for mc in node.manual_lane_connections:
+			var f_pid: String = str(mc.get("from_port_id", ""))
+			var f_lane: int = int(mc.get("from_lane", -1))
+			var t_pid: String = str(mc.get("to_port_id", ""))
+			var t_lane: int = int(mc.get("to_lane", -1))
+			var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+			if valid_keys.has(ckey) and not manual_key_set.has(ckey):
+				manual_key_set[ckey] = true
+				pruned_manual.append({
+					"from_port_id": f_pid,
+					"from_lane": f_lane,
+					"to_port_id": t_pid,
+					"to_lane": t_lane
+				})
+		node.manual_lane_connections = pruned_manual
+		active_key_set = manual_key_set
+
+	for conn in node.all_lane_connections:
+		var ckey: String = LaneConnectorAlgo.make_connection_key(
+			str(conn["from_port_id"]),
+			int(conn["from_lane"]),
+			str(conn["to_port_id"]),
+			int(conn["to_lane"])
+		)
+		var is_act: bool = active_key_set.has(ckey)
+		conn["is_active"] = is_act
+		if is_act:
+			node.active_lane_connections.append(conn)
+
 static func _enforce_lane_turn_clearance(
 	leg_entries: Array[Dictionary],
 	mouth_data: Array[Dictionary],
@@ -1413,7 +1481,7 @@ static func _enforce_lane_turn_clearance(
 	for i in range(n_legs):
 		var port_a: ConnectionPort = leg_entries[i]["port"]
 		var mouth_a: Dictionary = mouth_data[i]
-		var in_lanes: Array[Dictionary] = _get_sorted_port_lanes(port_a, mouth_a, true)
+		var in_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, true)
 		if in_lanes.is_empty():
 			continue
 		var d0: Vector2 = -mouth_a["out_cut"]
@@ -1424,7 +1492,7 @@ static func _enforce_lane_turn_clearance(
 				continue
 			var port_b: ConnectionPort = leg_entries[j]["port"]
 			var mouth_b: Dictionary = mouth_data[j]
-			var out_lanes: Array[Dictionary] = _get_sorted_port_lanes(port_b, mouth_b, false)
+			var out_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_b, mouth_b, false)
 			if out_lanes.is_empty():
 				continue
 
@@ -1434,11 +1502,11 @@ static func _enforce_lane_turn_clearance(
 			var deflect_deg: float = rad_to_deg(acos(cos_th))
 			var raw_deflect_deg: float = rad_to_deg(acos(clampf(raw_in_a.dot(raw_out_b), -1.0, 1.0)))
 
-			# Only enforce ray-apex clearance on genuine turns (leaves parallel forks & hairpins compact)
-			if deflect_deg < 22.0 or deflect_deg > 135.0 or raw_deflect_deg > 135.0:
+			# Enforce ray-apex clearance on all turns up to MAX_COMPATIBLE_TURN_DEG (150 deg / 30 deg arm gap)
+			if deflect_deg < 22.0 or deflect_deg > MAX_COMPATIBLE_TURN_DEG or raw_deflect_deg > MAX_COMPATIBLE_TURN_DEG:
 				continue
 
-			var obtuse_factor: float = maxf(0.0, -cos_th) * 0.56
+			var obtuse_factor: float = clampf(maxf(0.0, -cos_th) * 0.56, 0.0, 0.50)
 			var turn_cap: float = lerpf(18.0, MAX_CUTBACK_METERS, clampf((deflect_deg - 22.0) / 28.0, 0.0, 1.0))
 			var cap_i: float = minf(max_cutbacks[i], turn_cap)
 			var cap_j: float = minf(max_cutbacks[j], turn_cap)
@@ -1482,7 +1550,7 @@ static func _build_stream_beziers_2d(
 	var theta: float = acos(cos_th)
 	var deflect_deg: float = rad_to_deg(theta)
 
-	var all_apex_valid: bool = (deflect_deg > 16.0 and deflect_deg <= 135.0)
+	var all_apex_valid: bool = (deflect_deg > 16.0 and deflect_deg <= MAX_COMPATIBLE_TURN_DEG)
 	var fwd_axis_raw: Vector2 = d0 + d3
 	var fwd_axis: Vector2 = fwd_axis_raw.normalized() if fwd_axis_raw.length_squared() > 0.0001 else d0
 	var min_fwd: float = INF
@@ -1539,8 +1607,8 @@ static func _build_stream_beziers_2d(
 				})
 		return results
 
-	# Mode 2: Hairpin / U-turn (> 135 deg) -> homothetic lateral-gap scaling
-	if deflect_deg > 135.0:
+	# Mode 2: Hairpin / sharp acute turn (> 150 deg) -> homothetic lateral-gap scaling
+	if deflect_deg > MAX_COMPATIBLE_TURN_DEG:
 		var lat_axis: Vector2 = Geom2D.right_normal(d0)
 		for pr in pairs:
 			var p0: Vector2 = pr["p0"]
@@ -1561,13 +1629,13 @@ static func _build_stream_beziers_2d(
 				})
 		return results
 
-	# Mode 3: Clean turning stream (16..135 deg) where every pair has positive (u, v)
+	# Mode 3: Clean turning stream (16..150 deg) where every pair has positive (u, v)
 	# Exact circular-arc handle ratio k(theta) guarantees non-crossing, non-overshooting curves.
 	if all_apex_valid:
 		var tan_half: float = tan(theta * 0.5)
 		var k_arc: float = 0.58
 		if absf(tan_half) > 0.0001:
-			k_arc = clampf((4.0 / 3.0) * (tan(theta * 0.25) / tan_half), 0.30, 0.66)
+			k_arc = clampf((4.0 / 3.0) * (tan(theta * 0.25) / tan_half), 0.22, 0.66)
 		for pr in pairs:
 			var p0: Vector2 = pr["p0"]
 			var p3: Vector2 = pr["p3"]

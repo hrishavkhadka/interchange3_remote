@@ -16,6 +16,8 @@ var _undo_stack: Array[Dictionary] = []
 var _redo_stack: Array[Dictionary] = []
 var max_history: int = 64
 
+var is_preview_graph: bool = false
+
 func clear() -> void:
 	nodes.clear()
 	ports.clear()
@@ -442,8 +444,9 @@ func solve_all_junctions() -> void:
 		JunctionSolver.solve_junction(node, self)
 	clear_dirty()
 
-func from_snapshot(snap: Dictionary) -> void:
+func from_snapshot(snap: Dictionary, as_preview: bool = false) -> void:
 	clear()
+	is_preview_graph = as_preview
 	var raw_nodes: Array = snap.get("nodes", [])
 	for n_item in raw_nodes:
 		var n_dict: Dictionary = n_item
