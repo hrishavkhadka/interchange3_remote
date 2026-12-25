@@ -56,7 +56,8 @@ enum ActiveTool {
 	LANE_DRAG,
 	UPGRADE,
 	FLIP,
-	DEMOLISH
+	DEMOLISH,
+	CONNECTOR
 }
 
 var _active_tool: ActiveTool = ActiveTool.BUILD
@@ -80,6 +81,23 @@ var _btn_tool_lane_drag: Button = null
 var _btn_tool_upgrade: Button = null
 var _btn_tool_flip: Button = null
 var _btn_tool_demolish: Button = null
+
+# Connector editor state & UI references (Phase 4B)
+var _edit_junction_id: String = ""
+var _hover_conn_junction_id: String = ""
+var _hover_lane_node: Dictionary = {}
+var _hover_connector: Dictionary = {}
+var _dragging_connector: bool = false
+var _drag_src_node: Dictionary = {}
+var _drag_cursor_2d: Vector2 = Vector2.ZERO
+var _drag_snap_dst_node: Dictionary = {}
+
+var _btn_tool_connector: Button = null
+var _conn_panel: PanelContainer = null
+var _conn_info_label: Label = null
+var _btn_conn_reset: Button = null
+var _btn_conn_undo: Button = null
+var _btn_conn_redo: Button = null
 
 func _ready() -> void:
 	_setup_lighting_and_ground()
@@ -107,201 +125,6 @@ func _ready() -> void:
 	_sync_tool_buttons()
 	_log_snap_status()
 	_rebuild_visuals()
-
-func _unhandled_input(event: InputEvent) -> void:
-	if event is InputEventKey and event.pressed and not event.echo:
-		var k_event: InputEventKey = event
-		if k_event.ctrl_pressed and k_event.keycode == KEY_Z:
-			if k_event.shift_pressed:
-				if _graph.redo():
-					print("[REDO] ", _graph.debug_summary())
-					_rebuild_visuals()
-			elif _dragging_edge:
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				print("[LANE DRAG] Cancelled")
-				_rebuild_visuals()
-			elif _draft_points.size() > 0:
-				_draft_points.pop_back()
-				if _draft_points.is_empty():
-					_first_point_guided = false
-					_draft_start_snap = null
-				_invalidate_preview_cache()
-				_sync_tool_buttons()
-				print("[UNDO] Removed draft point. Remaining: ", _draft_points.size())
-				_rebuild_visuals()
-			elif _graph.undo():
-				print("[UNDO] ", _graph.debug_summary())
-				_rebuild_visuals()
-			return
-		elif k_event.ctrl_pressed and k_event.keycode == KEY_Y:
-			if _graph.redo():
-				print("[REDO] ", _graph.debug_summary())
-				_rebuild_visuals()
-			return
-
-		if not k_event.ctrl_pressed and not k_event.alt_pressed:
-			match k_event.keycode:
-				KEY_B:
-					_set_active_tool(ActiveTool.BUILD)
-					return
-				KEY_L:
-					_set_active_tool(ActiveTool.LANE_DRAG)
-					return
-				KEY_U:
-					_set_active_tool(ActiveTool.UPGRADE)
-					return
-				KEY_V:
-					_set_active_tool(ActiveTool.FLIP)
-					return
-				KEY_X:
-					_set_active_tool(ActiveTool.DEMOLISH)
-					return
-				KEY_J:
-					_show_junction_debug = not _show_junction_debug
-					print("[DEBUG] Junction overlay=", _show_junction_debug)
-					_rebuild_visuals()
-					return
-				KEY_1:
-					placement_mode = BezierPlacement.PlacementMode.STRAIGHT
-					_draft_points.clear()
-					_first_point_guided = false
-					_draft_start_snap = null
-					_invalidate_preview_cache()
-					_sync_tool_buttons()
-					print("[MODE] STRAIGHT (2 clicks: Start -> End)")
-					_rebuild_visuals()
-				KEY_2:
-					placement_mode = BezierPlacement.PlacementMode.CURVE
-					_draft_points.clear()
-					_first_point_guided = false
-					_draft_start_snap = null
-					_invalidate_preview_cache()
-					_sync_tool_buttons()
-					print("[MODE] CURVE (3 clicks: Start -> Bend -> End)")
-					_rebuild_visuals()
-				KEY_3:
-					placement_mode = BezierPlacement.PlacementMode.S_CURVE
-					_draft_points.clear()
-					_first_point_guided = false
-					_draft_start_snap = null
-					_invalidate_preview_cache()
-					_sync_tool_buttons()
-					print("[MODE] S_CURVE (4 clicks: Start -> Bend1 -> Bend2 -> End)")
-					_rebuild_visuals()
-				KEY_P:
-					print("[GRAPH] ", _graph.debug_summary())
-				KEY_TAB:
-					_log_snap_status()
-
-	if event is InputEventMouseMotion:
-		var m_event: InputEventMouseMotion = event
-		var hit: Dictionary = _raycast_ground(m_event.position)
-		if bool(hit.get("valid", false)):
-			var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-			if _active_tool == ActiveTool.BUILD:
-				var count: int = _draft_points.size()
-				var has_prev: bool = count > 0
-				var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
-				var has_prev_dir: bool = count >= 2
-				var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
-				var use_guide1: bool = (count == 1) and _first_point_guided
-				_current_snap = SnapResolver.resolve(
-					hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
-					has_prev, prev_pt, has_prev_dir, prev_dir,
-					use_guide1, _first_point_guide_dir
-				)
-				_refine_lane_block_snap(_current_snap, hit_pos)
-				if _current_snap.label != _last_logged_snap:
-					_last_logged_snap = _current_snap.label
-					print("[SNAP] ", _current_snap.label, " @ ", _current_snap.position)
-			elif _active_tool == ActiveTool.LANE_DRAG:
-				_snap_align_valid = false
-				if _dragging_edge:
-					_update_edge_drag_preview(hit_pos)
-				else:
-					_hover_edge = _pick_nearest_edge(hit_pos, 2.8)
-					_hover_seg_id = str(_hover_edge.get("seg_id", ""))
-			else:
-				_snap_align_valid = false
-				var picked: Dictionary = _pick_nearest_segment(hit_pos)
-				_hover_seg_id = str(picked.get("seg_id", ""))
-			_rebuild_visuals()
-
-	elif event is InputEventMouseButton:
-		var b_event: InputEventMouseButton = event
-		if b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
-			var hit: Dictionary = _raycast_ground(b_event.position)
-			if bool(hit.get("valid", false)):
-				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
-				if _active_tool == ActiveTool.BUILD:
-					if b_event.double_click:
-						print("[BUILD CLICK] Ignored OS double_click")
-						return
-					var now_ms: int = Time.get_ticks_msec()
-					var dt_ms: int = now_ms - _last_build_click_ms
-					if dt_ms < 250:
-						print("[BUILD CLICK] Ignored rapid click dt_ms=", dt_ms)
-						return
-					_last_build_click_ms = now_ms
-
-					var count: int = _draft_points.size()
-					var has_prev: bool = count > 0
-					var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
-					var has_prev_dir: bool = count >= 2
-					var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
-					var use_guide1: bool = (count == 1) and _first_point_guided
-					_current_snap = SnapResolver.resolve(
-						hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
-						has_prev, prev_pt, has_prev_dir, prev_dir,
-						use_guide1, _first_point_guide_dir
-					)
-					_refine_lane_block_snap(_current_snap, hit_pos)
-					print("[BUILD CLICK] dt_ms=", dt_ms, " mode=", int(placement_mode), " draft_before=", _draft_points.size(), " snap=", _current_snap.label, " pos=", _current_snap.position)
-					_handle_left_click(_current_snap.position)
-				else:
-					_handle_tool_left_click(hit_pos)
-				_rebuild_visuals()
-
-		elif not b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
-			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-				if _drag_preview_delta != 0:
-					_graph.push_undo_snapshot()
-					var res: Dictionary = RoadEditOps.drag_edge_lanes(
-						_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
-					)
-					var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
-					var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
-					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
-						" actual_delta=", int(res.get("actual_delta", 0)),
-						" pattern=", new_pat, " | ", _graph.debug_summary())
-				else:
-					print("[LANE DRAG] No lane change (delta=0)")
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				_rebuild_visuals()
-
-		elif b_event.pressed and b_event.button_index == MOUSE_BUTTON_RIGHT:
-			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-				_dragging_edge = false
-				_drag_preview_delta = 0
-				print("[LANE DRAG] Cancelled")
-				_rebuild_visuals()
-			elif _active_tool == ActiveTool.BUILD and _draft_points.size() > 0:
-				if _draft_points.size() == 1 or placement_mode == BezierPlacement.PlacementMode.STRAIGHT:
-					_draft_points.clear()
-					_first_point_guided = false
-					_draft_start_snap = null
-					print("[BUILD] Cancelled active placement")
-				else:
-					_draft_points.pop_back()
-					if _draft_points.is_empty():
-						_first_point_guided = false
-						_draft_start_snap = null
-					print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
-				_invalidate_preview_cache()
-				_sync_tool_buttons()
-				_rebuild_visuals()
 			
 func _required_clicks_for_mode() -> int:
 	match placement_mode:
@@ -345,179 +168,6 @@ func _seed_sample_network() -> void:
 	if seg != null:
 		print("[GRAPH] Seeded ", seg.id, " len=", snappedf(seg.get_length(), 0.01), "m | ", _graph.debug_summary())
 
-func _setup_ui_trays() -> void:
-	var layer := CanvasLayer.new()
-	layer.name = "DebugHUD"
-	add_child(layer)
-
-	# --- Left Tray: Road Types ---
-	_road_tray_btn = Button.new()
-	_road_tray_btn.text = "Roads Tray"
-	_road_tray_btn.position = Vector2(12.0, 12.0)
-	_road_tray_btn.visible = false
-	_road_tray_btn.pressed.connect(_set_road_tray_minimized.bind(false))
-	layer.add_child(_road_tray_btn)
-
-	_road_panel = PanelContainer.new()
-	_road_panel.position = Vector2(12.0, 12.0)
-	layer.add_child(_road_panel)
-
-	var r_vbox := VBoxContainer.new()
-	_road_panel.add_child(r_vbox)
-
-	var r_header := HBoxContainer.new()
-	r_vbox.add_child(r_header)
-	var r_title := Label.new()
-	r_title.text = "Road Type"
-	r_header.add_child(r_title)
-	var r_min_btn := Button.new()
-	r_min_btn.text = "_"
-	r_min_btn.pressed.connect(_set_road_tray_minimized.bind(true))
-	r_header.add_child(r_min_btn)
-
-	var presets: Array[String] = ["F", "B", "FF", "FFFFBBB", "BF", "FFBF"]
-	for pat in presets:
-		var p_btn := Button.new()
-		p_btn.text = pat
-		p_btn.pressed.connect(_on_select_pattern.bind(pat))
-		r_vbox.add_child(p_btn)
-
-	_custom_pattern_edit = LineEdit.new()
-	_custom_pattern_edit.placeholder_text = "Custom e.g. FFB"
-	_custom_pattern_edit.text = road_pattern
-	r_vbox.add_child(_custom_pattern_edit)
-
-	var apply_btn := Button.new()
-	apply_btn.text = "Apply Custom"
-	apply_btn.pressed.connect(_on_apply_custom_pattern)
-	r_vbox.add_child(apply_btn)
-
-	# --- Top-Center Tray: Edit Tools ---
-	_tools_tray_btn = Button.new()
-	_tools_tray_btn.text = "Tools Tray"
-	_tools_tray_btn.position = Vector2(160.0, 12.0)
-	_tools_tray_btn.visible = false
-	_tools_tray_btn.pressed.connect(_set_tools_tray_minimized.bind(false))
-	layer.add_child(_tools_tray_btn)
-
-	_tools_panel = PanelContainer.new()
-	_tools_panel.position = Vector2(160.0, 12.0)
-	layer.add_child(_tools_panel)
-
-	var t_vbox := VBoxContainer.new()
-	_tools_panel.add_child(t_vbox)
-
-	var t_row := HBoxContainer.new()
-	t_vbox.add_child(t_row)
-
-	var t_title := Label.new()
-	t_title.text = "Tools"
-	t_row.add_child(t_title)
-
-	_btn_tool_build = Button.new()
-	_btn_tool_build.text = "Build (B)"
-	_btn_tool_build.toggle_mode = true
-	_btn_tool_build.pressed.connect(_set_active_tool.bind(ActiveTool.BUILD))
-	t_row.add_child(_btn_tool_build)
-
-	_btn_tool_lane_drag = Button.new()
-	_btn_tool_lane_drag.text = "LaneDrag (L)"
-	_btn_tool_lane_drag.toggle_mode = true
-	_btn_tool_lane_drag.pressed.connect(_set_active_tool.bind(ActiveTool.LANE_DRAG))
-	t_row.add_child(_btn_tool_lane_drag)
-
-	_btn_tool_upgrade = Button.new()
-	_btn_tool_upgrade.text = "Upgrade (U)"
-	_btn_tool_upgrade.toggle_mode = true
-	_btn_tool_upgrade.pressed.connect(_set_active_tool.bind(ActiveTool.UPGRADE))
-	t_row.add_child(_btn_tool_upgrade)
-
-	_btn_tool_flip = Button.new()
-	_btn_tool_flip.text = "Flip (V)"
-	_btn_tool_flip.toggle_mode = true
-	_btn_tool_flip.pressed.connect(_set_active_tool.bind(ActiveTool.FLIP))
-	t_row.add_child(_btn_tool_flip)
-
-	_btn_tool_demolish = Button.new()
-	_btn_tool_demolish.text = "Demolish (X)"
-	_btn_tool_demolish.toggle_mode = true
-	_btn_tool_demolish.pressed.connect(_set_active_tool.bind(ActiveTool.DEMOLISH))
-	t_row.add_child(_btn_tool_demolish)
-
-	var t_min_btn := Button.new()
-	t_min_btn.text = "_"
-	t_min_btn.pressed.connect(_set_tools_tray_minimized.bind(true))
-	t_row.add_child(t_min_btn)
-
-	_tool_status_label = Label.new()
-	_tool_status_label.text = "Active: BUILD (1=Straight, 2=Curve, 3=S-Curve)"
-	t_vbox.add_child(_tool_status_label)
-
-	# --- Right Tray: Snapping Options (top-right anchored) ---
-	_snap_tray_btn = Button.new()
-	_snap_tray_btn.text = "Snaps Tray"
-	_snap_tray_btn.anchor_left = 1.0
-	_snap_tray_btn.anchor_right = 1.0
-	_snap_tray_btn.offset_left = -120.0
-	_snap_tray_btn.offset_right = -12.0
-	_snap_tray_btn.offset_top = 12.0
-	_snap_tray_btn.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	_snap_tray_btn.visible = false
-	_snap_tray_btn.pressed.connect(_set_snap_tray_minimized.bind(false))
-	layer.add_child(_snap_tray_btn)
-
-	_snap_panel = PanelContainer.new()
-	_snap_panel.anchor_left = 1.0
-	_snap_panel.anchor_right = 1.0
-	_snap_panel.offset_left = -180.0
-	_snap_panel.offset_right = -12.0
-	_snap_panel.offset_top = 12.0
-	_snap_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	layer.add_child(_snap_panel)
-
-	var s_vbox := VBoxContainer.new()
-	_snap_panel.add_child(s_vbox)
-
-	var s_header := HBoxContainer.new()
-	s_vbox.add_child(s_header)
-	var s_title := Label.new()
-	s_title.text = "Snapping"
-	s_header.add_child(s_title)
-	var s_min_btn := Button.new()
-	s_min_btn.text = "_"
-	s_min_btn.pressed.connect(_set_snap_tray_minimized.bind(true))
-	s_header.add_child(s_min_btn)
-
-	_btn_all = Button.new()
-	_btn_all.toggle_mode = true
-	_btn_all.pressed.connect(_on_toggle_all)
-	s_vbox.add_child(_btn_all)
-
-	_btn_node = Button.new()
-	_btn_node.toggle_mode = true
-	_btn_node.pressed.connect(_on_toggle_mode.bind("node"))
-	s_vbox.add_child(_btn_node)
-
-	_btn_lane = Button.new()
-	_btn_lane.toggle_mode = true
-	_btn_lane.pressed.connect(_on_toggle_mode.bind("lane"))
-	s_vbox.add_child(_btn_lane)
-
-	_btn_seg = Button.new()
-	_btn_seg.toggle_mode = true
-	_btn_seg.pressed.connect(_on_toggle_mode.bind("seg"))
-	s_vbox.add_child(_btn_seg)
-
-	_btn_angle = Button.new()
-	_btn_angle.toggle_mode = true
-	_btn_angle.pressed.connect(_on_toggle_mode.bind("angle"))
-	s_vbox.add_child(_btn_angle)
-
-	_btn_guide = Button.new()
-	_btn_guide.toggle_mode = true
-	_btn_guide.pressed.connect(_on_toggle_mode.bind("guide"))
-	s_vbox.add_child(_btn_guide)
-
 func _set_road_tray_minimized(minimized: bool) -> void:
 	_road_panel.visible = not minimized
 	_road_tray_btn.visible = minimized
@@ -529,53 +179,6 @@ func _set_snap_tray_minimized(minimized: bool) -> void:
 func _set_tools_tray_minimized(minimized: bool) -> void:
 	_tools_panel.visible = not minimized
 	_tools_tray_btn.visible = minimized
-
-func _set_active_tool(tool: ActiveTool) -> void:
-	_active_tool = tool
-	_draft_points.clear()
-	_first_point_guided = false
-	_draft_start_snap = null
-	_invalidate_preview_cache()
-	_dragging_edge = false
-	_drag_preview_delta = 0
-	_hover_seg_id = ""
-	_hover_edge.clear()
-	_sync_tool_buttons()
-	print("[TOOL] Active: ", _tool_name(tool))
-	_rebuild_visuals()
-
-func _sync_tool_buttons() -> void:
-	if _btn_tool_build == null:
-		return
-	_btn_tool_build.button_pressed = (_active_tool == ActiveTool.BUILD)
-	_btn_tool_lane_drag.button_pressed = (_active_tool == ActiveTool.LANE_DRAG)
-	_btn_tool_upgrade.button_pressed = (_active_tool == ActiveTool.UPGRADE)
-	_btn_tool_flip.button_pressed = (_active_tool == ActiveTool.FLIP)
-	_btn_tool_demolish.button_pressed = (_active_tool == ActiveTool.DEMOLISH)
-	if _tool_status_label != null:
-		match _active_tool:
-			ActiveTool.BUILD:
-				var m_name: String = "STRAIGHT"
-				var step_hint: String = "Start -> End"
-				var step_idx: int = _draft_points.size() + 1
-				var needed: int = _required_clicks_for_mode()
-				if placement_mode == BezierPlacement.PlacementMode.CURVE:
-					m_name = "CURVE"
-					step_hint = "Click Start" if step_idx == 1 else ("Click Bend Corner" if step_idx == 2 else "Click End")
-				elif placement_mode == BezierPlacement.PlacementMode.S_CURVE:
-					m_name = "S-CURVE"
-					step_hint = "Click Start" if step_idx == 1 else ("Click Bend 1" if step_idx == 2 else ("Click Bend 2" if step_idx == 3 else "Click End"))
-				else:
-					step_hint = "Click Start" if step_idx == 1 else "Click End"
-				_tool_status_label.text = "BUILD [%s %d/%d: %s] (1=Str, 2=Crv, 3=S-Crv, J=Overlay)" % [m_name, step_idx, needed, step_hint]
-			ActiveTool.LANE_DRAG:
-				_tool_status_label.text = "Active: LANE DRAG (drag a road's outer edge; opposite edge stays locked)"
-			ActiveTool.UPGRADE:
-				_tool_status_label.text = "Active: UPGRADE (click segment -> applies '%s')" % road_pattern
-			ActiveTool.FLIP:
-				_tool_status_label.text = "Active: FLIP (click segment -> reverses F/B lanes)"
-			ActiveTool.DEMOLISH:
-				_tool_status_label.text = "Active: DEMOLISH (click segment -> deletes it)"
 				
 func _on_select_pattern(pat: String) -> void:
 	road_pattern = pat
@@ -694,20 +297,6 @@ func _add_cross(center: Vector3, size: float, color: Color) -> void:
 	_add_line(center - Vector3(size, 0.0, 0.0), center + Vector3(size, 0.0, 0.0), color)
 	_add_line(center - Vector3(0.0, 0.0, size), center + Vector3(0.0, 0.0, size), color)
 
-func _tool_name(tool: ActiveTool) -> String:
-	match tool:
-		ActiveTool.BUILD:
-			return "BUILD"
-		ActiveTool.LANE_DRAG:
-			return "LANE_DRAG"
-		ActiveTool.UPGRADE:
-			return "UPGRADE"
-		ActiveTool.FLIP:
-			return "FLIP"
-		ActiveTool.DEMOLISH:
-			return "DEMOLISH"
-	return "UNKNOWN"
-
 func _pick_nearest_segment(world_pos: Vector3) -> Dictionary:
 	var best_id: String = ""
 	var best_t: float = 0.0
@@ -813,82 +402,6 @@ func _add_diamond(center: Vector3, radius: float, color: Color) -> void:
 	_add_line(s, w, color)
 	_add_line(w, n, color)
 
-func _draw_junction_debug_overlay(node: JunctionNode) -> void:
-	var y_dbg: float = 0.08
-	var poly_col: Color = Color(1.0, 0.15, 0.15, 1.0) if node.is_degenerate else Color(0.95, 0.98, 1.0, 1.0)
-	for poly in _get_node_polys(node):
-		var pcount: int = poly.size()
-		if pcount >= 3:
-			for i in range(pcount):
-				var a: Vector3 = Geom2D.to_v3(poly[i], y_dbg)
-				var b: Vector3 = Geom2D.to_v3(poly[(i + 1) % pcount], y_dbg)
-				_add_line(a, b, poly_col)
-
-	# Draw compatible lane connection Beziers inside the junction
-	var stream_palette: Array[Color] = [
-		Color(1.0, 0.62, 0.15, 1.0),
-		Color(0.95, 0.35, 0.65, 1.0),
-		Color(0.25, 0.95, 0.55, 1.0),
-		Color(0.35, 0.85, 1.0, 1.0),
-		Color(1.0, 0.92, 0.25, 1.0)
-	]
-	for conn_item in node.default_lane_connections:
-		var conn: Dictionary = conn_item
-		var p0: Vector2 = conn["p0"]
-		var p1: Vector2 = conn["p1"]
-		var p2: Vector2 = conn["p2"]
-		var p3: Vector2 = conn["p3"]
-		var sid: int = int(conn.get("stream_id", 1))
-		var ccol: Color = stream_palette[(sid - 1) % stream_palette.size()]
-		var steps: int = 16
-		var prev_v3: Vector3 = Geom2D.to_v3(p0, y_dbg + 0.025)
-		for k in range(1, steps + 1):
-			var t: float = float(k) / float(steps)
-			var u: float = 1.0 - t
-			var pt2: Vector2 = (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
-			var cur_v3: Vector3 = Geom2D.to_v3(pt2, y_dbg + 0.025)
-			_add_line(prev_v3, cur_v3, ccol)
-			prev_v3 = cur_v3
-
-	# Cutback mouth bars (yellow) and optional curb apexes (red)
-	for rec_item in node.corner_records:
-		var rec: Dictionary = rec_item
-		if rec.has("l_cut_a") and rec.has("r_cut_a"):
-			var la: Vector3 = Geom2D.to_v3(rec["l_cut_a"], y_dbg + 0.01)
-			var ra: Vector3 = Geom2D.to_v3(rec["r_cut_a"], y_dbg + 0.01)
-			_add_line(la, ra, Color(1.0, 0.92, 0.15, 1.0))
-
-		if bool(rec.get("has_apex", false)):
-			var apex_2d: Vector2 = rec["apex"]
-			var apex_3: Vector3 = Geom2D.to_v3(apex_2d, y_dbg + 0.02)
-			var r0_a_3: Vector3 = Geom2D.to_v3(rec["r0_a"], y_dbg)
-			var l0_b_3: Vector3 = Geom2D.to_v3(rec["l0_b"], y_dbg)
-			_add_line(r0_a_3, apex_3, Color(0.55, 0.55, 0.6, 1.0))
-			_add_line(l0_b_3, apex_3, Color(0.55, 0.55, 0.6, 1.0))
-			_add_cross(apex_3, 0.45, Color(1.0, 0.2, 0.2, 1.0))
-
-	# Ports (purple diamonds) and lane anchor arrows at cutback mouths
-	for pid in node.port_ids:
-		var port: ConnectionPort = _graph.ports.get(pid)
-		if port == null:
-			continue
-		var p_col: Color = Color(0.85, 0.35, 1.0, 1.0) if port.offset_mode != ConnectionPort.OffsetMode.CENTER else Color(0.55, 0.45, 0.9, 1.0)
-		_add_diamond(Vector3(port.world_pos.x, y_dbg + 0.01, port.world_pos.z), 0.55, p_col)
-
-		for anchor_item in port.lane_anchors:
-			var a_dict: Dictionary = anchor_item
-			var apos_2d: Vector2 = a_dict.get("pos", Vector2.ZERO)
-			var adir_2d: Vector2 = a_dict.get("dir", Vector2.RIGHT)
-			var is_in: bool = bool(a_dict.get("is_incoming", false))
-			var acol: Color = Color(0.2, 0.95, 1.0, 1.0) if is_in else Color(1.0, 0.55, 0.15, 1.0)
-			var base_3: Vector3 = Geom2D.to_v3(apos_2d, y_dbg + 0.02)
-			var dir_3: Vector3 = Vector3(adir_2d.x, 0.0, adir_2d.y).normalized()
-			var right_3: Vector3 = dir_3.cross(Vector3.UP).normalized()
-			var tip_3: Vector3 = base_3 + dir_3 * 1.1
-			_add_line(base_3, tip_3, acol)
-			_add_line(tip_3, tip_3 - dir_3 * 0.4 - right_3 * 0.3, acol)
-			_add_line(tip_3, tip_3 - dir_3 * 0.4 + right_3 * 0.3, acol)
-
 func _handle_tool_left_click(hit_pos: Vector3) -> void:
 	match _active_tool:
 		ActiveTool.LANE_DRAG:
@@ -944,75 +457,6 @@ func _handle_tool_left_click(hit_pos: Vector3) -> void:
 			if RoadEditOps.demolish_segment(_graph, did):
 				_hover_seg_id = ""
 				print("[DEMOLISH] Removed ", did, " | ", _graph.debug_summary())
-
-func _rebuild_junction_polygons() -> void:
-	_poly_mesh.clear_surfaces()
-	var tri_verts: Array[Vector3] = []
-	var tri_cols: Array[Color] = []
-
-	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
-
-	# 1. Existing graph polygons
-	for n_item in _graph.nodes.values():
-		var node: JunctionNode = n_item
-		if has_live_preview and _preview_affected_nodes.has(node.id):
-			continue
-		var fill_col: Color = Color(0.25, 0.48, 0.78, 0.45)
-		if node.is_degenerate:
-			fill_col = Color(1.0, 0.15, 0.15, 0.55)
-		elif node.kind == JunctionNode.NodeKind.TRANSITION:
-			fill_col = Color(0.88, 0.55, 0.18, 0.42)
-
-		var y_poly: float = 0.04
-		for poly in _get_node_polys(node):
-			if poly.size() < 3:
-				continue
-			var indices: PackedInt32Array = Geometry2D.triangulate_polygon(poly)
-			if indices.size() < 3:
-				continue
-			var idx_count: int = indices.size()
-			for i in range(0, idx_count, 3):
-				tri_verts.append(Geom2D.to_v3(poly[indices[i]], y_poly))
-				tri_verts.append(Geom2D.to_v3(poly[indices[i + 2]], y_poly))
-				tri_verts.append(Geom2D.to_v3(poly[indices[i + 1]], y_poly))
-				tri_cols.append(fill_col)
-				tri_cols.append(fill_col)
-				tri_cols.append(fill_col)
-
-	# 2. Live preview junction polygon(s)
-	if has_live_preview:
-		for pnid in _preview_affected_nodes:
-			var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
-			if pnode == null:
-				continue
-			var pfill: Color = Color(0.2, 0.92, 0.68, 0.45)
-			if pnode.is_degenerate:
-				pfill = Color(1.0, 0.18, 0.18, 0.6)
-
-			var y_prev: float = 0.045
-			for ppoly in _get_node_polys(pnode):
-				if ppoly.size() < 3:
-					continue
-				var pindices: PackedInt32Array = Geometry2D.triangulate_polygon(ppoly)
-				if pindices.size() < 3:
-					continue
-				var pcount: int = pindices.size()
-				for i in range(0, pcount, 3):
-					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i]], y_prev))
-					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 2]], y_prev))
-					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 1]], y_prev))
-					tri_cols.append(pfill)
-					tri_cols.append(pfill)
-					tri_cols.append(pfill)
-
-	if tri_verts.is_empty():
-		return
-
-	_poly_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
-	for i in range(tri_verts.size()):
-		_poly_mesh.surface_set_color(tri_cols[i])
-		_poly_mesh.surface_add_vertex(tri_verts[i])
-	_poly_mesh.surface_end()
 
 func _build_lane_block_offsets(exist_rt: RoadType, new_half_w: float) -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
@@ -1110,89 +554,6 @@ func _invalidate_preview_cache() -> void:
 	_preview_replaced_segs.clear()
 	_preview_extra_segs.clear()
 
-func _refresh_live_preview() -> void:
-	if _active_tool != ActiveTool.BUILD or _draft_points.is_empty():
-		_invalidate_preview_cache()
-		return
-
-	var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
-	if _draft_points[0].distance_to(cursor_pt) < 1.0:
-		_invalidate_preview_cache()
-		return
-
-	var key_parts: Array[String] = [
-		str(int(placement_mode)),
-		road_pattern,
-		str(_graph.nodes.size()),
-		str(_graph.segments.size()),
-		str(_draft_points.size()),
-		"%.2f,%.2f" % [cursor_pt.x, cursor_pt.z],
-		_current_snap.label
-	]
-	for dp in _draft_points:
-		key_parts.append("%.2f,%.2f" % [dp.x, dp.z])
-	var cache_key: String = "|".join(key_parts)
-	if cache_key == _preview_cache_key and _preview_graph != null:
-		return
-
-	_preview_cache_key = cache_key
-	_preview_affected_nodes.clear()
-	_preview_seg_id = ""
-	_preview_replaced_segs.clear()
-	_preview_extra_segs.clear()
-
-	var pgraph := RoadGraph.new()
-	pgraph.from_snapshot(_graph.to_snapshot())
-
-	var preview_pts: Array[Vector3] = []
-	for dp in _draft_points:
-		preview_pts.append(dp)
-	preview_pts.append(cursor_pt)
-
-	var split_history: Dictionary = {}
-	var start_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _draft_start_snap, preview_pts[0], split_history)
-	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _current_snap, cursor_pt, split_history)
-	var start_id: String = str(start_attach.get("node_id", ""))
-	var end_id: String = str(end_attach.get("node_id", ""))
-	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
-		_preview_graph = null
-		return
-
-	preview_pts[0] = start_attach.get("pos", preview_pts[0])
-	preview_pts[preview_pts.size() - 1] = end_attach.get("pos", cursor_pt)
-
-	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
-	var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
-	var p0: Vector3 = ctrl.get("p0", preview_pts[0])
-	var p1: Vector3 = ctrl.get("p1", preview_pts[0])
-	var p2: Vector3 = ctrl.get("p2", preview_pts[preview_pts.size() - 1])
-	var p3: Vector3 = ctrl.get("p3", preview_pts[preview_pts.size() - 1])
-
-	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
-	if pseg == null:
-		_preview_graph = null
-		return
-
-	_preview_graph = pgraph
-	_preview_seg_id = pseg.id
-	_preview_affected_nodes.append(start_id)
-	if not _preview_affected_nodes.has(end_id):
-		_preview_affected_nodes.append(end_id)
-
-	for orig_key in split_history.keys():
-		var orig_id: String = str(orig_key)
-		if _graph.segments.has(orig_id) and not _preview_replaced_segs.has(orig_id):
-			_preview_replaced_segs.append(orig_id)
-		var rec: Dictionary = split_history.get(orig_key, {})
-		for child_key in ["left_seg_id", "right_seg_id"]:
-			var cid: String = str(rec.get(child_key, ""))
-			if not cid.is_empty() and pgraph.segments.has(cid) and not _preview_extra_segs.has(cid):
-				_preview_extra_segs.append(cid)
-		for nkey in ["node_id", "start_node_id", "end_node_id"]:
-			var nid: String = str(rec.get(nkey, ""))
-			if not nid.is_empty() and not _preview_affected_nodes.has(nid):
-				_preview_affected_nodes.append(nid)
-
 func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
 	if draw_seg == null:
 		return
@@ -1248,145 +609,6 @@ func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
 			for i in range(samples):
 				_add_line(lpts[i], lpts[i + 1], lcol)
 			_draw_lane_direction_arrows(lpts, is_fwd, lcol)
-
-func _rebuild_visuals() -> void:
-	_refresh_live_preview()
-	_hover_junction_id = _find_junction_containing_point(_graph, _current_snap.position) if _active_tool == ActiveTool.BUILD else ""
-
-	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
-
-	_line_mesh.clear_surfaces()
-	_line_mesh.surface_begin(Mesh.PRIMITIVE_LINES)
-
-	var grid_col := Color(0.20, 0.23, 0.28, 1.0)
-	for i in range(-50, 55, 5):
-		var fi: float = float(i)
-		_add_line(Vector3(fi, 0.01, -50.0), Vector3(fi, 0.01, 50.0), grid_col)
-		_add_line(Vector3(-50.0, 0.01, fi), Vector3(50.0, 0.01, fi), grid_col)
-
-	for n_item in _graph.nodes.values():
-		var n: JunctionNode = n_item
-		var ncol: Color = Color(0.2, 1.0, 0.45, 1.0)
-		if n.kind == JunctionNode.NodeKind.JUNCTION:
-			ncol = Color(1.0, 0.9, 0.2, 1.0)
-		elif n.kind == JunctionNode.NodeKind.TRANSITION:
-			ncol = Color(1.0, 0.55, 0.2, 1.0)
-		_add_cross(n.anchor_pos, 0.9, ncol)
-
-		if not (has_live_preview and _preview_affected_nodes.has(n.id)):
-			if _show_junction_debug and (n.kind == JunctionNode.NodeKind.JUNCTION or n.kind == JunctionNode.NodeKind.TRANSITION):
-				_draw_junction_debug_overlay(n)
-			if n.id == _hover_junction_id and n.boundary_poly.size() >= 3:
-				var hp: PackedVector2Array = n.boundary_poly
-				for hi in range(hp.size()):
-					_add_line(Geom2D.to_v3(hp[hi], 0.11), Geom2D.to_v3(hp[(hi + 1) % hp.size()], 0.11), Color(0.25, 1.0, 0.72, 1.0))
-
-	for s_item in _graph.segments.values():
-		var seg: RoadSegment = s_item
-		if has_live_preview and _preview_replaced_segs.has(seg.id):
-			continue
-		var draw_seg: RoadSegment = seg
-		if has_live_preview and _preview_graph.segments.has(seg.id):
-			draw_seg = _preview_graph.segments.get(seg.id)
-		var is_hovered: bool = (seg.id == _hover_seg_id) and (_active_tool != ActiveTool.BUILD) and (_active_tool != ActiveTool.LANE_DRAG)
-		_draw_road_segment(draw_seg, is_hovered)
-
-	if has_live_preview:
-		for esid in _preview_extra_segs:
-			var eseg: RoadSegment = _preview_graph.segments.get(esid)
-			if eseg != null:
-				_draw_road_segment(eseg, false)
-
-	if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
-		var dseg: RoadSegment = _graph.segments.get(_drag_seg_id)
-		if dseg != null and dseg.road_type != null:
-			var half_w: float = dseg.road_type.total_width * 0.5
-			var sign_side: float = 1.0 if _drag_edge_side == RoadEditOps.EdgeSide.RIGHT else -1.0
-			var preview_offset: float = (half_w + float(_drag_preview_delta) * _drag_template_width) * sign_side
-			var prev_pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(
-				dseg.p0, dseg.p1, dseg.p2, dseg.p3, preview_offset, dseg.t_cut_start, dseg.t_cut_end, 28
-			)
-			var pcol: Color = Color(1.0, 1.0, 1.0, 1.0)
-			if _drag_preview_delta > 0:
-				pcol = Color(0.2, 1.0, 0.35, 1.0)
-			elif _drag_preview_delta < 0:
-				pcol = Color(1.0, 0.3, 0.2, 1.0)
-			for i in range(28):
-				_add_line(prev_pts[i], prev_pts[i + 1], pcol)
-
-	if _active_tool == ActiveTool.BUILD:
-		if has_live_preview:
-			for pnid in _preview_affected_nodes:
-				var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
-				if pnode != null and pnode.boundary_poly.size() >= 3:
-					var pp: PackedVector2Array = pnode.boundary_poly
-					var poutline: Color = Color(1.0, 0.2, 0.2, 1.0) if pnode.is_degenerate else Color(0.3, 1.0, 0.78, 1.0)
-					for pi in range(pp.size()):
-						_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
-
-			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
-			if pseg != null and pseg.road_type != null:
-				var phw: float = pseg.road_type.total_width * 0.5
-				var pcenter: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, pseg.t_cut_start, pseg.t_cut_end, 28)
-				var pleft: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, -phw, pseg.t_cut_start, pseg.t_cut_end, 28)
-				var pright: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, phw, pseg.t_cut_start, pseg.t_cut_end, 28)
-				for i in range(28):
-					_add_line(pcenter[i], pcenter[i + 1], Color(0.4, 1.0, 0.75, 1.0))
-					_add_line(pleft[i], pleft[i + 1], Color(0.55, 1.0, 0.85, 1.0))
-					_add_line(pright[i], pright[i + 1], Color(0.55, 1.0, 0.85, 1.0))
-				for l in pseg.road_type.lanes:
-					var plpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, l.lateral_offset, pseg.t_cut_start, pseg.t_cut_end, 28)
-					var plcol: Color = Color(0.3, 0.9, 1.0, 1.0) if l.direction == LaneDef.Direction.FORWARD else Color(1.0, 0.55, 0.35, 1.0)
-					for i in range(28):
-						_add_line(plpts[i], plpts[i + 1], plcol)
-			for dp in _draft_points:
-				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
-		elif _draft_points.size() > 0:
-			var preview_pts: Array[Vector3] = []
-			for dp in _draft_points:
-				preview_pts.append(dp)
-			var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
-			preview_pts.append(cursor_pt)
-			var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
-			var ppts: PackedVector3Array = Bezier4.sample_points(
-				ctrl.get("p0", _draft_points[0]),
-				ctrl.get("p1", _draft_points[0]),
-				ctrl.get("p2", cursor_pt),
-				ctrl.get("p3", cursor_pt),
-				28
-			)
-			for i in range(28):
-				_add_line(ppts[i], ppts[i + 1], Color(0.4, 1.0, 0.75, 1.0))
-			for dp in _draft_points:
-				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
-
-		if _draft_points.size() > 0 and placement_mode != BezierPlacement.PlacementMode.STRAIGHT:
-			var cursor_guide: Vector3 = Vector3(_current_snap.position.x, 0.09, _current_snap.position.z)
-			var guide_col := Color(1.0, 0.9, 0.25, 1.0)
-			for di in range(_draft_points.size() - 1):
-				_add_line(_draft_points[di], _draft_points[di + 1], guide_col)
-				_add_diamond(_draft_points[di + 1], 0.55, guide_col)
-			_add_line(_draft_points[_draft_points.size() - 1], cursor_guide, guide_col)
-
-		# Visual curb-flush / lane-block alignment bracket at cursor
-		if _snap_align_valid:
-			var acol := Color(0.25, 1.0, 0.65, 1.0)
-			var al: Vector3 = Vector3(_snap_align_left.x, 0.12, _snap_align_left.z)
-			var ar: Vector3 = Vector3(_snap_align_right.x, 0.12, _snap_align_right.z)
-			_add_line(al, ar, acol)
-			_add_line(al - _snap_align_tangent * 1.4, al + _snap_align_tangent * 1.4, acol)
-			_add_line(ar - _snap_align_tangent * 1.4, ar + _snap_align_tangent * 1.4, acol)
-
-		var snap_col: Color = _snap_color(_current_snap.snap_type)
-		_add_cross(_current_snap.position, 1.1, snap_col)
-		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE or _current_snap.snap_type == SnapResult.SnapType.ANGLE:
-			_add_line(_current_snap.guide_start, _current_snap.guide_end, snap_col)
-		elif _current_snap.snap_type == SnapResult.SnapType.ANGLE_AND_GUIDELINE:
-			_add_line(_current_snap.guide_start, _current_snap.guide_end, Color(0.9, 0.4, 1.0, 1.0))
-			_add_line(_current_snap.guide2_start, _current_snap.guide2_end, Color(1.0, 0.5, 0.15, 1.0))
-
-	_line_mesh.surface_end()
-	_rebuild_junction_polygons()
 
 func _find_junction_containing_point(graph: RoadGraph, pos: Vector3) -> String:
 	var flat_pt: Vector2 = Geom2D.xz(pos)
@@ -1722,3 +944,1599 @@ func _get_node_polys(node: JunctionNode) -> Array[PackedVector2Array]:
 	if node.boundary_poly.size() >= 3:
 		return [node.boundary_poly]
 	return []
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		var k_event: InputEventKey = event
+		if k_event.ctrl_pressed and k_event.keycode == KEY_Z:
+			if k_event.shift_pressed:
+				if _graph.redo():
+					_validate_edit_junction()
+					_sync_connector_panel()
+					print("[REDO] ", _graph.debug_summary())
+					_rebuild_visuals()
+			elif _dragging_connector:
+				_cancel_connector_drag()
+				print("[CONNECTOR] Selection cancelled")
+				_rebuild_visuals()
+			elif _dragging_edge:
+				_dragging_edge = false
+				_drag_preview_delta = 0
+				print("[LANE DRAG] Cancelled")
+				_rebuild_visuals()
+			elif _draft_points.size() > 0:
+				_draft_points.pop_back()
+				if _draft_points.is_empty():
+					_first_point_guided = false
+					_draft_start_snap = null
+				_invalidate_preview_cache()
+				_sync_tool_buttons()
+				print("[UNDO] Removed draft point. Remaining: ", _draft_points.size())
+				_rebuild_visuals()
+			elif _graph.undo():
+				_validate_edit_junction()
+				_sync_connector_panel()
+				print("[UNDO] ", _graph.debug_summary())
+				_rebuild_visuals()
+			return
+		elif k_event.ctrl_pressed and k_event.keycode == KEY_Y:
+			if _graph.redo():
+				_validate_edit_junction()
+				_sync_connector_panel()
+				print("[REDO] ", _graph.debug_summary())
+				_rebuild_visuals()
+			return
+
+		if not k_event.ctrl_pressed and not k_event.alt_pressed:
+			match k_event.keycode:
+				KEY_B:
+					_set_active_tool(ActiveTool.BUILD)
+					return
+				KEY_L:
+					_set_active_tool(ActiveTool.LANE_DRAG)
+					return
+				KEY_U:
+					_set_active_tool(ActiveTool.UPGRADE)
+					return
+				KEY_V:
+					_set_active_tool(ActiveTool.FLIP)
+					return
+				KEY_X:
+					_set_active_tool(ActiveTool.DEMOLISH)
+					return
+				KEY_C:
+					_set_active_tool(ActiveTool.CONNECTOR)
+					return
+				KEY_J:
+					_show_junction_debug = not _show_junction_debug
+					print("[DEBUG] Junction overlay=", _show_junction_debug)
+					_rebuild_visuals()
+					return
+				KEY_1:
+					placement_mode = BezierPlacement.PlacementMode.STRAIGHT
+					_draft_points.clear()
+					_first_point_guided = false
+					_draft_start_snap = null
+					_invalidate_preview_cache()
+					_sync_tool_buttons()
+					print("[MODE] STRAIGHT (2 clicks: Start -> End)")
+					_rebuild_visuals()
+				KEY_2:
+					placement_mode = BezierPlacement.PlacementMode.CURVE
+					_draft_points.clear()
+					_first_point_guided = false
+					_draft_start_snap = null
+					_invalidate_preview_cache()
+					_sync_tool_buttons()
+					print("[MODE] CURVE (3 clicks: Start -> Bend -> End)")
+					_rebuild_visuals()
+				KEY_3:
+					placement_mode = BezierPlacement.PlacementMode.S_CURVE
+					_draft_points.clear()
+					_first_point_guided = false
+					_draft_start_snap = null
+					_invalidate_preview_cache()
+					_sync_tool_buttons()
+					print("[MODE] S_CURVE (4 clicks: Start -> Bend1 -> Bend2 -> End)")
+					_rebuild_visuals()
+				KEY_P:
+					print("[GRAPH] ", _graph.debug_summary())
+				KEY_TAB:
+					_log_snap_status()
+
+	if event is InputEventMouseMotion:
+		var m_event: InputEventMouseMotion = event
+		var hit: Dictionary = _raycast_ground(m_event.position)
+		if bool(hit.get("valid", false)):
+			var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
+			if _active_tool == ActiveTool.BUILD:
+				var count: int = _draft_points.size()
+				var has_prev: bool = count > 0
+				var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
+				var has_prev_dir: bool = count >= 2
+				var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
+				var use_guide1: bool = (count == 1) and _first_point_guided
+				_current_snap = SnapResolver.resolve(
+					hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
+					has_prev, prev_pt, has_prev_dir, prev_dir,
+					use_guide1, _first_point_guide_dir
+				)
+				_refine_lane_block_snap(_current_snap, hit_pos)
+				if _current_snap.label != _last_logged_snap:
+					_last_logged_snap = _current_snap.label
+					print("[SNAP] ", _current_snap.label, " @ ", _current_snap.position)
+				_rebuild_visuals()
+			elif _active_tool == ActiveTool.LANE_DRAG:
+				_snap_align_valid = false
+				if _dragging_edge:
+					_update_edge_drag_preview(hit_pos)
+				else:
+					_hover_edge = _pick_nearest_edge(hit_pos, 2.8)
+					_hover_seg_id = str(_hover_edge.get("seg_id", ""))
+				_rebuild_visuals()
+			elif _active_tool == ActiveTool.CONNECTOR:
+				_snap_align_valid = false
+				if _update_connector_hover_or_drag(hit_pos):
+					_rebuild_visuals()
+			else:
+				_snap_align_valid = false
+				var picked: Dictionary = _pick_nearest_segment(hit_pos)
+				_hover_seg_id = str(picked.get("seg_id", ""))
+				_rebuild_visuals()
+
+	elif event is InputEventMouseButton:
+		var b_event: InputEventMouseButton = event
+		if b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
+			var hit: Dictionary = _raycast_ground(b_event.position)
+			if bool(hit.get("valid", false)):
+				var hit_pos: Vector3 = hit.get("pos", Vector3.ZERO)
+				if _active_tool == ActiveTool.BUILD:
+					if b_event.double_click:
+						print("[BUILD CLICK] Ignored OS double_click")
+						return
+					var now_ms: int = Time.get_ticks_msec()
+					var dt_ms: int = now_ms - _last_build_click_ms
+					if dt_ms < 250:
+						print("[BUILD CLICK] Ignored rapid click dt_ms=", dt_ms)
+						return
+					_last_build_click_ms = now_ms
+
+					var count: int = _draft_points.size()
+					var has_prev: bool = count > 0
+					var prev_pt: Vector3 = _draft_points[count - 1] if has_prev else Vector3.ZERO
+					var has_prev_dir: bool = count >= 2
+					var prev_dir: Vector3 = (_draft_points[count - 1] - _draft_points[count - 2]) if has_prev_dir else Vector3.ZERO
+					var use_guide1: bool = (count == 1) and _first_point_guided
+					_current_snap = SnapResolver.resolve(
+						hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
+						has_prev, prev_pt, has_prev_dir, prev_dir,
+						use_guide1, _first_point_guide_dir
+					)
+					_refine_lane_block_snap(_current_snap, hit_pos)
+					print("[BUILD CLICK] dt_ms=", dt_ms, " mode=", int(placement_mode), " draft_before=", _draft_points.size(), " snap=", _current_snap.label, " pos=", _current_snap.position)
+					_handle_left_click(_current_snap.position)
+				elif _active_tool == ActiveTool.CONNECTOR:
+					_handle_connector_left_press(hit_pos)
+				else:
+					_handle_tool_left_click(hit_pos)
+				_rebuild_visuals()
+
+		elif not b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
+			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
+				if _drag_preview_delta != 0:
+					_graph.push_undo_snapshot()
+					var res: Dictionary = RoadEditOps.drag_edge_lanes(
+						_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
+					)
+					var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
+					var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
+					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
+						" actual_delta=", int(res.get("actual_delta", 0)),
+						" pattern=", new_pat, " | ", _graph.debug_summary())
+				else:
+					print("[LANE DRAG] No lane change (delta=0)")
+				_dragging_edge = false
+				_drag_preview_delta = 0
+				_rebuild_visuals()
+
+		elif b_event.pressed and b_event.button_index == MOUSE_BUTTON_RIGHT:
+			if _active_tool == ActiveTool.CONNECTOR:
+				if _dragging_connector:
+					_cancel_connector_drag()
+					print("[CONNECTOR] Drag cancelled")
+				elif not _edit_junction_id.is_empty():
+					_edit_junction_id = ""
+					_hover_lane_node.clear()
+					_hover_connector.clear()
+					_sync_connector_panel()
+					print("[CONNECTOR] Deselected junction")
+				_rebuild_visuals()
+			elif _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
+				_dragging_edge = false
+				_drag_preview_delta = 0
+				print("[LANE DRAG] Cancelled")
+				_rebuild_visuals()
+			elif _active_tool == ActiveTool.BUILD and _draft_points.size() > 0:
+				if _draft_points.size() == 1 or placement_mode == BezierPlacement.PlacementMode.STRAIGHT:
+					_draft_points.clear()
+					_first_point_guided = false
+					_draft_start_snap = null
+					print("[BUILD] Cancelled active placement")
+				else:
+					_draft_points.pop_back()
+					if _draft_points.is_empty():
+						_first_point_guided = false
+						_draft_start_snap = null
+					print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
+				_invalidate_preview_cache()
+				_sync_tool_buttons()
+				_rebuild_visuals()
+
+func _setup_ui_trays() -> void:
+	var layer := CanvasLayer.new()
+	layer.name = "DebugHUD"
+	add_child(layer)
+
+	# --- Left Tray: Road Types ---
+	_road_tray_btn = Button.new()
+	_road_tray_btn.text = "Roads Tray"
+	_road_tray_btn.position = Vector2(12.0, 12.0)
+	_road_tray_btn.visible = false
+	_road_tray_btn.pressed.connect(_set_road_tray_minimized.bind(false))
+	layer.add_child(_road_tray_btn)
+
+	_road_panel = PanelContainer.new()
+	_road_panel.position = Vector2(12.0, 12.0)
+	layer.add_child(_road_panel)
+
+	var r_vbox := VBoxContainer.new()
+	_road_panel.add_child(r_vbox)
+
+	var r_header := HBoxContainer.new()
+	r_vbox.add_child(r_header)
+	var r_title := Label.new()
+	r_title.text = "Road Type"
+	r_header.add_child(r_title)
+	var r_min_btn := Button.new()
+	r_min_btn.text = "_"
+	r_min_btn.pressed.connect(_set_road_tray_minimized.bind(true))
+	r_header.add_child(r_min_btn)
+
+	var presets: Array[String] = ["F", "B", "FF", "FFFFBBB", "BF", "FFBF"]
+	for pat in presets:
+		var p_btn := Button.new()
+		p_btn.text = pat
+		p_btn.pressed.connect(_on_select_pattern.bind(pat))
+		r_vbox.add_child(p_btn)
+
+	_custom_pattern_edit = LineEdit.new()
+	_custom_pattern_edit.placeholder_text = "Custom e.g. FFB"
+	_custom_pattern_edit.text = road_pattern
+	r_vbox.add_child(_custom_pattern_edit)
+
+	var apply_btn := Button.new()
+	apply_btn.text = "Apply Custom"
+	apply_btn.pressed.connect(_on_apply_custom_pattern)
+	r_vbox.add_child(apply_btn)
+
+	# --- Top-Center Tray: Edit Tools ---
+	_tools_tray_btn = Button.new()
+	_tools_tray_btn.text = "Tools Tray"
+	_tools_tray_btn.position = Vector2(160.0, 12.0)
+	_tools_tray_btn.visible = false
+	_tools_tray_btn.pressed.connect(_set_tools_tray_minimized.bind(false))
+	layer.add_child(_tools_tray_btn)
+
+	_tools_panel = PanelContainer.new()
+	_tools_panel.position = Vector2(160.0, 12.0)
+	layer.add_child(_tools_panel)
+
+	var t_vbox := VBoxContainer.new()
+	_tools_panel.add_child(t_vbox)
+
+	var t_row := HBoxContainer.new()
+	t_vbox.add_child(t_row)
+
+	var t_title := Label.new()
+	t_title.text = "Tools"
+	t_row.add_child(t_title)
+
+	_btn_tool_build = Button.new()
+	_btn_tool_build.text = "Build (B)"
+	_btn_tool_build.toggle_mode = true
+	_btn_tool_build.pressed.connect(_set_active_tool.bind(ActiveTool.BUILD))
+	t_row.add_child(_btn_tool_build)
+
+	_btn_tool_lane_drag = Button.new()
+	_btn_tool_lane_drag.text = "LaneDrag (L)"
+	_btn_tool_lane_drag.toggle_mode = true
+	_btn_tool_lane_drag.pressed.connect(_set_active_tool.bind(ActiveTool.LANE_DRAG))
+	t_row.add_child(_btn_tool_lane_drag)
+
+	_btn_tool_upgrade = Button.new()
+	_btn_tool_upgrade.text = "Upgrade (U)"
+	_btn_tool_upgrade.toggle_mode = true
+	_btn_tool_upgrade.pressed.connect(_set_active_tool.bind(ActiveTool.UPGRADE))
+	t_row.add_child(_btn_tool_upgrade)
+
+	_btn_tool_flip = Button.new()
+	_btn_tool_flip.text = "Flip (V)"
+	_btn_tool_flip.toggle_mode = true
+	_btn_tool_flip.pressed.connect(_set_active_tool.bind(ActiveTool.FLIP))
+	t_row.add_child(_btn_tool_flip)
+
+	_btn_tool_demolish = Button.new()
+	_btn_tool_demolish.text = "Demolish (X)"
+	_btn_tool_demolish.toggle_mode = true
+	_btn_tool_demolish.pressed.connect(_set_active_tool.bind(ActiveTool.DEMOLISH))
+	t_row.add_child(_btn_tool_demolish)
+
+	_btn_tool_connector = Button.new()
+	_btn_tool_connector.text = "Connector (C)"
+	_btn_tool_connector.toggle_mode = true
+	_btn_tool_connector.pressed.connect(_set_active_tool.bind(ActiveTool.CONNECTOR))
+	t_row.add_child(_btn_tool_connector)
+
+	var t_min_btn := Button.new()
+	t_min_btn.text = "_"
+	t_min_btn.pressed.connect(_set_tools_tray_minimized.bind(true))
+	t_row.add_child(t_min_btn)
+
+	_tool_status_label = Label.new()
+	_tool_status_label.text = "Active: BUILD (1=Straight, 2=Curve, 3=S-Curve)"
+	t_vbox.add_child(_tool_status_label)
+
+	# --- Right Tray: Snapping Options (top-right anchored) ---
+	_snap_tray_btn = Button.new()
+	_snap_tray_btn.text = "Snaps Tray"
+	_snap_tray_btn.anchor_left = 1.0
+	_snap_tray_btn.anchor_right = 1.0
+	_snap_tray_btn.offset_left = -120.0
+	_snap_tray_btn.offset_right = -12.0
+	_snap_tray_btn.offset_top = 12.0
+	_snap_tray_btn.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_snap_tray_btn.visible = false
+	_snap_tray_btn.pressed.connect(_set_snap_tray_minimized.bind(false))
+	layer.add_child(_snap_tray_btn)
+
+	_snap_panel = PanelContainer.new()
+	_snap_panel.anchor_left = 1.0
+	_snap_panel.anchor_right = 1.0
+	_snap_panel.offset_left = -180.0
+	_snap_panel.offset_right = -12.0
+	_snap_panel.offset_top = 12.0
+	_snap_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	layer.add_child(_snap_panel)
+
+	var s_vbox := VBoxContainer.new()
+	_snap_panel.add_child(s_vbox)
+
+	var s_header := HBoxContainer.new()
+	s_vbox.add_child(s_header)
+	var s_title := Label.new()
+	s_title.text = "Snapping"
+	s_header.add_child(s_title)
+	var s_min_btn := Button.new()
+	s_min_btn.text = "_"
+	s_min_btn.pressed.connect(_set_snap_tray_minimized.bind(true))
+	s_header.add_child(s_min_btn)
+
+	_btn_all = Button.new()
+	_btn_all.toggle_mode = true
+	_btn_all.pressed.connect(_on_toggle_all)
+	s_vbox.add_child(_btn_all)
+
+	_btn_node = Button.new()
+	_btn_node.toggle_mode = true
+	_btn_node.pressed.connect(_on_toggle_mode.bind("node"))
+	s_vbox.add_child(_btn_node)
+
+	_btn_lane = Button.new()
+	_btn_lane.toggle_mode = true
+	_btn_lane.pressed.connect(_on_toggle_mode.bind("lane"))
+	s_vbox.add_child(_btn_lane)
+
+	_btn_seg = Button.new()
+	_btn_seg.toggle_mode = true
+	_btn_seg.pressed.connect(_on_toggle_mode.bind("seg"))
+	s_vbox.add_child(_btn_seg)
+
+	_btn_angle = Button.new()
+	_btn_angle.toggle_mode = true
+	_btn_angle.pressed.connect(_on_toggle_mode.bind("angle"))
+	s_vbox.add_child(_btn_angle)
+
+	_btn_guide = Button.new()
+	_btn_guide.toggle_mode = true
+	_btn_guide.pressed.connect(_on_toggle_mode.bind("guide"))
+	s_vbox.add_child(_btn_guide)
+
+	# --- Bottom-Left Floating Panel: Lane Connector Editor ---
+	_conn_panel = PanelContainer.new()
+	_conn_panel.anchor_top = 1.0
+	_conn_panel.anchor_bottom = 1.0
+	_conn_panel.offset_left = 12.0
+	_conn_panel.offset_top = -100.0
+	_conn_panel.offset_bottom = -12.0
+	_conn_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_conn_panel.visible = false
+	layer.add_child(_conn_panel)
+
+	var c_vbox := VBoxContainer.new()
+	_conn_panel.add_child(c_vbox)
+
+	_conn_info_label = Label.new()
+	_conn_info_label.text = "Click a Junction to edit lane connections"
+	c_vbox.add_child(_conn_info_label)
+
+	var c_btn_row := HBoxContainer.new()
+	c_vbox.add_child(c_btn_row)
+
+	_btn_conn_reset = Button.new()
+	_btn_conn_reset.text = "Reset to Default"
+	_btn_conn_reset.disabled = true
+	_btn_conn_reset.pressed.connect(_on_conn_reset_pressed)
+	c_btn_row.add_child(_btn_conn_reset)
+
+	_btn_conn_undo = Button.new()
+	_btn_conn_undo.text = "Undo"
+	_btn_conn_undo.pressed.connect(_on_conn_undo_pressed)
+	c_btn_row.add_child(_btn_conn_undo)
+
+	_btn_conn_redo = Button.new()
+	_btn_conn_redo.text = "Redo"
+	_btn_conn_redo.pressed.connect(_on_conn_redo_pressed)
+	c_btn_row.add_child(_btn_conn_redo)
+
+func _set_active_tool(tool: ActiveTool) -> void:
+	_active_tool = tool
+	_draft_points.clear()
+	_first_point_guided = false
+	_draft_start_snap = null
+	_invalidate_preview_cache()
+	_dragging_edge = false
+	_drag_preview_delta = 0
+	_hover_seg_id = ""
+	_hover_edge.clear()
+	_cancel_connector_drag()
+	_hover_conn_junction_id = ""
+	_hover_lane_node.clear()
+	_hover_connector.clear()
+	if tool != ActiveTool.CONNECTOR:
+		_edit_junction_id = ""
+	_sync_tool_buttons()
+	_sync_connector_panel()
+	print("[TOOL] Active: ", _tool_name(tool))
+	_rebuild_visuals()
+	
+func _sync_tool_buttons() -> void:
+	if _btn_tool_build == null:
+		return
+	_btn_tool_build.button_pressed = (_active_tool == ActiveTool.BUILD)
+	_btn_tool_lane_drag.button_pressed = (_active_tool == ActiveTool.LANE_DRAG)
+	_btn_tool_upgrade.button_pressed = (_active_tool == ActiveTool.UPGRADE)
+	_btn_tool_flip.button_pressed = (_active_tool == ActiveTool.FLIP)
+	_btn_tool_demolish.button_pressed = (_active_tool == ActiveTool.DEMOLISH)
+	if _btn_tool_connector != null:
+		_btn_tool_connector.button_pressed = (_active_tool == ActiveTool.CONNECTOR)
+	if _tool_status_label != null:
+		match _active_tool:
+			ActiveTool.BUILD:
+				var m_name: String = "STRAIGHT"
+				var step_hint: String = "Start -> End"
+				var step_idx: int = _draft_points.size() + 1
+				var needed: int = _required_clicks_for_mode()
+				if placement_mode == BezierPlacement.PlacementMode.CURVE:
+					m_name = "CURVE"
+					step_hint = "Click Start" if step_idx == 1 else ("Click Bend Corner" if step_idx == 2 else "Click End")
+				elif placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+					m_name = "S-CURVE"
+					step_hint = "Click Start" if step_idx == 1 else ("Click Bend 1" if step_idx == 2 else ("Click Bend 2" if step_idx == 3 else "Click End"))
+				else:
+					step_hint = "Click Start" if step_idx == 1 else "Click End"
+				_tool_status_label.text = "BUILD [%s %d/%d: %s] (1=Str, 2=Crv, 3=S-Crv, J=Overlay)" % [m_name, step_idx, needed, step_hint]
+			ActiveTool.LANE_DRAG:
+				_tool_status_label.text = "Active: LANE DRAG (drag a road's outer edge; opposite edge stays locked)"
+			ActiveTool.UPGRADE:
+				_tool_status_label.text = "Active: UPGRADE (click segment -> applies '%s')" % road_pattern
+			ActiveTool.FLIP:
+				_tool_status_label.text = "Active: FLIP (click segment -> reverses F/B lanes)"
+			ActiveTool.DEMOLISH:
+				_tool_status_label.text = "Active: DEMOLISH (click segment -> deletes it)"
+			ActiveTool.CONNECTOR:
+				_tool_status_label.text = "Active: CONNECTOR (click Cyan Entry -> click Amber Exit, or click a curve; Right-click cancels)"
+				
+func _tool_name(tool: ActiveTool) -> String:
+	match tool:
+		ActiveTool.BUILD:
+			return "BUILD"
+		ActiveTool.LANE_DRAG:
+			return "LANE_DRAG"
+		ActiveTool.UPGRADE:
+			return "UPGRADE"
+		ActiveTool.FLIP:
+			return "FLIP"
+		ActiveTool.DEMOLISH:
+			return "DEMOLISH"
+		ActiveTool.CONNECTOR:
+			return "CONNECTOR"
+	return "UNKNOWN"
+	
+func _draw_junction_debug_overlay(node: JunctionNode) -> void:
+	var is_being_edited: bool = (_active_tool == ActiveTool.CONNECTOR and node.id == _edit_junction_id)
+	var y_dbg: float = 0.08
+	var poly_col: Color = Color(1.0, 0.15, 0.15, 1.0) if node.is_degenerate else Color(0.95, 0.98, 1.0, 1.0)
+	if not is_being_edited:
+		for poly in _get_node_polys(node):
+			var pcount: int = poly.size()
+			if pcount >= 3:
+				for i in range(pcount):
+					var a: Vector3 = Geom2D.to_v3(poly[i], y_dbg)
+					var b: Vector3 = Geom2D.to_v3(poly[(i + 1) % pcount], y_dbg)
+					_add_line(a, b, poly_col)
+
+	# Draw active lane connection Beziers inside non-edited junctions
+	if not is_being_edited:
+		var stream_palette: Array[Color] = [
+			Color(1.0, 0.62, 0.15, 1.0),
+			Color(0.95, 0.35, 0.65, 1.0),
+			Color(0.25, 0.95, 0.55, 1.0),
+			Color(0.35, 0.85, 1.0, 1.0),
+			Color(1.0, 0.92, 0.25, 1.0)
+		]
+		for conn_item in node.active_lane_connections:
+			var conn: Dictionary = conn_item
+			var p0: Vector2 = conn["p0"]
+			var p1: Vector2 = conn["p1"]
+			var p2: Vector2 = conn["p2"]
+			var p3: Vector2 = conn["p3"]
+			var sid: int = int(conn.get("stream_id", 1))
+			var ccol: Color = stream_palette[(sid - 1) % stream_palette.size()]
+			var steps: int = 16
+			var prev_v3: Vector3 = Geom2D.to_v3(p0, y_dbg + 0.025)
+			for k in range(1, steps + 1):
+				var t: float = float(k) / float(steps)
+				var pt2: Vector2 = _eval_cubic_2d(p0, p1, p2, p3, t)
+				var cur_v3: Vector3 = Geom2D.to_v3(pt2, y_dbg + 0.025)
+				_add_line(prev_v3, cur_v3, ccol)
+				prev_v3 = cur_v3
+
+	# Cutback mouth bars (yellow) and optional curb apexes (red)
+	for rec_item in node.corner_records:
+		var rec: Dictionary = rec_item
+		if rec.has("l_cut_a") and rec.has("r_cut_a"):
+			var la: Vector3 = Geom2D.to_v3(rec["l_cut_a"], y_dbg + 0.01)
+			var ra: Vector3 = Geom2D.to_v3(rec["r_cut_a"], y_dbg + 0.01)
+			_add_line(la, ra, Color(1.0, 0.92, 0.15, 1.0))
+
+		if bool(rec.get("has_apex", false)):
+			var apex_2d: Vector2 = rec["apex"]
+			var apex_3: Vector3 = Geom2D.to_v3(apex_2d, y_dbg + 0.02)
+			var r0_a_3: Vector3 = Geom2D.to_v3(rec["r0_a"], y_dbg)
+			var l0_b_3: Vector3 = Geom2D.to_v3(rec["l0_b"], y_dbg)
+			_add_line(r0_a_3, apex_3, Color(0.55, 0.55, 0.6, 1.0))
+			_add_line(l0_b_3, apex_3, Color(0.55, 0.55, 0.6, 1.0))
+			_add_cross(apex_3, 0.45, Color(1.0, 0.2, 0.2, 1.0))
+
+	# Ports (purple diamonds) and lane anchor arrows (skip arrows on edited junction where circles/rings draw)
+	for pid in node.port_ids:
+		var port: ConnectionPort = _graph.ports.get(pid)
+		if port == null:
+			continue
+		var p_col: Color = Color(0.85, 0.35, 1.0, 1.0) if port.offset_mode != ConnectionPort.OffsetMode.CENTER else Color(0.55, 0.45, 0.9, 1.0)
+		_add_diamond(Vector3(port.world_pos.x, y_dbg + 0.01, port.world_pos.z), 0.55, p_col)
+
+		if not is_being_edited:
+			for anchor_item in port.lane_anchors:
+				var a_dict: Dictionary = anchor_item
+				var apos_2d: Vector2 = a_dict.get("pos", Vector2.ZERO)
+				var adir_2d: Vector2 = a_dict.get("dir", Vector2.RIGHT)
+				var is_in: bool = bool(a_dict.get("is_incoming", false))
+				var acol: Color = Color(0.2, 0.95, 1.0, 1.0) if is_in else Color(1.0, 0.55, 0.15, 1.0)
+				var base_3: Vector3 = Geom2D.to_v3(apos_2d, y_dbg + 0.02)
+				var dir_3: Vector3 = Vector3(adir_2d.x, 0.0, adir_2d.y).normalized()
+				var right_3: Vector3 = dir_3.cross(Vector3.UP).normalized()
+				var tip_3: Vector3 = base_3 + dir_3 * 1.1
+				_add_line(base_3, tip_3, acol)
+				_add_line(tip_3, tip_3 - dir_3 * 0.4 - right_3 * 0.3, acol)
+				_add_line(tip_3, tip_3 - dir_3 * 0.4 + right_3 * 0.3, acol)
+				
+				
+func _rebuild_junction_polygons() -> void:
+	_poly_mesh.clear_surfaces()
+	var tri_verts: Array[Vector3] = []
+	var tri_cols: Array[Color] = []
+
+	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
+	var is_conn_editing: bool = (_active_tool == ActiveTool.CONNECTOR and not _edit_junction_id.is_empty())
+
+	# 1. Existing graph junction asphalt fills
+	for n_item in _graph.nodes.values():
+		var node: JunctionNode = n_item
+		if has_live_preview and _preview_affected_nodes.has(node.id):
+			continue
+		var fill_col: Color = Color(0.25, 0.48, 0.78, 0.45)
+		if node.is_degenerate:
+			fill_col = Color(1.0, 0.15, 0.15, 0.55)
+		elif node.kind == JunctionNode.NodeKind.TRANSITION:
+			fill_col = Color(0.88, 0.55, 0.18, 0.42)
+
+		if is_conn_editing:
+			if node.id == _edit_junction_id:
+				fill_col = Color(0.22, 0.34, 0.52, 0.62)
+			else:
+				fill_col.a *= 0.45
+
+		var y_poly: float = 0.04
+		for poly in _get_node_polys(node):
+			if poly.size() < 3:
+				continue
+			var indices: PackedInt32Array = Geometry2D.triangulate_polygon(poly)
+			if indices.size() < 3:
+				continue
+			var idx_count: int = indices.size()
+			for i in range(0, idx_count, 3):
+				tri_verts.append(Geom2D.to_v3(poly[indices[i]], y_poly))
+				tri_verts.append(Geom2D.to_v3(poly[indices[i + 2]], y_poly))
+				tri_verts.append(Geom2D.to_v3(poly[indices[i + 1]], y_poly))
+				tri_cols.append(fill_col)
+				tri_cols.append(fill_col)
+				tri_cols.append(fill_col)
+
+	# 2. Live preview junction polygon(s)
+	if has_live_preview:
+		for pnid in _preview_affected_nodes:
+			var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
+			if pnode == null:
+				continue
+			var pfill: Color = Color(0.2, 0.92, 0.68, 0.45)
+			if pnode.is_degenerate:
+				pfill = Color(1.0, 0.18, 0.18, 0.6)
+
+			var y_prev: float = 0.045
+			for ppoly in _get_node_polys(pnode):
+				if ppoly.size() < 3:
+					continue
+				var pindices: PackedInt32Array = Geometry2D.triangulate_polygon(ppoly)
+				if pindices.size() < 3:
+					continue
+				var pcount: int = pindices.size()
+				for i in range(0, pcount, 3):
+					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i]], y_prev))
+					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 2]], y_prev))
+					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 1]], y_prev))
+					tri_cols.append(pfill)
+					tri_cols.append(pfill)
+					tri_cols.append(pfill)
+
+	# 3. Single-junction Lane Connector Editor ribbons, circles, rings & live drag preview
+	if is_conn_editing:
+		var edit_node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+		if edit_node != null:
+			_append_connector_editor_tris(edit_node, tri_verts, tri_cols)
+
+	if tri_verts.is_empty():
+		return
+
+	_poly_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(tri_verts.size()):
+		_poly_mesh.surface_set_color(tri_cols[i])
+		_poly_mesh.surface_add_vertex(tri_verts[i])
+	_poly_mesh.surface_end()
+	
+func _refresh_live_preview() -> void:
+	if _active_tool != ActiveTool.BUILD or _draft_points.is_empty():
+		_invalidate_preview_cache()
+		return
+
+	var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
+	if _draft_points[0].distance_to(cursor_pt) < 1.0:
+		_invalidate_preview_cache()
+		return
+
+	var key_parts: Array[String] = [
+		str(int(placement_mode)),
+		road_pattern,
+		str(_graph.nodes.size()),
+		str(_graph.segments.size()),
+		str(_draft_points.size()),
+		"%.2f,%.2f" % [cursor_pt.x, cursor_pt.z],
+		_current_snap.label
+	]
+	for dp in _draft_points:
+		key_parts.append("%.2f,%.2f" % [dp.x, dp.z])
+	var cache_key: String = "|".join(key_parts)
+	if cache_key == _preview_cache_key and _preview_graph != null:
+		return
+
+	_preview_cache_key = cache_key
+	_preview_affected_nodes.clear()
+	_preview_seg_id = ""
+	_preview_replaced_segs.clear()
+	_preview_extra_segs.clear()
+
+	var pgraph := RoadGraph.new()
+	pgraph.from_snapshot(_graph.to_snapshot(), true)
+
+	var preview_pts: Array[Vector3] = []
+	for dp in _draft_points:
+		preview_pts.append(dp)
+	preview_pts.append(cursor_pt)
+
+	var split_history: Dictionary = {}
+	var start_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _draft_start_snap, preview_pts[0], split_history)
+	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _current_snap, cursor_pt, split_history)
+	var start_id: String = str(start_attach.get("node_id", ""))
+	var end_id: String = str(end_attach.get("node_id", ""))
+	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
+		_preview_graph = null
+		return
+
+	preview_pts[0] = start_attach.get("pos", preview_pts[0])
+	preview_pts[preview_pts.size() - 1] = end_attach.get("pos", cursor_pt)
+
+	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+	var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
+	var p0: Vector3 = ctrl.get("p0", preview_pts[0])
+	var p1: Vector3 = ctrl.get("p1", preview_pts[0])
+	var p2: Vector3 = ctrl.get("p2", preview_pts[preview_pts.size() - 1])
+	var p3: Vector3 = ctrl.get("p3", preview_pts[preview_pts.size() - 1])
+
+	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+	if pseg == null:
+		_preview_graph = null
+		return
+
+	_preview_graph = pgraph
+	_preview_seg_id = pseg.id
+	_preview_affected_nodes.append(start_id)
+	if not _preview_affected_nodes.has(end_id):
+		_preview_affected_nodes.append(end_id)
+
+	for orig_key in split_history.keys():
+		var orig_id: String = str(orig_key)
+		if _graph.segments.has(orig_id) and not _preview_replaced_segs.has(orig_id):
+			_preview_replaced_segs.append(orig_id)
+		var rec: Dictionary = split_history.get(orig_key, {})
+		for child_key in ["left_seg_id", "right_seg_id"]:
+			var cid: String = str(rec.get(child_key, ""))
+			if not cid.is_empty() and pgraph.segments.has(cid) and not _preview_extra_segs.has(cid):
+				_preview_extra_segs.append(cid)
+		for nkey in ["node_id", "start_node_id", "end_node_id"]:
+			var nid: String = str(rec.get(nkey, ""))
+			if not nid.is_empty() and not _preview_affected_nodes.has(nid):
+				_preview_affected_nodes.append(nid)
+				
+				
+func _rebuild_visuals() -> void:
+	_refresh_live_preview()
+	_hover_junction_id = _find_junction_containing_point(_graph, _current_snap.position) if _active_tool == ActiveTool.BUILD else ""
+
+	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
+
+	_line_mesh.clear_surfaces()
+	_line_mesh.surface_begin(Mesh.PRIMITIVE_LINES)
+
+	var grid_col := Color(0.20, 0.23, 0.28, 1.0)
+	for i in range(-50, 55, 5):
+		var fi: float = float(i)
+		_add_line(Vector3(fi, 0.01, -50.0), Vector3(fi, 0.01, 50.0), grid_col)
+		_add_line(Vector3(-50.0, 0.01, fi), Vector3(50.0, 0.01, fi), grid_col)
+
+	for n_item in _graph.nodes.values():
+		var n: JunctionNode = n_item
+		var ncol: Color = Color(0.2, 1.0, 0.45, 1.0)
+		if n.kind == JunctionNode.NodeKind.JUNCTION:
+			ncol = Color(1.0, 0.9, 0.2, 1.0)
+		elif n.kind == JunctionNode.NodeKind.TRANSITION:
+			ncol = Color(1.0, 0.55, 0.2, 1.0)
+		_add_cross(n.anchor_pos, 0.9, ncol)
+
+		if not (has_live_preview and _preview_affected_nodes.has(n.id)):
+			if _show_junction_debug and (n.kind == JunctionNode.NodeKind.JUNCTION or n.kind == JunctionNode.NodeKind.TRANSITION):
+				_draw_junction_debug_overlay(n)
+			if n.id == _hover_junction_id and n.boundary_poly.size() >= 3:
+				for hp in _get_node_polys(n):
+					for hi in range(hp.size()):
+						_add_line(Geom2D.to_v3(hp[hi], 0.11), Geom2D.to_v3(hp[(hi + 1) % hp.size()], 0.11), Color(0.25, 1.0, 0.72, 1.0))
+			elif _active_tool == ActiveTool.CONNECTOR and n.id == _hover_conn_junction_id and n.id != _edit_junction_id:
+				for cp in _get_node_polys(n):
+					for ci in range(cp.size()):
+						_add_line(Geom2D.to_v3(cp[ci], 0.11), Geom2D.to_v3(cp[(ci + 1) % cp.size()], 0.11), Color(0.35, 0.85, 1.0, 1.0))
+
+	for s_item in _graph.segments.values():
+		var seg: RoadSegment = s_item
+		if has_live_preview and _preview_replaced_segs.has(seg.id):
+			continue
+		var draw_seg: RoadSegment = seg
+		if has_live_preview and _preview_graph.segments.has(seg.id):
+			draw_seg = _preview_graph.segments.get(seg.id)
+		var is_hovered: bool = (seg.id == _hover_seg_id) and (_active_tool != ActiveTool.BUILD) and (_active_tool != ActiveTool.LANE_DRAG) and (_active_tool != ActiveTool.CONNECTOR)
+		_draw_road_segment(draw_seg, is_hovered)
+
+	if has_live_preview:
+		for esid in _preview_extra_segs:
+			var eseg: RoadSegment = _preview_graph.segments.get(esid)
+			if eseg != null:
+				_draw_road_segment(eseg, false)
+
+	if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
+		var dseg: RoadSegment = _graph.segments.get(_drag_seg_id)
+		if dseg != null and dseg.road_type != null:
+			var half_w: float = dseg.road_type.total_width * 0.5
+			var sign_side: float = 1.0 if _drag_edge_side == RoadEditOps.EdgeSide.RIGHT else -1.0
+			var preview_offset: float = (half_w + float(_drag_preview_delta) * _drag_template_width) * sign_side
+			var prev_pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(
+				dseg.p0, dseg.p1, dseg.p2, dseg.p3, preview_offset, dseg.t_cut_start, dseg.t_cut_end, 28
+			)
+			var pcol: Color = Color(1.0, 1.0, 1.0, 1.0)
+			if _drag_preview_delta > 0:
+				pcol = Color(0.2, 1.0, 0.35, 1.0)
+			elif _drag_preview_delta < 0:
+				pcol = Color(1.0, 0.3, 0.2, 1.0)
+			for i in range(28):
+				_add_line(prev_pts[i], prev_pts[i + 1], pcol)
+
+	if _active_tool == ActiveTool.BUILD:
+		if has_live_preview:
+			for pnid in _preview_affected_nodes:
+				var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
+				if pnode != null and pnode.boundary_poly.size() >= 3:
+					var pp: PackedVector2Array = pnode.boundary_poly
+					var poutline: Color = Color(1.0, 0.2, 0.2, 1.0) if pnode.is_degenerate else Color(0.3, 1.0, 0.78, 1.0)
+					for pi in range(pp.size()):
+						_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
+
+			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
+			if pseg != null and pseg.road_type != null:
+				var phw: float = pseg.road_type.total_width * 0.5
+				var pcenter: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, pseg.t_cut_start, pseg.t_cut_end, 28)
+				var pleft: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, -phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+				var pright: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+				for i in range(28):
+					_add_line(pcenter[i], pcenter[i + 1], Color(0.4, 1.0, 0.75, 1.0))
+					_add_line(pleft[i], pleft[i + 1], Color(0.55, 1.0, 0.85, 1.0))
+					_add_line(pright[i], pright[i + 1], Color(0.55, 1.0, 0.85, 1.0))
+				for l in pseg.road_type.lanes:
+					var plpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, l.lateral_offset, pseg.t_cut_start, pseg.t_cut_end, 28)
+					var plcol: Color = Color(0.3, 0.9, 1.0, 1.0) if l.direction == LaneDef.Direction.FORWARD else Color(1.0, 0.55, 0.35, 1.0)
+					for i in range(28):
+						_add_line(plpts[i], plpts[i + 1], plcol)
+			for dp in _draft_points:
+				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
+		elif _draft_points.size() > 0:
+			var preview_pts: Array[Vector3] = []
+			for dp in _draft_points:
+				preview_pts.append(dp)
+			var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
+			preview_pts.append(cursor_pt)
+			var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
+			var ppts: PackedVector3Array = Bezier4.sample_points(
+				ctrl.get("p0", _draft_points[0]),
+				ctrl.get("p1", _draft_points[0]),
+				ctrl.get("p2", cursor_pt),
+				ctrl.get("p3", cursor_pt),
+				28
+			)
+			for i in range(28):
+				_add_line(ppts[i], ppts[i + 1], Color(0.4, 1.0, 0.75, 1.0))
+			for dp in _draft_points:
+				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
+
+		if _draft_points.size() > 0 and placement_mode != BezierPlacement.PlacementMode.STRAIGHT:
+			var cursor_guide: Vector3 = Vector3(_current_snap.position.x, 0.09, _current_snap.position.z)
+			var guide_col := Color(1.0, 0.9, 0.25, 1.0)
+			for di in range(_draft_points.size() - 1):
+				_add_line(_draft_points[di], _draft_points[di + 1], guide_col)
+				_add_diamond(_draft_points[di + 1], 0.55, guide_col)
+			_add_line(_draft_points[_draft_points.size() - 1], cursor_guide, guide_col)
+
+		# Visual curb-flush / lane-block alignment bracket at cursor
+		if _snap_align_valid:
+			var acol := Color(0.25, 1.0, 0.65, 1.0)
+			var al: Vector3 = Vector3(_snap_align_left.x, 0.12, _snap_align_left.z)
+			var ar: Vector3 = Vector3(_snap_align_right.x, 0.12, _snap_align_right.z)
+			_add_line(al, ar, acol)
+			_add_line(al - _snap_align_tangent * 1.4, al + _snap_align_tangent * 1.4, acol)
+			_add_line(ar - _snap_align_tangent * 1.4, ar + _snap_align_tangent * 1.4, acol)
+
+		var snap_col: Color = _snap_color(_current_snap.snap_type)
+		_add_cross(_current_snap.position, 1.1, snap_col)
+		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE or _current_snap.snap_type == SnapResult.SnapType.ANGLE:
+			_add_line(_current_snap.guide_start, _current_snap.guide_end, snap_col)
+		elif _current_snap.snap_type == SnapResult.SnapType.ANGLE_AND_GUIDELINE:
+			_add_line(_current_snap.guide_start, _current_snap.guide_end, Color(0.9, 0.4, 1.0, 1.0))
+			_add_line(_current_snap.guide2_start, _current_snap.guide2_end, Color(1.0, 0.5, 0.15, 1.0))
+
+	_line_mesh.surface_end()
+	_rebuild_junction_polygons()
+	
+	
+# --- Phase 4B: Live Lane-Connector Editor ---
+
+static func _eval_cubic_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+	var u: float = 1.0 - t
+	return (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
+
+func _cancel_connector_drag() -> void:
+	_dragging_connector = false
+	_drag_src_node.clear()
+	_drag_snap_dst_node.clear()
+
+func _validate_edit_junction() -> void:
+	if _edit_junction_id.is_empty():
+		return
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+	if node == null or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION):
+		_edit_junction_id = ""
+		_cancel_connector_drag()
+	_hover_lane_node.clear()
+	_hover_connector.clear()
+
+func _sync_connector_panel() -> void:
+	if _conn_panel == null:
+		return
+	_conn_panel.visible = (_active_tool == ActiveTool.CONNECTOR)
+	if not _conn_panel.visible:
+		return
+
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node == null:
+		_conn_info_label.text = "Click any Junction or Transition to edit lane connectors"
+		_btn_conn_reset.disabled = true
+		return
+
+	var active_cnt: int = node.active_lane_connections.size()
+	var total_cnt: int = node.all_lane_connections.size()
+	var sharp_cnt: int = 0
+	for c in node.all_lane_connections:
+		if bool(c.get("is_sharp_blocked", false)):
+			sharp_cnt += 1
+	var mode_tag: String = "CUSTOM" if node.has_manual_overrides else "DEFAULT"
+	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d)" % [node.id, mode_tag, active_cnt, total_cnt, sharp_cnt]
+	_btn_conn_reset.disabled = not node.has_manual_overrides
+
+func _on_conn_reset_pressed() -> void:
+	if _edit_junction_id.is_empty():
+		return
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+	if node == null or not node.has_manual_overrides:
+		return
+	_graph.push_undo_snapshot()
+	node.reset_to_default_connections()
+	JunctionSolver.solve_junction(node, _graph)
+	_hover_connector.clear()
+	_sync_connector_panel()
+	print("[CONNECTOR] Reset ", node.id, " to default (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+	_rebuild_visuals()
+
+func _on_conn_undo_pressed() -> void:
+	if _dragging_connector:
+		_cancel_connector_drag()
+		_rebuild_visuals()
+		return
+	if _graph.undo():
+		_validate_edit_junction()
+		_sync_connector_panel()
+		print("[UNDO] ", _graph.debug_summary())
+		_rebuild_visuals()
+
+func _on_conn_redo_pressed() -> void:
+	if _graph.redo():
+		_validate_edit_junction()
+		_sync_connector_panel()
+		print("[REDO] ", _graph.debug_summary())
+		_rebuild_visuals()
+
+func _find_editable_junction_at(world_pos: Vector3) -> String:
+	var jid: String = _find_junction_containing_point(_graph, world_pos)
+	if jid.is_empty():
+		return ""
+	var node: JunctionNode = _graph.nodes.get(jid)
+	if node == null:
+		return ""
+	if node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION:
+		if not node.all_lane_connections.is_empty():
+			return jid
+	return ""
+
+func _pick_junction_lane_node(
+	node: JunctionNode,
+	pos_2d: Vector2,
+	filter_mode: int, # 0 = any, 1 = entry only, 2 = exit only
+	exclude_port_id: String = "",
+	hit_radius: float = 1.10
+) -> Dictionary:
+	if node == null:
+		return {}
+	var best: Dictionary = {}
+	var best_d: float = hit_radius
+	for pid in node.port_ids:
+		if not exclude_port_id.is_empty() and pid == exclude_port_id:
+			continue
+		var port: ConnectionPort = _graph.ports.get(pid)
+		if port == null:
+			continue
+		for a_item in port.lane_anchors:
+			var a_dict: Dictionary = a_item
+			var is_in: bool = bool(a_dict.get("is_incoming", false))
+			if filter_mode == 1 and not is_in:
+				continue
+			if filter_mode == 2 and is_in:
+				continue
+			var apos: Vector2 = a_dict.get("pos", Vector2.ZERO)
+			var d: float = pos_2d.distance_to(apos)
+			if d <= best_d:
+				best_d = d
+				best = {
+					"port_id": port.id,
+					"lane_index": int(a_dict.get("lane_index", 0)),
+					"is_incoming": is_in,
+					"pos": apos,
+					"dir": a_dict.get("dir", Vector2.RIGHT)
+				}
+	return best
+
+func _pick_junction_connector(node: JunctionNode, pos_2d: Vector2, max_dist: float = 0.38) -> Dictionary:
+	if node == null:
+		return {}
+	var best_active: Dictionary = {}
+	var best_active_d: float = max_dist
+	var best_inactive: Dictionary = {}
+	var best_inactive_d: float = max_dist
+
+	for conn in node.all_lane_connections:
+		var p0: Vector2 = conn["p0"]
+		var p1: Vector2 = conn["p1"]
+		var p2: Vector2 = conn["p2"]
+		var p3: Vector2 = conn["p3"]
+
+		# Fast AABB pre-reject
+		var min_x: float = minf(minf(p0.x, p1.x), minf(p2.x, p3.x)) - max_dist
+		var max_x: float = maxf(maxf(p0.x, p1.x), maxf(p2.x, p3.x)) + max_dist
+		var min_y: float = minf(minf(p0.y, p1.y), minf(p2.y, p3.y)) - max_dist
+		var max_y: float = maxf(maxf(p0.y, p1.y), maxf(p2.y, p3.y)) + max_dist
+		if pos_2d.x < min_x or pos_2d.x > max_x or pos_2d.y < min_y or pos_2d.y > max_y:
+			continue
+
+		var steps: int = 16
+		var prev_pt: Vector2 = p0
+		var curve_d: float = INF
+		for k in range(1, steps + 1):
+			var cur_pt: Vector2 = _eval_cubic_2d(p0, p1, p2, p3, float(k) / float(steps))
+			var ab: Vector2 = cur_pt - prev_pt
+			var ab_sq: float = ab.length_squared()
+			var u: float = clampf((pos_2d - prev_pt).dot(ab) / ab_sq, 0.0, 1.0) if ab_sq > 0.000001 else 0.0
+			var proj: Vector2 = prev_pt + ab * u
+			var d: float = pos_2d.distance_to(proj)
+			if d < curve_d:
+				curve_d = d
+			prev_pt = cur_pt
+
+		if curve_d <= max_dist:
+			if bool(conn.get("is_active", false)):
+				if curve_d < best_active_d:
+					best_active_d = curve_d
+					best_active = conn
+			else:
+				if curve_d < best_inactive_d:
+					best_inactive_d = curve_d
+					best_inactive = conn
+
+	if not best_active.is_empty():
+		return best_active
+	return best_inactive
+
+func _find_connection_record(
+	node: JunctionNode,
+	from_port_id: String,
+	from_lane: int,
+	to_port_id: String,
+	to_lane: int
+) -> Dictionary:
+	if node == null:
+		return {}
+	for conn in node.all_lane_connections:
+		if str(conn.get("from_port_id", "")) == from_port_id \
+				and int(conn.get("from_lane", -1)) == from_lane \
+				and str(conn.get("to_port_id", "")) == to_port_id \
+				and int(conn.get("to_lane", -1)) == to_lane:
+			return conn
+	return {}
+
+func _connector_hover_signature(jid: String, lane_d: Dictionary, conn_d: Dictionary) -> String:
+	var l_sig: String = ""
+	if not lane_d.is_empty():
+		l_sig = "%s:%d:%s" % [str(lane_d.get("port_id", "")), int(lane_d.get("lane_index", -1)), str(bool(lane_d.get("is_incoming", false)))]
+	var c_sig: String = ""
+	if not conn_d.is_empty():
+		c_sig = LaneConnectorAlgo.make_connection_key(
+			str(conn_d.get("from_port_id", "")),
+			int(conn_d.get("from_lane", -1)),
+			str(conn_d.get("to_port_id", "")),
+			int(conn_d.get("to_lane", -1))
+		)
+	return "%s|%s|%s" % [jid, l_sig, c_sig]
+
+func _update_connector_hover_or_drag(hit_pos: Vector3) -> bool:
+	var cur_2d: Vector2 = Geom2D.xz(hit_pos)
+	var edit_node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+
+	if _dragging_connector:
+		if edit_node == null:
+			_cancel_connector_drag()
+			return true
+		_drag_cursor_2d = cur_2d
+		var src_pid: String = str(_drag_src_node.get("port_id", ""))
+		_drag_snap_dst_node = _pick_junction_lane_node(edit_node, cur_2d, 2, src_pid, 1.15)
+		return true
+
+	var prev_sig: String = _connector_hover_signature(_hover_conn_junction_id, _hover_lane_node, _hover_connector)
+	var new_jid: String = _find_editable_junction_at(hit_pos)
+	var new_lane: Dictionary = {}
+	var new_conn: Dictionary = {}
+
+	if edit_node != null:
+		new_lane = _pick_junction_lane_node(edit_node, cur_2d, 0, "", 1.10)
+		if new_lane.is_empty():
+			new_conn = _pick_junction_connector(edit_node, cur_2d, 0.38)
+
+	_hover_conn_junction_id = new_jid
+	_hover_lane_node = new_lane
+	_hover_connector = new_conn
+
+	var new_sig: String = _connector_hover_signature(_hover_conn_junction_id, _hover_lane_node, _hover_connector)
+	return prev_sig != new_sig
+
+func _handle_connector_left_press(hit_pos: Vector3) -> void:
+	var cur_2d: Vector2 = Geom2D.xz(hit_pos)
+	var edit_node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+
+	# While an Entry node is selected: click Exit to commit, same Entry to cancel, other Entry to switch
+	if _dragging_connector:
+		if edit_node == null:
+			_cancel_connector_drag()
+			return
+
+		var src_pid: String = str(_drag_src_node.get("port_id", ""))
+		var src_lane: int = int(_drag_src_node.get("lane_index", -1))
+
+		# 1. Valid Exit ring on another port -> toggle connector & finish action
+		var dst_hit: Dictionary = _pick_junction_lane_node(edit_node, cur_2d, 2, src_pid, 1.15)
+		if not dst_hit.is_empty():
+			_toggle_junction_connection(
+				edit_node,
+				src_pid,
+				src_lane,
+				str(dst_hit.get("port_id", "")),
+				int(dst_hit.get("lane_index", 0))
+			)
+			_cancel_connector_drag()
+			_update_connector_hover_or_drag(hit_pos)
+			return
+
+		# 2. Entry circle -> cancel if same Entry, switch source if different Entry
+		var switch_entry: Dictionary = _pick_junction_lane_node(edit_node, cur_2d, 1, "", 1.10)
+		if not switch_entry.is_empty():
+			var is_same: bool = (
+				str(switch_entry.get("port_id", "")) == src_pid
+				and int(switch_entry.get("lane_index", -1)) == src_lane
+			)
+			if is_same:
+				_cancel_connector_drag()
+				_update_connector_hover_or_drag(hit_pos)
+				print("[CONNECTOR] Selection cancelled")
+			else:
+				_drag_src_node = switch_entry
+				_drag_cursor_2d = cur_2d
+				_drag_snap_dst_node.clear()
+				_hover_lane_node = switch_entry
+				_hover_connector.clear()
+			return
+
+		# Ignore stray clicks (empty ground, curves, same-port exits); right-click cancels
+		return
+
+	if edit_node != null:
+		# 1. Entry circle hit -> begin strictly Entry -> Exit selection
+		var entry_hit: Dictionary = _pick_junction_lane_node(edit_node, cur_2d, 1, "", 1.10)
+		if not entry_hit.is_empty():
+			_dragging_connector = true
+			_drag_src_node = entry_hit
+			_drag_cursor_2d = cur_2d
+			_drag_snap_dst_node.clear()
+			_hover_lane_node = entry_hit
+			_hover_connector.clear()
+			return
+
+		# 2. Exit ring hit -> do not start selection (strictly Entry -> Exit) or misfire on curve underneath
+		var exit_hit: Dictionary = _pick_junction_lane_node(edit_node, cur_2d, 2, "", 1.10)
+		if not exit_hit.is_empty():
+			return
+
+		# 3. Direct click on a connector curve -> toggle ON/OFF
+		var conn_hit: Dictionary = _pick_junction_connector(edit_node, cur_2d, 0.38)
+		if not conn_hit.is_empty():
+			_toggle_junction_connection(
+				edit_node,
+				str(conn_hit["from_port_id"]),
+				int(conn_hit["from_lane"]),
+				str(conn_hit["to_port_id"]),
+				int(conn_hit["to_lane"])
+			)
+			_hover_connector = _pick_junction_connector(edit_node, cur_2d, 0.38)
+			return
+
+	# 4. Select (or switch to) another editable junction, or deselect on empty ground
+	var hit_jid: String = _find_editable_junction_at(hit_pos)
+	if hit_jid != _edit_junction_id:
+		_edit_junction_id = hit_jid
+		_hover_lane_node.clear()
+		_hover_connector.clear()
+		_cancel_connector_drag()
+		_sync_connector_panel()
+		if _edit_junction_id.is_empty():
+			print("[CONNECTOR] Deselected junction")
+		else:
+			print("[CONNECTOR] Editing ", _edit_junction_id)
+
+func _toggle_junction_connection(
+	node: JunctionNode,
+	from_port_id: String,
+	from_lane: int,
+	to_port_id: String,
+	to_lane: int
+) -> void:
+	if node == null:
+		return
+	_graph.push_undo_snapshot()
+	var now_active: bool = node.toggle_manual_lane_connection(from_port_id, from_lane, to_port_id, to_lane)
+	JunctionSolver.solve_junction(node, _graph)
+	_hover_connector.clear()
+	_sync_connector_panel()
+	print("[CONNECTOR] ", node.id, " ", from_port_id, ":L", from_lane, " -> ", to_port_id, ":L", to_lane,
+		" => ", ("ACTIVE" if now_active else "INACTIVE"),
+		" (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+
+func _append_ribbon_strip_tris(
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color],
+	pts: PackedVector2Array,
+	half_w: float,
+	y: float,
+	col_start: Color,
+	col_end: Color,
+	add_chevron: bool
+) -> void:
+	var n: int = pts.size()
+	if n < 2:
+		return
+	var prev_l: Vector3 = Vector3.ZERO
+	var prev_r: Vector3 = Vector3.ZERO
+	var prev_col: Color = col_start
+
+	for i in range(n):
+		var t: float = float(i) / float(n - 1)
+		var tan2: Vector2 = Vector2.RIGHT
+		if i == 0:
+			tan2 = pts[1] - pts[0]
+		elif i == n - 1:
+			tan2 = pts[n - 1] - pts[n - 2]
+		else:
+			tan2 = pts[i + 1] - pts[i - 1]
+		if tan2.length_squared() < 0.000001:
+			tan2 = Vector2.RIGHT
+		else:
+			tan2 = tan2.normalized()
+		var right2: Vector2 = Geom2D.right_normal(tan2)
+		var cur_l: Vector3 = Geom2D.to_v3(pts[i] - right2 * half_w, y)
+		var cur_r: Vector3 = Geom2D.to_v3(pts[i] + right2 * half_w, y)
+		var cur_col: Color = col_start.lerp(col_end, t)
+
+		if i > 0:
+			tri_verts.append(prev_l)
+			tri_verts.append(prev_r)
+			tri_verts.append(cur_r)
+			tri_cols.append(prev_col)
+			tri_cols.append(prev_col)
+			tri_cols.append(cur_col)
+
+			tri_verts.append(prev_l)
+			tri_verts.append(cur_r)
+			tri_verts.append(cur_l)
+			tri_cols.append(prev_col)
+			tri_cols.append(cur_col)
+			tri_cols.append(cur_col)
+
+		prev_l = cur_l
+		prev_r = cur_r
+		prev_col = cur_col
+
+	if add_chevron and n >= 3:
+		var mid_i: int = n >> 1
+		var p_mid: Vector2 = pts[mid_i]
+		var dir2: Vector2 = pts[mini(n - 1, mid_i + 1)] - pts[maxi(0, mid_i - 1)]
+		if dir2.length_squared() > 0.000001:
+			dir2 = dir2.normalized()
+			var r2: Vector2 = Geom2D.right_normal(dir2)
+			var chev_col: Color = col_start.lerp(col_end, 0.55)
+			chev_col.a = minf(1.0, chev_col.a + 0.08)
+			var tip: Vector3 = Geom2D.to_v3(p_mid + dir2 * 0.55, y + 0.003)
+			var bl: Vector3 = Geom2D.to_v3(p_mid - dir2 * 0.28 - r2 * (half_w * 2.15), y + 0.003)
+			var br: Vector3 = Geom2D.to_v3(p_mid - dir2 * 0.28 + r2 * (half_w * 2.15), y + 0.003)
+			tri_verts.append(tip)
+			tri_verts.append(br)
+			tri_verts.append(bl)
+			tri_cols.append(chev_col)
+			tri_cols.append(chev_col)
+			tri_cols.append(chev_col)
+
+func _append_bezier_ribbon_tris(
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color],
+	p0: Vector2,
+	p1: Vector2,
+	p2: Vector2,
+	p3: Vector2,
+	half_w: float,
+	y: float,
+	col_start: Color,
+	col_end: Color,
+	steps: int,
+	add_chevron: bool
+) -> void:
+	var pts := PackedVector2Array()
+	pts.resize(steps + 1)
+	for k in range(steps + 1):
+		pts[k] = _eval_cubic_2d(p0, p1, p2, p3, float(k) / float(steps))
+	_append_ribbon_strip_tris(tri_verts, tri_cols, pts, half_w, y, col_start, col_end, add_chevron)
+
+func _append_disc_tris(
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color],
+	center: Vector2,
+	radius: float,
+	y: float,
+	col: Color,
+	segs: int = 18
+) -> void:
+	var c3: Vector3 = Geom2D.to_v3(center, y)
+	for i in range(segs):
+		var a0: float = TAU * float(i) / float(segs)
+		var a1: float = TAU * float(i + 1) / float(segs)
+		var v0: Vector3 = Geom2D.to_v3(center + Vector2(cos(a0), sin(a0)) * radius, y)
+		var v1: Vector3 = Geom2D.to_v3(center + Vector2(cos(a1), sin(a1)) * radius, y)
+		tri_verts.append(c3)
+		tri_verts.append(v0)
+		tri_verts.append(v1)
+		tri_cols.append(col)
+		tri_cols.append(col)
+		tri_cols.append(col)
+
+func _append_ring_tris(
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color],
+	center: Vector2,
+	inner_r: float,
+	outer_r: float,
+	y: float,
+	col: Color,
+	segs: int = 20
+) -> void:
+	for i in range(segs):
+		var a0: float = TAU * float(i) / float(segs)
+		var a1: float = TAU * float(i + 1) / float(segs)
+		var dir0 := Vector2(cos(a0), sin(a0))
+		var dir1 := Vector2(cos(a1), sin(a1))
+		var in0: Vector3 = Geom2D.to_v3(center + dir0 * inner_r, y)
+		var out0: Vector3 = Geom2D.to_v3(center + dir0 * outer_r, y)
+		var in1: Vector3 = Geom2D.to_v3(center + dir1 * inner_r, y)
+		var out1: Vector3 = Geom2D.to_v3(center + dir1 * outer_r, y)
+
+		tri_verts.append(in0)
+		tri_verts.append(out0)
+		tri_verts.append(out1)
+		tri_cols.append(col)
+		tri_cols.append(col)
+		tri_cols.append(col)
+
+		tri_verts.append(in0)
+		tri_verts.append(out1)
+		tri_verts.append(in1)
+		tri_cols.append(col)
+		tri_cols.append(col)
+		tri_cols.append(col)
+
+func _append_connector_editor_tris(
+	node: JunctionNode,
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color]
+) -> void:
+	var col_entry := Color(0.22, 0.74, 0.97, 0.96) # Sky Cyan
+	var col_exit := Color(0.98, 0.57, 0.24, 0.96)  # Warm Amber
+	var col_border: Color = Color(1.0, 0.80, 0.28, 0.90) if node.has_manual_overrides else Color(0.42, 0.88, 1.0, 0.85)
+
+	# 1. Highlight border around edited junction polygon(s)
+	for poly in _get_node_polys(node):
+		var pcount: int = poly.size()
+		if pcount < 3:
+			continue
+		var closed := PackedVector2Array()
+		closed.resize(pcount + 1)
+		for i in range(pcount):
+			closed[i] = poly[i]
+		closed[pcount] = poly[0]
+		_append_ribbon_strip_tris(tri_verts, tri_cols, closed, 0.14, 0.075, col_border, col_border, false)
+
+	# Isolation filter when hovering a lane node or dragging from an entry
+	var iso_active: bool = _dragging_connector or (not _hover_lane_node.is_empty())
+	var iso_is_in: bool = true if _dragging_connector else bool(_hover_lane_node.get("is_incoming", true))
+	var iso_pid: String = str(_drag_src_node.get("port_id", "")) if _dragging_connector else str(_hover_lane_node.get("port_id", ""))
+	var iso_lane: int = int(_drag_src_node.get("lane_index", -1)) if _dragging_connector else int(_hover_lane_node.get("lane_index", -1))
+
+	var hov_conn_key: String = ""
+	if not _dragging_connector and not _hover_connector.is_empty():
+		hov_conn_key = LaneConnectorAlgo.make_connection_key(
+			str(_hover_connector["from_port_id"]),
+			int(_hover_connector["from_lane"]),
+			str(_hover_connector["to_port_id"]),
+			int(_hover_connector["to_lane"])
+		)
+
+	# Count active connections per lane anchor for empty-lane warning dots
+	var in_active_counts: Dictionary = {}
+	var out_active_counts: Dictionary = {}
+
+	# 2. Inactive connector ribbons (subtle layer y = 0.080)
+	for conn in node.all_lane_connections:
+		var is_act: bool = bool(conn.get("is_active", false))
+		var f_pid: String = str(conn["from_port_id"])
+		var f_lane: int = int(conn["from_lane"])
+		var t_pid: String = str(conn["to_port_id"])
+		var t_lane: int = int(conn["to_lane"])
+		if is_act:
+			var ik: String = "%s|%d" % [f_pid, f_lane]
+			var ok: String = "%s|%d" % [t_pid, t_lane]
+			in_active_counts[ik] = int(in_active_counts.get(ik, 0)) + 1
+			out_active_counts[ok] = int(out_active_counts.get(ok, 0)) + 1
+			continue
+
+		var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+		if ckey == hov_conn_key:
+			continue
+		var matches_iso: bool = true
+		if iso_active:
+			matches_iso = (f_pid == iso_pid and f_lane == iso_lane) if iso_is_in else (t_pid == iso_pid and t_lane == iso_lane)
+
+		var is_sharp: bool = bool(conn.get("is_sharp_blocked", false))
+		var col_inact: Color = Color(0.68, 0.42, 0.56, 0.24) if is_sharp else Color(0.62, 0.68, 0.76, 0.22)
+		if iso_active:
+			col_inact.a = 0.36 if matches_iso else 0.06
+		_append_bezier_ribbon_tris(
+			tri_verts, tri_cols,
+			conn["p0"], conn["p1"], conn["p2"], conn["p3"],
+			0.055, 0.080, col_inact, col_inact, 12, false
+		)
+
+	# 3. Active connector ribbons + midpoint chevrons (substantial layer y = 0.095)
+	for conn in node.active_lane_connections:
+		var f_pid: String = str(conn["from_port_id"])
+		var f_lane: int = int(conn["from_lane"])
+		var t_pid: String = str(conn["to_port_id"])
+		var t_lane: int = int(conn["to_lane"])
+		var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+		if ckey == hov_conn_key:
+			continue
+
+		var matches_iso: bool = true
+		if iso_active:
+			matches_iso = (f_pid == iso_pid and f_lane == iso_lane) if iso_is_in else (t_pid == iso_pid and t_lane == iso_lane)
+
+		var c0: Color = col_entry
+		var c1: Color = col_exit
+		var hw: float = 0.15
+		if iso_active and not matches_iso:
+			c0.a = 0.16
+			c1.a = 0.16
+			hw = 0.11
+		else:
+			c0.a = 0.92
+			c1.a = 0.92
+		_append_bezier_ribbon_tris(
+			tri_verts, tri_cols,
+			conn["p0"], conn["p1"], conn["p2"], conn["p3"],
+			hw, 0.095, c0, c1, 16, matches_iso
+		)
+
+	# 4. Hovered connector ribbon (y = 0.105)
+	if not hov_conn_key.is_empty():
+		var h_act: bool = bool(_hover_connector.get("is_active", false))
+		var h_col: Color = Color(1.0, 0.34, 0.34, 0.96) if h_act else Color(0.24, 0.96, 0.64, 0.96)
+		_append_bezier_ribbon_tris(
+			tri_verts, tri_cols,
+			_hover_connector["p0"], _hover_connector["p1"], _hover_connector["p2"], _hover_connector["p3"],
+			0.21, 0.105, h_col, h_col, 18, true
+		)
+
+	# 5. Entry solid circles & Exit hollow rings (y = 0.115)
+	var hov_l_pid: String = str(_hover_lane_node.get("port_id", ""))
+	var hov_l_idx: int = int(_hover_lane_node.get("lane_index", -1))
+	var hov_l_in: bool = bool(_hover_lane_node.get("is_incoming", true))
+	var snap_d_pid: String = str(_drag_snap_dst_node.get("port_id", ""))
+	var snap_d_idx: int = int(_drag_snap_dst_node.get("lane_index", -1))
+	var drag_s_pid: String = str(_drag_src_node.get("port_id", ""))
+	var drag_s_idx: int = int(_drag_src_node.get("lane_index", -1))
+
+	for pid in node.port_ids:
+		var port: ConnectionPort = _graph.ports.get(pid)
+		if port == null:
+			continue
+		for a_item in port.lane_anchors:
+			var a_dict: Dictionary = a_item
+			var apos: Vector2 = a_dict.get("pos", Vector2.ZERO)
+			var lidx: int = int(a_dict.get("lane_index", 0))
+			var is_in: bool = bool(a_dict.get("is_incoming", false))
+			var lkey: String = "%s|%d" % [port.id, lidx]
+
+			if is_in:
+				var is_sel: bool = (_dragging_connector and port.id == drag_s_pid and lidx == drag_s_idx)
+				var is_hov: bool = (not _dragging_connector and not _hover_lane_node.is_empty() and hov_l_in and port.id == hov_l_pid and lidx == hov_l_idx)
+				var r_disc: float = 0.86 if (is_sel or is_hov) else 0.76
+				if is_sel or is_hov:
+					_append_disc_tris(tri_verts, tri_cols, apos, r_disc + 0.14, 0.114, Color(1.0, 1.0, 1.0, 0.95), 18)
+				var dcol: Color = col_entry
+				if _dragging_connector and not is_sel:
+					dcol.a = 0.35
+				_append_disc_tris(tri_verts, tri_cols, apos, r_disc, 0.116, dcol, 18)
+				if int(in_active_counts.get(lkey, 0)) == 0:
+					_append_disc_tris(tri_verts, tri_cols, apos, 0.24, 0.119, Color(1.0, 0.26, 0.22, 0.95), 12)
+			else:
+				var is_blocked_same_port: bool = (_dragging_connector and port.id == drag_s_pid)
+				var is_snap: bool = (_dragging_connector and port.id == snap_d_pid and lidx == snap_d_idx)
+				var is_hov: bool = (not _dragging_connector and not _hover_lane_node.is_empty() and not hov_l_in and port.id == hov_l_pid and lidx == hov_l_idx)
+				var r_out: float = 0.88 if (is_snap or is_hov) else 0.76
+				var r_in: float = r_out - 0.22
+				if is_snap or is_hov:
+					_append_ring_tris(tri_verts, tri_cols, apos, r_in - 0.06, r_out + 0.11, 0.114, Color(1.0, 1.0, 1.0, 0.95), 20)
+				var rcol: Color = col_exit
+				if is_blocked_same_port:
+					rcol = Color(0.5, 0.5, 0.55, 0.30)
+				_append_ring_tris(tri_verts, tri_cols, apos, r_in, r_out, 0.116, rcol, 20)
+				if int(out_active_counts.get(lkey, 0)) == 0:
+					_append_disc_tris(tri_verts, tri_cols, apos, 0.22, 0.119, Color(1.0, 0.26, 0.22, 0.95), 12)
+
+	# 6. Live Drag Preview Bezier Ribbon (Entry -> Cursor or snapped Exit ring, y = 0.125)
+	if _dragging_connector:
+		var p0: Vector2 = _drag_src_node.get("pos", Vector2.ZERO)
+		var d0: Vector2 = _drag_src_node.get("dir", Vector2.RIGHT)
+		if not _drag_snap_dst_node.is_empty():
+			var rec: Dictionary = _find_connection_record(
+				node,
+				drag_s_pid,
+				drag_s_idx,
+				snap_d_pid,
+				snap_d_idx
+			)
+			if not rec.is_empty():
+				var will_deactivate: bool = bool(rec.get("is_active", false))
+				var pcol: Color = Color(1.0, 0.34, 0.34, 0.98) if will_deactivate else Color(0.24, 0.96, 0.64, 0.98)
+				_append_bezier_ribbon_tris(
+					tri_verts, tri_cols,
+					rec["p0"], rec["p1"], rec["p2"], rec["p3"],
+					0.19, 0.125, pcol, pcol, 18, true
+				)
+				return
+
+		var p3: Vector2 = _drag_cursor_2d
+		var chord: Vector2 = p3 - p0
+		var dist: float = chord.length()
+		if dist > 0.2:
+			var h: float = clampf(dist * 0.42, 0.5, 10.0)
+			var end_dir: Vector2 = chord / dist
+			var p1: Vector2 = p0 + d0 * h
+			var p2: Vector2 = p3 - end_dir * (h * 0.6)
+			_append_bezier_ribbon_tris(
+				tri_verts, tri_cols,
+				p0, p1, p2, p3,
+				0.15, 0.125, Color(0.45, 0.92, 1.0, 0.92), Color(1.0, 0.98, 0.92, 0.92), 16, true
+			)
