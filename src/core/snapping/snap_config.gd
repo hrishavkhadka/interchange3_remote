@@ -15,16 +15,33 @@ var angle_step_deg: float = 15.0
 var angle_tolerance_deg: float = 4.0
 var guideline_dist: float = 1.5
 
+func set_all(enabled: bool) -> void:
+	all_enabled = enabled
+	node_enabled = enabled
+	lane_enabled = enabled
+	segment_enabled = enabled
+	angle_enabled = enabled
+	guideline_enabled = enabled
+
+func refresh_all_flag() -> void:
+	all_enabled = (
+		node_enabled
+		and lane_enabled
+		and segment_enabled
+		and angle_enabled
+		and guideline_enabled
+	)
+
 func is_active(type: SnapResult.SnapType) -> bool:
 	match type:
 		SnapResult.SnapType.NODE:
-			return all_enabled or node_enabled
+			return node_enabled
 		SnapResult.SnapType.LANE:
-			return all_enabled or lane_enabled
+			return lane_enabled
 		SnapResult.SnapType.SEGMENT:
-			return all_enabled or segment_enabled
+			return segment_enabled
 		SnapResult.SnapType.ANGLE:
-			return all_enabled or angle_enabled
+			return angle_enabled
 		SnapResult.SnapType.GUIDELINE:
-			return all_enabled or guideline_enabled
+			return guideline_enabled
 	return false

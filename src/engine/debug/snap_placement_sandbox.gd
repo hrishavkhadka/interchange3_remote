@@ -97,8 +97,6 @@ var _conn_panel: PanelContainer = null
 var _conn_info_label: Label = null
 var _btn_conn_reset: Button = null
 var _btn_conn_autofill: Button = null
-var _btn_conn_undo: Button = null
-var _btn_conn_redo: Button = null
 
 func _ready() -> void:
 	_setup_lighting_and_ground()
@@ -197,12 +195,11 @@ func _on_apply_custom_pattern() -> void:
 		_sync_tool_buttons()
 
 func _on_toggle_all() -> void:
-	_snap_config.all_enabled = _btn_all.button_pressed
+	_snap_config.set_all(_btn_all.button_pressed)
 	_sync_snap_buttons()
 	_log_snap_status()
 
 func _on_toggle_mode(mode_key: String) -> void:
-	_snap_config.all_enabled = false
 	match mode_key:
 		"node":
 			_snap_config.node_enabled = _btn_node.button_pressed
@@ -214,33 +211,30 @@ func _on_toggle_mode(mode_key: String) -> void:
 			_snap_config.angle_enabled = _btn_angle.button_pressed
 		"guide":
 			_snap_config.guideline_enabled = _btn_guide.button_pressed
+	_snap_config.refresh_all_flag()
 	_sync_snap_buttons()
 	_log_snap_status()
 
 func _sync_snap_buttons() -> void:
-	_btn_all.button_pressed = _snap_config.all_enabled
+	_snap_config.refresh_all_flag()
+
+	_btn_all.set_pressed_no_signal(_snap_config.all_enabled)
 	_btn_all.text = "All: %s" % ("ON" if _snap_config.all_enabled else "OFF")
 
-	var n_on: bool = _snap_config.all_enabled or _snap_config.node_enabled
-	var l_on: bool = _snap_config.all_enabled or _snap_config.lane_enabled
-	var s_on: bool = _snap_config.all_enabled or _snap_config.segment_enabled
-	var a_on: bool = _snap_config.all_enabled or _snap_config.angle_enabled
-	var g_on: bool = _snap_config.all_enabled or _snap_config.guideline_enabled
+	_btn_node.set_pressed_no_signal(_snap_config.node_enabled)
+	_btn_node.text = "Node: %s" % ("ON" if _snap_config.node_enabled else "OFF")
 
-	_btn_node.button_pressed = n_on
-	_btn_node.text = "Node: %s" % ("ON" if n_on else "OFF")
+	_btn_lane.set_pressed_no_signal(_snap_config.lane_enabled)
+	_btn_lane.text = "Lane: %s" % ("ON" if _snap_config.lane_enabled else "OFF")
 
-	_btn_lane.button_pressed = l_on
-	_btn_lane.text = "Lane: %s" % ("ON" if l_on else "OFF")
+	_btn_seg.set_pressed_no_signal(_snap_config.segment_enabled)
+	_btn_seg.text = "Segment: %s" % ("ON" if _snap_config.segment_enabled else "OFF")
 
-	_btn_seg.button_pressed = s_on
-	_btn_seg.text = "Segment: %s" % ("ON" if s_on else "OFF")
+	_btn_angle.set_pressed_no_signal(_snap_config.angle_enabled)
+	_btn_angle.text = "Angle: %s" % ("ON" if _snap_config.angle_enabled else "OFF")
 
-	_btn_angle.button_pressed = a_on
-	_btn_angle.text = "Angle: %s" % ("ON" if a_on else "OFF")
-
-	_btn_guide.button_pressed = g_on
-	_btn_guide.text = "Guidelines: %s" % ("ON" if g_on else "OFF")
+	_btn_guide.set_pressed_no_signal(_snap_config.guideline_enabled)
+	_btn_guide.text = "Guidelines: %s" % ("ON" if _snap_config.guideline_enabled else "OFF")
 
 func _log_snap_status() -> void:
 	print("[SNAP CONFIG] ALL=", _snap_config.all_enabled,
@@ -1589,19 +1583,6 @@ func _on_conn_reset_pressed() -> void:
 	_sync_connector_panel()
 	print("[CONNECTOR] Reset ", node.id, " to default (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
 	_rebuild_visuals()
-
-func _on_conn_undo_pressed() -> void:
-	if _dragging_connector:
-		_cancel_connector_drag()
-		_rebuild_visuals()
-		return
-	if _graph.undo():
-		_validate_edit_junction()
-		_sync_connector_panel()
-		print("[UNDO] ", _graph.debug_summary())
-		_rebuild_visuals()
-
-func _on_conn_redo_pressed() -> void:
 	if _graph.redo():
 		_validate_edit_junction()
 		_sync_connector_panel()
@@ -2432,16 +2413,6 @@ func _setup_ui_trays() -> void:
 	_btn_conn_reset.disabled = true
 	_btn_conn_reset.pressed.connect(_on_conn_reset_pressed)
 	c_btn_row.add_child(_btn_conn_reset)
-
-	_btn_conn_undo = Button.new()
-	_btn_conn_undo.text = "Undo"
-	_btn_conn_undo.pressed.connect(_on_conn_undo_pressed)
-	c_btn_row.add_child(_btn_conn_undo)
-
-	_btn_conn_redo = Button.new()
-	_btn_conn_redo.text = "Redo"
-	_btn_conn_redo.pressed.connect(_on_conn_redo_pressed)
-	c_btn_row.add_child(_btn_conn_redo)
 	
 func _rebuild_junction_polygons() -> void:
 	_poly_mesh.clear_surfaces()
