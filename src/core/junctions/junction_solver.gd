@@ -1258,6 +1258,9 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	node.all_lane_connections.clear()
 	node.default_lane_connections.clear()
 	node.active_lane_connections.clear()
+	node.lane_conflicts.clear()
+	node.connector_conflicts.clear()
+	node.connector_lengths.clear()
 	node.orphan_entry_count = 0
 	node.orphan_exit_count = 0
 	node.is_degenerate = false
@@ -1549,7 +1552,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	# Step 4A: Generate ALL possible cross-port lane connections (fixed geometry pool)
 	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data)
 
-	# Compute default active connections (Promise Matrix) and apply manual diff overrides
+	# Compute default active connections, manual overrides, and conflict/reservation tables
 	# ONLY on committed graphs — skipped during live cursor previews.
 	if not graph.is_preview_graph:
 		_resolve_lane_connection_states(node, leg_entries, mouth_data)
@@ -1703,3 +1706,12 @@ static func _resolve_lane_connection_states(
 
 	node.orphan_entry_count = orphan_in
 	node.orphan_exit_count = orphan_out
+
+	# 5. Precompute crossing/merge/diverge conflicts and reservation lookup tables
+	var conflict_res: Dictionary = ConflictDetector.analyze_junction(node)
+	node.lane_conflicts.clear()
+	var raw_conflicts: Array = conflict_res.get("conflicts", [])
+	for c_item in raw_conflicts:
+		node.lane_conflicts.append(c_item)
+	node.connector_conflicts = conflict_res.get("by_connector", {})
+	node.connector_lengths = conflict_res.get("connector_lengths", {})

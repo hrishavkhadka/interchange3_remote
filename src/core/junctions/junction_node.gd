@@ -28,6 +28,11 @@ var active_lane_connections: Array[Dictionary] = []
 var orphan_entry_count: int = 0
 var orphan_exit_count: int = 0
 
+# Computed conflict & reservation lookup fields (populated by ConflictDetector via JunctionSolver)
+var lane_conflicts: Array[Dictionary] = []
+var connector_conflicts: Dictionary = {} # conn_key -> Array[Dictionary] (sorted by my_s_enter)
+var connector_lengths: Dictionary = {}   # conn_key -> float (meters)
+
 func kind_label() -> String:
 	match kind:
 		NodeKind.ORPHAN:
@@ -44,6 +49,56 @@ func kind_label() -> String:
 
 func has_orphan_lanes() -> bool:
 	return (orphan_entry_count + orphan_exit_count) > 0
+
+func get_connector_conflicts(conn_key: String, blocking_only: bool = true) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var raw_list: Array = connector_conflicts.get(conn_key, [])
+	for item in raw_list:
+		var rec: Dictionary = item
+		if blocking_only and not bool(rec.get("blocks_reservation", false)):
+			continue
+		out.append(rec)
+	return out
+
+# Checks whether `conn_key` conflicts with any currently reserved connector in `reserved_conns`.
+# Accepts either a {conn_key: true} set, a {conn_key: ref_count} map, or a {conn_key: Array[vehicle_ids]} map.
+# Returns the earliest blocking conflict along `conn_key`, or {} if clear to proceed.
+func get_first_blocked_conflict(conn_key: String, reserved_conns: Dictionary) -> Dictionary:
+	if reserved_conns.is_empty():
+		return {}
+	var raw_list: Array = connector_conflicts.get(conn_key, [])
+	for item in raw_list:
+		var rec: Dictionary = item
+		if not bool(rec.get("blocks_reservation", false)):
+			continue
+		var other_key: String = str(rec.get("other_conn_key", ""))
+		if not reserved_conns.has(other_key):
+			continue
+		var val: Variant = reserved_conns[other_key]
+		if (val is bool and val) \
+				or (val is int and val > 0) \
+				or (val is Array and not val.is_empty()):
+			return rec
+	return {}
+
+func count_conflicts_by_type() -> Dictionary:
+	var c_cross: int = 0
+	var c_merge: int = 0
+	var c_div: int = 0
+	for rec in lane_conflicts:
+		match int(rec.get("type", -1)):
+			ConflictDetector.ConflictType.CROSSING:
+				c_cross += 1
+			ConflictDetector.ConflictType.MERGE:
+				c_merge += 1
+			ConflictDetector.ConflictType.DIVERGE:
+				c_div += 1
+	return {
+		"crossing": c_cross,
+		"merge": c_merge,
+		"diverge": c_div,
+		"total": lane_conflicts.size()
+	}
 
 func set_connection_override(conn_key: String, want_active: bool, is_default_active: bool) -> void:
 	if want_active == is_default_active:

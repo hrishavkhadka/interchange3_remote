@@ -7,9 +7,16 @@ enum ConflictType {
 	DIVERGE
 }
 
+enum PriorityRole {
+	YIELD = -1,
+	EQUAL = 0,
+	PRIORITY = 1
+}
+
 const CURVE_SAMPLES: int = 16
 const DEDUP_T_EPS: float = 0.035
 const DEDUP_DIST_SQ: float = 0.09 # 0.30m squared
+const PRIORITY_TURN_DIFF_DEG: float = 25.0
 
 static func type_label(ctype: ConflictType) -> String:
 	match ctype:
@@ -21,35 +28,53 @@ static func type_label(ctype: ConflictType) -> String:
 			return "DIVERGE"
 	return "UNKNOWN"
 
-# Analyzes all active lane connections on a junction and returns conflict records:
+static func priority_label(role: PriorityRole) -> String:
+	match role:
+		PriorityRole.PRIORITY:
+			return "PRIORITY"
+		PriorityRole.YIELD:
+			return "YIELD"
+		PriorityRole.EQUAL:
+			return "EQUAL"
+	return "EQUAL"
+
+# Precomputes all geometric conflicts and reservation-ready per-connector lookup tables.
+# Returns:
 # {
-#   "type": ConflictType,
-#   "conn_a_key": String,
-#   "conn_b_key": String,
-#   "conn_a_idx": int,
-#   "conn_b_idx": int,
-#   "point": Vector2,
-#   "t_a": float,
-#   "t_b": float,
-#   "s_a": float,
-#   "s_b": float,
-#   "s_a_enter": float,
-#   "s_a_exit": float,
-#   "s_b_enter": float,
-#   "s_b_exit": float,
-#   "angle_deg": float
+#   "conflicts": Array[Dictionary],          # canonical unique conflict records with stable id
+#   "by_connector": Dictionary,              # conn_key -> Array[Dictionary] sorted by my_s_enter
+#   "connector_lengths": Dictionary          # conn_key -> float (arc length in meters)
 # }
-static func detect_junction_conflicts(node: JunctionNode) -> Array[Dictionary]:
+static func analyze_junction(node: JunctionNode) -> Dictionary:
 	var conflicts: Array[Dictionary] = []
-	if node == null or node.active_lane_connections.size() < 2:
-		return conflicts
+	var by_connector: Dictionary = {}
+	var connector_lengths: Dictionary = {}
+
+	if node == null or node.active_lane_connections.is_empty():
+		return {
+			"conflicts": conflicts,
+			"by_connector": by_connector,
+			"connector_lengths": connector_lengths
+		}
 
 	var conns: Array[Dictionary] = node.active_lane_connections
 	var n: int = conns.size()
 	var baked: Array[Dictionary] = []
 	baked.resize(n)
+
 	for i in range(n):
-		baked[i] = _bake_connection(conns[i], i)
+		var b: Dictionary = _bake_connection(conns[i], i)
+		baked[i] = b
+		var ckey: String = str(b["key"])
+		by_connector[ckey] = []
+		connector_lengths[ckey] = float(b["total_len"])
+
+	if n < 2:
+		return {
+			"conflicts": conflicts,
+			"by_connector": by_connector,
+			"connector_lengths": connector_lengths
+		}
 
 	for i in range(n):
 		var ba: Dictionary = baked[i]
@@ -65,29 +90,109 @@ static func detect_junction_conflicts(node: JunctionNode) -> Array[Dictionary]:
 				and int(ba["to_lane"]) == int(bb["to_lane"])
 			)
 
-			# Identical connection (should not occur, guard anyway)
 			if same_origin and same_dest:
 				continue
 
 			if same_origin:
-				conflicts.append(_build_diverge_record(ba, bb))
+				var div_rec: Dictionary = _build_diverge_record(ba, bb, conflicts.size())
+				conflicts.append(div_rec)
+				_register_directed_entries(div_rec, by_connector)
 				continue
 
 			if same_dest:
-				conflicts.append(_build_merge_record(ba, bb))
+				var mrg_rec: Dictionary = _build_merge_record(ba, bb, conflicts.size())
+				conflicts.append(mrg_rec)
+				_register_directed_entries(mrg_rec, by_connector)
 				continue
 
-			# Fast AABB reject before polyline segment checks
 			var box_a: Rect2 = ba["aabb"]
 			var box_b: Rect2 = bb["aabb"]
 			if not box_a.intersects(box_b, true):
 				continue
 
-			var hits: Array[Dictionary] = _find_crossing_records(ba, bb)
+			var hits: Array[Dictionary] = _find_crossing_records(ba, bb, conflicts.size())
 			for h in hits:
 				conflicts.append(h)
+				_register_directed_entries(h, by_connector)
 
-	return conflicts
+	# Sort every connector's conflict list in exact order of encounter along the curve
+	for ckey_item in by_connector.keys():
+		var list: Array = by_connector[ckey_item]
+		list.sort_custom(Callable(ConflictDetector, "_cmp_directed_by_s_enter"))
+
+	return {
+		"conflicts": conflicts,
+		"by_connector": by_connector,
+		"connector_lengths": connector_lengths
+	}
+
+static func detect_junction_conflicts(node: JunctionNode) -> Array[Dictionary]:
+	var res: Dictionary = analyze_junction(node)
+	var out: Array[Dictionary] = []
+	var raw: Array = res.get("conflicts", [])
+	for item in raw:
+		out.append(item)
+	return out
+
+static func _register_directed_entries(rec: Dictionary, by_connector: Dictionary) -> void:
+	var key_a: String = str(rec["conn_a_key"])
+	var key_b: String = str(rec["conn_b_key"])
+	var role_a: int = int(rec["priority_a_vs_b"])
+	var role_b: int = -role_a
+
+	var list_a: Array = by_connector[key_a]
+	list_a.append({
+		"conflict_id": int(rec["id"]),
+		"type": rec["type"],
+		"blocks_reservation": bool(rec["blocks_reservation"]),
+		"other_conn_key": key_b,
+		"other_conn_idx": int(rec["conn_b_idx"]),
+		"point": rec["point"],
+		"my_t": float(rec["t_a"]),
+		"other_t": float(rec["t_b"]),
+		"my_s": float(rec["s_a"]),
+		"my_s_enter": float(rec["s_a_enter"]),
+		"my_s_exit": float(rec["s_a_exit"]),
+		"other_s": float(rec["s_b"]),
+		"other_s_enter": float(rec["s_b_enter"]),
+		"other_s_exit": float(rec["s_b_exit"]),
+		"angle_deg": float(rec["angle_deg"]),
+		"priority_role": role_a
+	})
+
+	var list_b: Array = by_connector[key_b]
+	list_b.append({
+		"conflict_id": int(rec["id"]),
+		"type": rec["type"],
+		"blocks_reservation": bool(rec["blocks_reservation"]),
+		"other_conn_key": key_a,
+		"other_conn_idx": int(rec["conn_a_idx"]),
+		"point": rec["point"],
+		"my_t": float(rec["t_b"]),
+		"other_t": float(rec["t_a"]),
+		"my_s": float(rec["s_b"]),
+		"my_s_enter": float(rec["s_b_enter"]),
+		"my_s_exit": float(rec["s_b_exit"]),
+		"other_s": float(rec["s_a"]),
+		"other_s_enter": float(rec["s_a_enter"]),
+		"other_s_exit": float(rec["s_a_exit"]),
+		"angle_deg": float(rec["angle_deg"]),
+		"priority_role": role_b
+	})
+
+static func _cmp_directed_by_s_enter(a: Dictionary, b: Dictionary) -> bool:
+	var sa: float = float(a.get("my_s_enter", 0.0))
+	var sb: float = float(b.get("my_s_enter", 0.0))
+	if absf(sa - sb) > 0.001:
+		return sa < sb
+	return int(a.get("conflict_id", 0)) < int(b.get("conflict_id", 0))
+
+static func _compute_priority_a_vs_b(turn_deg_a: float, turn_deg_b: float) -> int:
+	if turn_deg_a + PRIORITY_TURN_DIFF_DEG < turn_deg_b:
+		return PriorityRole.PRIORITY
+	if turn_deg_b + PRIORITY_TURN_DIFF_DEG < turn_deg_a:
+		return PriorityRole.YIELD
+	return PriorityRole.EQUAL
 
 static func _bake_connection(conn: Dictionary, idx: int) -> Dictionary:
 	var p0: Vector2 = conn["p0"]
@@ -126,6 +231,10 @@ static func _bake_connection(conn: Dictionary, idx: int) -> Dictionary:
 		if pt.y > max_y:
 			max_y = pt.y
 
+	var d_start: Vector2 = _eval_cubic_dir_2d(p0, p1, p2, p3, 0.0)
+	var d_end: Vector2 = _eval_cubic_dir_2d(p0, p1, p2, p3, 1.0)
+	var turn_deg: float = rad_to_deg(acos(clampf(d_start.dot(d_end), -1.0, 1.0)))
+
 	var pad: float = 0.15
 	var f_pid: String = str(conn.get("from_port_id", ""))
 	var f_lane: int = int(conn.get("from_lane", 0))
@@ -140,6 +249,7 @@ static func _bake_connection(conn: Dictionary, idx: int) -> Dictionary:
 		"to_port_id": t_pid,
 		"to_lane": t_lane,
 		"width": width,
+		"turn_deg": turn_deg,
 		"p0": p0,
 		"p1": p1,
 		"p2": p2,
@@ -151,7 +261,7 @@ static func _bake_connection(conn: Dictionary, idx: int) -> Dictionary:
 		"aabb": Rect2(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2.0, (max_y - min_y) + pad * 2.0)
 	}
 
-static func _build_diverge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
+static func _build_diverge_record(ba: Dictionary, bb: Dictionary, next_id: int) -> Dictionary:
 	var tan_a: Vector2 = _eval_cubic_dir_2d(ba["p0"], ba["p1"], ba["p2"], ba["p3"], 0.15)
 	var tan_b: Vector2 = _eval_cubic_dir_2d(bb["p0"], bb["p1"], bb["p2"], bb["p3"], 0.15)
 	var ang: float = rad_to_deg(acos(clampf(tan_a.dot(tan_b), -1.0, 1.0)))
@@ -160,7 +270,9 @@ static func _build_diverge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
 	var len_b: float = float(bb["total_len"])
 
 	return {
+		"id": next_id,
 		"type": ConflictType.DIVERGE,
+		"blocks_reservation": false,
 		"conn_a_key": str(ba["key"]),
 		"conn_b_key": str(bb["key"]),
 		"conn_a_idx": int(ba["idx"]),
@@ -174,10 +286,11 @@ static func _build_diverge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
 		"s_a_exit": minf(len_a, clearance),
 		"s_b_enter": 0.0,
 		"s_b_exit": minf(len_b, clearance),
-		"angle_deg": ang
+		"angle_deg": ang,
+		"priority_a_vs_b": PriorityRole.EQUAL
 	}
 
-static func _build_merge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
+static func _build_merge_record(ba: Dictionary, bb: Dictionary, next_id: int) -> Dictionary:
 	var pts_a: PackedVector2Array = ba["pts"]
 	var pts_b: PackedVector2Array = bb["pts"]
 	var ss_a: PackedFloat32Array = ba["ss"]
@@ -186,7 +299,6 @@ static func _build_merge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
 	var len_b: float = float(bb["total_len"])
 	var merge_clear_sq: float = pow((float(ba["width"]) + float(bb["width"])) * 0.42, 2.0)
 
-	# Find earliest arc-length along A and B where the two curves enter lateral merge clearance
 	var s_a_enter: float = maxf(0.0, len_a - float(ba["width"]))
 	for ka in range(pts_a.size()):
 		if _min_dist_sq_to_polyline(pts_a[ka], pts_b) <= merge_clear_sq:
@@ -204,7 +316,9 @@ static func _build_merge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
 	var ang: float = rad_to_deg(acos(clampf(tan_a.dot(tan_b), -1.0, 1.0)))
 
 	return {
+		"id": next_id,
 		"type": ConflictType.MERGE,
+		"blocks_reservation": true,
 		"conn_a_key": str(ba["key"]),
 		"conn_b_key": str(bb["key"]),
 		"conn_a_idx": int(ba["idx"]),
@@ -218,10 +332,11 @@ static func _build_merge_record(ba: Dictionary, bb: Dictionary) -> Dictionary:
 		"s_a_exit": len_a,
 		"s_b_enter": s_b_enter,
 		"s_b_exit": len_b,
-		"angle_deg": ang
+		"angle_deg": ang,
+		"priority_a_vs_b": _compute_priority_a_vs_b(float(ba["turn_deg"]), float(bb["turn_deg"]))
 	}
 
-static func _find_crossing_records(ba: Dictionary, bb: Dictionary) -> Array[Dictionary]:
+static func _find_crossing_records(ba: Dictionary, bb: Dictionary, start_id: int) -> Array[Dictionary]:
 	var results: Array[Dictionary] = []
 	var pts_a: PackedVector2Array = ba["pts"]
 	var pts_b: PackedVector2Array = bb["pts"]
@@ -232,6 +347,7 @@ static func _find_crossing_records(ba: Dictionary, bb: Dictionary) -> Array[Dict
 	var len_a: float = float(ba["total_len"])
 	var len_b: float = float(bb["total_len"])
 	var clear_half: float = maxf(float(ba["width"]), float(bb["width"])) * 0.60
+	var prio_ab: int = _compute_priority_a_vs_b(float(ba["turn_deg"]), float(bb["turn_deg"]))
 
 	var seg_count_a: int = pts_a.size() - 1
 	var seg_count_b: int = pts_b.size() - 1
@@ -268,12 +384,13 @@ static func _find_crossing_records(ba: Dictionary, bb: Dictionary) -> Array[Dict
 			var tan_b: Vector2 = _eval_cubic_dir_2d(bb["p0"], bb["p1"], bb["p2"], bb["p3"], t_b)
 			var ang: float = rad_to_deg(acos(clampf(tan_a.dot(tan_b), -1.0, 1.0)))
 
-			# Shallow crossings stay inside each other's lane width longer than 90-deg crossings
 			var sin_ang: float = maxf(sin(deg_to_rad(ang)), 0.35)
 			var zone_half: float = clampf(clear_half / sin_ang, clear_half, 10.0)
 
 			results.append({
+				"id": start_id + results.size(),
 				"type": ConflictType.CROSSING,
+				"blocks_reservation": true,
 				"conn_a_key": str(ba["key"]),
 				"conn_b_key": str(bb["key"]),
 				"conn_a_idx": int(ba["idx"]),
@@ -287,7 +404,8 @@ static func _find_crossing_records(ba: Dictionary, bb: Dictionary) -> Array[Dict
 				"s_a_exit": minf(len_a, s_a + zone_half),
 				"s_b_enter": maxf(0.0, s_b - zone_half),
 				"s_b_exit": minf(len_b, s_b + zone_half),
-				"angle_deg": ang
+				"angle_deg": ang,
+				"priority_a_vs_b": prio_ab
 			})
 
 	return results

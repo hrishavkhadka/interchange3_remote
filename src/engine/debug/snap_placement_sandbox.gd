@@ -2029,13 +2029,14 @@ func _append_connector_editor_tris(
 		closed[pcount] = poly[0]
 		_append_ribbon_strip_tris(tri_verts, tri_cols, closed, 0.14, 0.075, col_border, col_border, false)
 
-	# Isolation filter when hovering a lane node or dragging from an entry
+	# Isolation filter when hovering a lane node or selecting from an entry
 	var iso_active: bool = _dragging_connector or (not _hover_lane_node.is_empty())
 	var iso_is_in: bool = true if _dragging_connector else bool(_hover_lane_node.get("is_incoming", true))
 	var iso_pid: String = str(_drag_src_node.get("port_id", "")) if _dragging_connector else str(_hover_lane_node.get("port_id", ""))
 	var iso_lane: int = int(_drag_src_node.get("lane_index", -1)) if _dragging_connector else int(_hover_lane_node.get("lane_index", -1))
 
 	var hov_conn_key: String = ""
+	var hov_is_active: bool = false
 	if not _dragging_connector and not _hover_connector.is_empty():
 		hov_conn_key = LaneConnectorAlgo.make_connection_key(
 			str(_hover_connector["from_port_id"]),
@@ -2043,6 +2044,23 @@ func _append_connector_editor_tris(
 			str(_hover_connector["to_port_id"]),
 			int(_hover_connector["to_lane"])
 		)
+		hov_is_active = bool(_hover_connector.get("is_active", false))
+
+	# Reservation-block preview for hovered active connector:
+	# Mirrors the future vehicle AI query (node.get_connector_conflicts(ckey, true)).
+	# Future vehicle protocol (Phase 5):
+	#   1) Soft lookahead at dynamic braking distance d_approach = v^2 / (2 * a_comfort) + margin
+	#      checks reserved conflicts and applies caution slowdown on YIELD / EQUAL paths.
+	#   2) Hard reservation claimed at point of no return d_commit = clamp(v^2 / (2 * a_firm) + 2m)
+	#      (after exit-lane spillback check); ties broken by priority_role then FIFO arrival.
+	#   3) Individual conflict_ids can be released once rear bumper clears my_s_exit.
+	var blocked_by_hover: Dictionary = {} # other_conn_key -> true
+	var hover_conflict_ids: Dictionary = {} # conflict_id -> true
+	if hov_is_active:
+		var hov_conflicts: Array[Dictionary] = node.get_connector_conflicts(hov_conn_key, true)
+		for crec in hov_conflicts:
+			blocked_by_hover[str(crec.get("other_conn_key", ""))] = true
+			hover_conflict_ids[int(crec.get("conflict_id", -1))] = true
 
 	# Count active connections per lane anchor for empty-lane warning dots
 	var in_active_counts: Dictionary = {}
@@ -2073,6 +2091,8 @@ func _append_connector_editor_tris(
 		var col_inact: Color = Color(0.68, 0.42, 0.56, 0.24) if is_sharp else Color(0.62, 0.68, 0.76, 0.22)
 		if iso_active:
 			col_inact.a = 0.36 if matches_iso else 0.06
+		elif hov_is_active:
+			col_inact.a = 0.08
 		_append_bezier_ribbon_tris(
 			tri_verts, tri_cols,
 			conn["p0"], conn["p1"], conn["p2"], conn["p3"],
@@ -2096,23 +2116,40 @@ func _append_connector_editor_tris(
 		var c0: Color = col_entry
 		var c1: Color = col_exit
 		var hw: float = 0.15
-		if iso_active and not matches_iso:
+		var draw_chev: bool = matches_iso
+		var y_rib: float = 0.095
+
+		if hov_is_active:
+			if blocked_by_hover.has(ckey):
+				# Conflicting path that would yield/stop if hovered connector is reserved
+				c0 = Color(1.0, 0.24, 0.74, 0.94)
+				c1 = Color(1.0, 0.48, 0.20, 0.94)
+				hw = 0.17
+				draw_chev = true
+				y_rib = 0.098
+			else:
+				c0.a = 0.24
+				c1.a = 0.24
+				hw = 0.11
+				draw_chev = false
+		elif iso_active and not matches_iso:
 			c0.a = 0.16
 			c1.a = 0.16
 			hw = 0.11
+			draw_chev = false
 		else:
 			c0.a = 0.92
 			c1.a = 0.92
+
 		_append_bezier_ribbon_tris(
 			tri_verts, tri_cols,
 			conn["p0"], conn["p1"], conn["p2"], conn["p3"],
-			hw, 0.095, c0, c1, 16, matches_iso
+			hw, y_rib, c0, c1, 16, draw_chev
 		)
 
 	# 4. Hovered connector ribbon (y = 0.105)
 	if not hov_conn_key.is_empty():
-		var h_act: bool = bool(_hover_connector.get("is_active", false))
-		var h_col: Color = Color(1.0, 0.34, 0.34, 0.96) if h_act else Color(0.24, 0.96, 0.64, 0.96)
+		var h_col: Color = Color(1.0, 0.34, 0.34, 0.96) if hov_is_active else Color(0.24, 0.96, 0.64, 0.96)
 		_append_bezier_ribbon_tris(
 			tri_verts, tri_cols,
 			_hover_connector["p0"], _hover_connector["p1"], _hover_connector["p2"], _hover_connector["p3"],
@@ -2166,7 +2203,28 @@ func _append_connector_editor_tris(
 				if int(out_active_counts.get(lkey, 0)) == 0:
 					_append_disc_tris(tri_verts, tri_cols, apos, 0.22, 0.119, Color(1.0, 0.26, 0.22, 0.95), 12)
 
-	# 6. Live Drag Preview Bezier Ribbon (Entry -> Cursor or snapped Exit ring, y = 0.125)
+	# 6. Conflict point markers (CROSSING = red diamond, MERGE = amber diamond; DIVERGE omitted on-map)
+	for crec in node.lane_conflicts:
+		var ctype: int = int(crec.get("type", -1))
+		if ctype == ConflictDetector.ConflictType.DIVERGE:
+			continue
+		var cpt: Vector2 = crec.get("point", Vector2.ZERO)
+		var cid: int = int(crec.get("id", -1))
+		var is_cross: bool = (ctype == ConflictDetector.ConflictType.CROSSING)
+		var is_hov_hit: bool = hov_is_active and hover_conflict_ids.has(cid)
+
+		var base_col: Color = Color(1.0, 0.20, 0.22, 0.96) if is_cross else Color(1.0, 0.72, 0.16, 0.96)
+		if is_hov_hit:
+			_append_diamond_tris(tri_verts, tri_cols, cpt, 0.56, 0.121, Color(1.0, 1.0, 1.0, 0.98))
+			_append_diamond_tris(tri_verts, tri_cols, cpt, 0.40, 0.122, base_col)
+		elif hov_is_active or iso_active:
+			base_col.a = 0.22
+			_append_diamond_tris(tri_verts, tri_cols, cpt, 0.24, 0.120, base_col)
+		else:
+			_append_diamond_tris(tri_verts, tri_cols, cpt, 0.36, 0.120, Color(0.10, 0.08, 0.10, 0.92))
+			_append_diamond_tris(tri_verts, tri_cols, cpt, 0.27, 0.121, base_col)
+
+	# 7. Live Click-to-Connect Preview Bezier Ribbon (Entry -> Cursor or snapped Exit ring, y = 0.125)
 	if _dragging_connector:
 		var p0: Vector2 = _drag_src_node.get("pos", Vector2.ZERO)
 		var d0: Vector2 = _drag_src_node.get("dir", Vector2.RIGHT)
@@ -2530,13 +2588,22 @@ func _sync_connector_panel() -> void:
 	var mode_tag: String = "CUSTOM (%d)" % node.manual_overrides.size() if node.has_manual_overrides else "DEFAULT"
 	var orphan_cnt: int = node.orphan_entry_count + node.orphan_exit_count
 	var orphan_tag: String = " | ORPHAN LANES: %d" % orphan_cnt if orphan_cnt > 0 else ""
-	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d)%s" % [
-		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, orphan_tag
+
+	var c_stats: Dictionary = node.count_conflicts_by_type()
+	var conflict_tag: String = " | Conflicts: %d Cross, %d Merge, %d Div" % [
+		int(c_stats.get("crossing", 0)),
+		int(c_stats.get("merge", 0)),
+		int(c_stats.get("diverge", 0))
+	]
+
+	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d)%s%s" % [
+		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, conflict_tag, orphan_tag
 	]
 	_btn_conn_reset.disabled = not node.has_manual_overrides
 	if _btn_conn_autofill != null:
 		_btn_conn_autofill.disabled = (orphan_cnt == 0 or node.all_lane_connections.is_empty())
 		
+
 func _on_conn_autofill_pressed() -> void:
 	if _edit_junction_id.is_empty():
 		return
@@ -2646,3 +2713,30 @@ func _append_orphan_warning_badge_tris(
 	tri_cols.append(col_mark)
 
 	_append_disc_tris(tri_verts, tri_cols, center + Vector2(0.0, 0.48), 0.16, y_mark, col_mark, 10)
+
+func _append_diamond_tris(
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color],
+	center: Vector2,
+	radius: float,
+	y: float,
+	col: Color
+) -> void:
+	var p_top: Vector3 = Geom2D.to_v3(center + Vector2(0.0, -radius), y)
+	var p_right: Vector3 = Geom2D.to_v3(center + Vector2(radius, 0.0), y)
+	var p_bot: Vector3 = Geom2D.to_v3(center + Vector2(0.0, radius), y)
+	var p_left: Vector3 = Geom2D.to_v3(center + Vector2(-radius, 0.0), y)
+
+	tri_verts.append(p_top)
+	tri_verts.append(p_right)
+	tri_verts.append(p_bot)
+	tri_cols.append(col)
+	tri_cols.append(col)
+	tri_cols.append(col)
+
+	tri_verts.append(p_top)
+	tri_verts.append(p_bot)
+	tri_verts.append(p_left)
+	tri_cols.append(col)
+	tri_cols.append(col)
+	tri_cols.append(col)
