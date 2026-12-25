@@ -96,6 +96,7 @@ var _btn_tool_connector: Button = null
 var _conn_panel: PanelContainer = null
 var _conn_info_label: Label = null
 var _btn_conn_reset: Button = null
+var _btn_conn_autofill: Button = null
 var _btn_conn_undo: Button = null
 var _btn_conn_redo: Button = null
 
@@ -1172,222 +1173,6 @@ func _unhandled_input(event: InputEvent) -> void:
 				_sync_tool_buttons()
 				_rebuild_visuals()
 
-func _setup_ui_trays() -> void:
-	var layer := CanvasLayer.new()
-	layer.name = "DebugHUD"
-	add_child(layer)
-
-	# --- Left Tray: Road Types ---
-	_road_tray_btn = Button.new()
-	_road_tray_btn.text = "Roads Tray"
-	_road_tray_btn.position = Vector2(12.0, 12.0)
-	_road_tray_btn.visible = false
-	_road_tray_btn.pressed.connect(_set_road_tray_minimized.bind(false))
-	layer.add_child(_road_tray_btn)
-
-	_road_panel = PanelContainer.new()
-	_road_panel.position = Vector2(12.0, 12.0)
-	layer.add_child(_road_panel)
-
-	var r_vbox := VBoxContainer.new()
-	_road_panel.add_child(r_vbox)
-
-	var r_header := HBoxContainer.new()
-	r_vbox.add_child(r_header)
-	var r_title := Label.new()
-	r_title.text = "Road Type"
-	r_header.add_child(r_title)
-	var r_min_btn := Button.new()
-	r_min_btn.text = "_"
-	r_min_btn.pressed.connect(_set_road_tray_minimized.bind(true))
-	r_header.add_child(r_min_btn)
-
-	var presets: Array[String] = ["F", "B", "FF", "FFFFBBB", "BF", "FFBF"]
-	for pat in presets:
-		var p_btn := Button.new()
-		p_btn.text = pat
-		p_btn.pressed.connect(_on_select_pattern.bind(pat))
-		r_vbox.add_child(p_btn)
-
-	_custom_pattern_edit = LineEdit.new()
-	_custom_pattern_edit.placeholder_text = "Custom e.g. FFB"
-	_custom_pattern_edit.text = road_pattern
-	r_vbox.add_child(_custom_pattern_edit)
-
-	var apply_btn := Button.new()
-	apply_btn.text = "Apply Custom"
-	apply_btn.pressed.connect(_on_apply_custom_pattern)
-	r_vbox.add_child(apply_btn)
-
-	# --- Top-Center Tray: Edit Tools ---
-	_tools_tray_btn = Button.new()
-	_tools_tray_btn.text = "Tools Tray"
-	_tools_tray_btn.position = Vector2(160.0, 12.0)
-	_tools_tray_btn.visible = false
-	_tools_tray_btn.pressed.connect(_set_tools_tray_minimized.bind(false))
-	layer.add_child(_tools_tray_btn)
-
-	_tools_panel = PanelContainer.new()
-	_tools_panel.position = Vector2(160.0, 12.0)
-	layer.add_child(_tools_panel)
-
-	var t_vbox := VBoxContainer.new()
-	_tools_panel.add_child(t_vbox)
-
-	var t_row := HBoxContainer.new()
-	t_vbox.add_child(t_row)
-
-	var t_title := Label.new()
-	t_title.text = "Tools"
-	t_row.add_child(t_title)
-
-	_btn_tool_build = Button.new()
-	_btn_tool_build.text = "Build (B)"
-	_btn_tool_build.toggle_mode = true
-	_btn_tool_build.pressed.connect(_set_active_tool.bind(ActiveTool.BUILD))
-	t_row.add_child(_btn_tool_build)
-
-	_btn_tool_lane_drag = Button.new()
-	_btn_tool_lane_drag.text = "LaneDrag (L)"
-	_btn_tool_lane_drag.toggle_mode = true
-	_btn_tool_lane_drag.pressed.connect(_set_active_tool.bind(ActiveTool.LANE_DRAG))
-	t_row.add_child(_btn_tool_lane_drag)
-
-	_btn_tool_upgrade = Button.new()
-	_btn_tool_upgrade.text = "Upgrade (U)"
-	_btn_tool_upgrade.toggle_mode = true
-	_btn_tool_upgrade.pressed.connect(_set_active_tool.bind(ActiveTool.UPGRADE))
-	t_row.add_child(_btn_tool_upgrade)
-
-	_btn_tool_flip = Button.new()
-	_btn_tool_flip.text = "Flip (V)"
-	_btn_tool_flip.toggle_mode = true
-	_btn_tool_flip.pressed.connect(_set_active_tool.bind(ActiveTool.FLIP))
-	t_row.add_child(_btn_tool_flip)
-
-	_btn_tool_demolish = Button.new()
-	_btn_tool_demolish.text = "Demolish (X)"
-	_btn_tool_demolish.toggle_mode = true
-	_btn_tool_demolish.pressed.connect(_set_active_tool.bind(ActiveTool.DEMOLISH))
-	t_row.add_child(_btn_tool_demolish)
-
-	_btn_tool_connector = Button.new()
-	_btn_tool_connector.text = "Connector (C)"
-	_btn_tool_connector.toggle_mode = true
-	_btn_tool_connector.pressed.connect(_set_active_tool.bind(ActiveTool.CONNECTOR))
-	t_row.add_child(_btn_tool_connector)
-
-	var t_min_btn := Button.new()
-	t_min_btn.text = "_"
-	t_min_btn.pressed.connect(_set_tools_tray_minimized.bind(true))
-	t_row.add_child(t_min_btn)
-
-	_tool_status_label = Label.new()
-	_tool_status_label.text = "Active: BUILD (1=Straight, 2=Curve, 3=S-Curve)"
-	t_vbox.add_child(_tool_status_label)
-
-	# --- Right Tray: Snapping Options (top-right anchored) ---
-	_snap_tray_btn = Button.new()
-	_snap_tray_btn.text = "Snaps Tray"
-	_snap_tray_btn.anchor_left = 1.0
-	_snap_tray_btn.anchor_right = 1.0
-	_snap_tray_btn.offset_left = -120.0
-	_snap_tray_btn.offset_right = -12.0
-	_snap_tray_btn.offset_top = 12.0
-	_snap_tray_btn.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	_snap_tray_btn.visible = false
-	_snap_tray_btn.pressed.connect(_set_snap_tray_minimized.bind(false))
-	layer.add_child(_snap_tray_btn)
-
-	_snap_panel = PanelContainer.new()
-	_snap_panel.anchor_left = 1.0
-	_snap_panel.anchor_right = 1.0
-	_snap_panel.offset_left = -180.0
-	_snap_panel.offset_right = -12.0
-	_snap_panel.offset_top = 12.0
-	_snap_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
-	layer.add_child(_snap_panel)
-
-	var s_vbox := VBoxContainer.new()
-	_snap_panel.add_child(s_vbox)
-
-	var s_header := HBoxContainer.new()
-	s_vbox.add_child(s_header)
-	var s_title := Label.new()
-	s_title.text = "Snapping"
-	s_header.add_child(s_title)
-	var s_min_btn := Button.new()
-	s_min_btn.text = "_"
-	s_min_btn.pressed.connect(_set_snap_tray_minimized.bind(true))
-	s_header.add_child(s_min_btn)
-
-	_btn_all = Button.new()
-	_btn_all.toggle_mode = true
-	_btn_all.pressed.connect(_on_toggle_all)
-	s_vbox.add_child(_btn_all)
-
-	_btn_node = Button.new()
-	_btn_node.toggle_mode = true
-	_btn_node.pressed.connect(_on_toggle_mode.bind("node"))
-	s_vbox.add_child(_btn_node)
-
-	_btn_lane = Button.new()
-	_btn_lane.toggle_mode = true
-	_btn_lane.pressed.connect(_on_toggle_mode.bind("lane"))
-	s_vbox.add_child(_btn_lane)
-
-	_btn_seg = Button.new()
-	_btn_seg.toggle_mode = true
-	_btn_seg.pressed.connect(_on_toggle_mode.bind("seg"))
-	s_vbox.add_child(_btn_seg)
-
-	_btn_angle = Button.new()
-	_btn_angle.toggle_mode = true
-	_btn_angle.pressed.connect(_on_toggle_mode.bind("angle"))
-	s_vbox.add_child(_btn_angle)
-
-	_btn_guide = Button.new()
-	_btn_guide.toggle_mode = true
-	_btn_guide.pressed.connect(_on_toggle_mode.bind("guide"))
-	s_vbox.add_child(_btn_guide)
-
-	# --- Bottom-Left Floating Panel: Lane Connector Editor ---
-	_conn_panel = PanelContainer.new()
-	_conn_panel.anchor_top = 1.0
-	_conn_panel.anchor_bottom = 1.0
-	_conn_panel.offset_left = 12.0
-	_conn_panel.offset_top = -100.0
-	_conn_panel.offset_bottom = -12.0
-	_conn_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
-	_conn_panel.visible = false
-	layer.add_child(_conn_panel)
-
-	var c_vbox := VBoxContainer.new()
-	_conn_panel.add_child(c_vbox)
-
-	_conn_info_label = Label.new()
-	_conn_info_label.text = "Click a Junction to edit lane connections"
-	c_vbox.add_child(_conn_info_label)
-
-	var c_btn_row := HBoxContainer.new()
-	c_vbox.add_child(c_btn_row)
-
-	_btn_conn_reset = Button.new()
-	_btn_conn_reset.text = "Reset to Default"
-	_btn_conn_reset.disabled = true
-	_btn_conn_reset.pressed.connect(_on_conn_reset_pressed)
-	c_btn_row.add_child(_btn_conn_reset)
-
-	_btn_conn_undo = Button.new()
-	_btn_conn_undo.text = "Undo"
-	_btn_conn_undo.pressed.connect(_on_conn_undo_pressed)
-	c_btn_row.add_child(_btn_conn_undo)
-
-	_btn_conn_redo = Button.new()
-	_btn_conn_redo.text = "Redo"
-	_btn_conn_redo.pressed.connect(_on_conn_redo_pressed)
-	c_btn_row.add_child(_btn_conn_redo)
-
 func _set_active_tool(tool: ActiveTool) -> void:
 	_active_tool = tool
 	_draft_points.clear()
@@ -1541,89 +1326,7 @@ func _draw_junction_debug_overlay(node: JunctionNode) -> void:
 				_add_line(tip_3, tip_3 - dir_3 * 0.4 - right_3 * 0.3, acol)
 				_add_line(tip_3, tip_3 - dir_3 * 0.4 + right_3 * 0.3, acol)
 				
-				
-func _rebuild_junction_polygons() -> void:
-	_poly_mesh.clear_surfaces()
-	var tri_verts: Array[Vector3] = []
-	var tri_cols: Array[Color] = []
-
-	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
-	var is_conn_editing: bool = (_active_tool == ActiveTool.CONNECTOR and not _edit_junction_id.is_empty())
-
-	# 1. Existing graph junction asphalt fills
-	for n_item in _graph.nodes.values():
-		var node: JunctionNode = n_item
-		if has_live_preview and _preview_affected_nodes.has(node.id):
-			continue
-		var fill_col: Color = Color(0.25, 0.48, 0.78, 0.45)
-		if node.is_degenerate:
-			fill_col = Color(1.0, 0.15, 0.15, 0.55)
-		elif node.kind == JunctionNode.NodeKind.TRANSITION:
-			fill_col = Color(0.88, 0.55, 0.18, 0.42)
-
-		if is_conn_editing:
-			if node.id == _edit_junction_id:
-				fill_col = Color(0.22, 0.34, 0.52, 0.62)
-			else:
-				fill_col.a *= 0.45
-
-		var y_poly: float = 0.04
-		for poly in _get_node_polys(node):
-			if poly.size() < 3:
-				continue
-			var indices: PackedInt32Array = Geometry2D.triangulate_polygon(poly)
-			if indices.size() < 3:
-				continue
-			var idx_count: int = indices.size()
-			for i in range(0, idx_count, 3):
-				tri_verts.append(Geom2D.to_v3(poly[indices[i]], y_poly))
-				tri_verts.append(Geom2D.to_v3(poly[indices[i + 2]], y_poly))
-				tri_verts.append(Geom2D.to_v3(poly[indices[i + 1]], y_poly))
-				tri_cols.append(fill_col)
-				tri_cols.append(fill_col)
-				tri_cols.append(fill_col)
-
-	# 2. Live preview junction polygon(s)
-	if has_live_preview:
-		for pnid in _preview_affected_nodes:
-			var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
-			if pnode == null:
-				continue
-			var pfill: Color = Color(0.2, 0.92, 0.68, 0.45)
-			if pnode.is_degenerate:
-				pfill = Color(1.0, 0.18, 0.18, 0.6)
-
-			var y_prev: float = 0.045
-			for ppoly in _get_node_polys(pnode):
-				if ppoly.size() < 3:
-					continue
-				var pindices: PackedInt32Array = Geometry2D.triangulate_polygon(ppoly)
-				if pindices.size() < 3:
-					continue
-				var pcount: int = pindices.size()
-				for i in range(0, pcount, 3):
-					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i]], y_prev))
-					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 2]], y_prev))
-					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 1]], y_prev))
-					tri_cols.append(pfill)
-					tri_cols.append(pfill)
-					tri_cols.append(pfill)
-
-	# 3. Single-junction Lane Connector Editor ribbons, circles, rings & live drag preview
-	if is_conn_editing:
-		var edit_node: JunctionNode = _graph.nodes.get(_edit_junction_id)
-		if edit_node != null:
-			_append_connector_editor_tris(edit_node, tri_verts, tri_cols)
-
-	if tri_verts.is_empty():
-		return
-
-	_poly_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
-	for i in range(tri_verts.size()):
-		_poly_mesh.surface_set_color(tri_cols[i])
-		_poly_mesh.surface_add_vertex(tri_verts[i])
-	_poly_mesh.surface_end()
-	
+					
 func _refresh_live_preview() -> void:
 	if _active_tool != ActiveTool.BUILD or _draft_points.is_empty():
 		_invalidate_preview_cache()
@@ -1872,29 +1575,6 @@ func _validate_edit_junction() -> void:
 		_cancel_connector_drag()
 	_hover_lane_node.clear()
 	_hover_connector.clear()
-
-func _sync_connector_panel() -> void:
-	if _conn_panel == null:
-		return
-	_conn_panel.visible = (_active_tool == ActiveTool.CONNECTOR)
-	if not _conn_panel.visible:
-		return
-
-	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
-	if node == null:
-		_conn_info_label.text = "Click any Junction or Transition to edit lane connectors"
-		_btn_conn_reset.disabled = true
-		return
-
-	var active_cnt: int = node.active_lane_connections.size()
-	var total_cnt: int = node.all_lane_connections.size()
-	var sharp_cnt: int = 0
-	for c in node.all_lane_connections:
-		if bool(c.get("is_sharp_blocked", false)):
-			sharp_cnt += 1
-	var mode_tag: String = "CUSTOM" if node.has_manual_overrides else "DEFAULT"
-	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d)" % [node.id, mode_tag, active_cnt, total_cnt, sharp_cnt]
-	_btn_conn_reset.disabled = not node.has_manual_overrides
 
 func _on_conn_reset_pressed() -> void:
 	if _edit_junction_id.is_empty():
@@ -2540,3 +2220,458 @@ func _append_connector_editor_tris(
 				p0, p1, p2, p3,
 				0.15, 0.125, Color(0.45, 0.92, 1.0, 0.92), Color(1.0, 0.98, 0.92, 0.92), 16, true
 			)
+
+func _setup_ui_trays() -> void:
+	var layer := CanvasLayer.new()
+	layer.name = "DebugHUD"
+	add_child(layer)
+
+	# --- Left Tray: Road Types ---
+	_road_tray_btn = Button.new()
+	_road_tray_btn.text = "Roads Tray"
+	_road_tray_btn.position = Vector2(12.0, 12.0)
+	_road_tray_btn.visible = false
+	_road_tray_btn.pressed.connect(_set_road_tray_minimized.bind(false))
+	layer.add_child(_road_tray_btn)
+
+	_road_panel = PanelContainer.new()
+	_road_panel.position = Vector2(12.0, 12.0)
+	layer.add_child(_road_panel)
+
+	var r_vbox := VBoxContainer.new()
+	_road_panel.add_child(r_vbox)
+
+	var r_header := HBoxContainer.new()
+	r_vbox.add_child(r_header)
+	var r_title := Label.new()
+	r_title.text = "Road Type"
+	r_header.add_child(r_title)
+	var r_min_btn := Button.new()
+	r_min_btn.text = "_"
+	r_min_btn.pressed.connect(_set_road_tray_minimized.bind(true))
+	r_header.add_child(r_min_btn)
+
+	var presets: Array[String] = ["F", "B", "FF", "FFFFBBB", "BF", "FFBF"]
+	for pat in presets:
+		var p_btn := Button.new()
+		p_btn.text = pat
+		p_btn.pressed.connect(_on_select_pattern.bind(pat))
+		r_vbox.add_child(p_btn)
+
+	_custom_pattern_edit = LineEdit.new()
+	_custom_pattern_edit.placeholder_text = "Custom e.g. FFB"
+	_custom_pattern_edit.text = road_pattern
+	r_vbox.add_child(_custom_pattern_edit)
+
+	var apply_btn := Button.new()
+	apply_btn.text = "Apply Custom"
+	apply_btn.pressed.connect(_on_apply_custom_pattern)
+	r_vbox.add_child(apply_btn)
+
+	# --- Top-Center Tray: Edit Tools ---
+	_tools_tray_btn = Button.new()
+	_tools_tray_btn.text = "Tools Tray"
+	_tools_tray_btn.position = Vector2(160.0, 12.0)
+	_tools_tray_btn.visible = false
+	_tools_tray_btn.pressed.connect(_set_tools_tray_minimized.bind(false))
+	layer.add_child(_tools_tray_btn)
+
+	_tools_panel = PanelContainer.new()
+	_tools_panel.position = Vector2(160.0, 12.0)
+	layer.add_child(_tools_panel)
+
+	var t_vbox := VBoxContainer.new()
+	_tools_panel.add_child(t_vbox)
+
+	var t_row := HBoxContainer.new()
+	t_vbox.add_child(t_row)
+
+	var t_title := Label.new()
+	t_title.text = "Tools"
+	t_row.add_child(t_title)
+
+	_btn_tool_build = Button.new()
+	_btn_tool_build.text = "Build (B)"
+	_btn_tool_build.toggle_mode = true
+	_btn_tool_build.pressed.connect(_set_active_tool.bind(ActiveTool.BUILD))
+	t_row.add_child(_btn_tool_build)
+
+	_btn_tool_lane_drag = Button.new()
+	_btn_tool_lane_drag.text = "LaneDrag (L)"
+	_btn_tool_lane_drag.toggle_mode = true
+	_btn_tool_lane_drag.pressed.connect(_set_active_tool.bind(ActiveTool.LANE_DRAG))
+	t_row.add_child(_btn_tool_lane_drag)
+
+	_btn_tool_upgrade = Button.new()
+	_btn_tool_upgrade.text = "Upgrade (U)"
+	_btn_tool_upgrade.toggle_mode = true
+	_btn_tool_upgrade.pressed.connect(_set_active_tool.bind(ActiveTool.UPGRADE))
+	t_row.add_child(_btn_tool_upgrade)
+
+	_btn_tool_flip = Button.new()
+	_btn_tool_flip.text = "Flip (V)"
+	_btn_tool_flip.toggle_mode = true
+	_btn_tool_flip.pressed.connect(_set_active_tool.bind(ActiveTool.FLIP))
+	t_row.add_child(_btn_tool_flip)
+
+	_btn_tool_demolish = Button.new()
+	_btn_tool_demolish.text = "Demolish (X)"
+	_btn_tool_demolish.toggle_mode = true
+	_btn_tool_demolish.pressed.connect(_set_active_tool.bind(ActiveTool.DEMOLISH))
+	t_row.add_child(_btn_tool_demolish)
+
+	_btn_tool_connector = Button.new()
+	_btn_tool_connector.text = "Connector (C)"
+	_btn_tool_connector.toggle_mode = true
+	_btn_tool_connector.pressed.connect(_set_active_tool.bind(ActiveTool.CONNECTOR))
+	t_row.add_child(_btn_tool_connector)
+
+	var t_min_btn := Button.new()
+	t_min_btn.text = "_"
+	t_min_btn.pressed.connect(_set_tools_tray_minimized.bind(true))
+	t_row.add_child(t_min_btn)
+
+	_tool_status_label = Label.new()
+	_tool_status_label.text = "Active: BUILD (1=Straight, 2=Curve, 3=S-Curve)"
+	t_vbox.add_child(_tool_status_label)
+
+	# --- Right Tray: Snapping Options (top-right anchored) ---
+	_snap_tray_btn = Button.new()
+	_snap_tray_btn.text = "Snaps Tray"
+	_snap_tray_btn.anchor_left = 1.0
+	_snap_tray_btn.anchor_right = 1.0
+	_snap_tray_btn.offset_left = -120.0
+	_snap_tray_btn.offset_right = -12.0
+	_snap_tray_btn.offset_top = 12.0
+	_snap_tray_btn.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_snap_tray_btn.visible = false
+	_snap_tray_btn.pressed.connect(_set_snap_tray_minimized.bind(false))
+	layer.add_child(_snap_tray_btn)
+
+	_snap_panel = PanelContainer.new()
+	_snap_panel.anchor_left = 1.0
+	_snap_panel.anchor_right = 1.0
+	_snap_panel.offset_left = -180.0
+	_snap_panel.offset_right = -12.0
+	_snap_panel.offset_top = 12.0
+	_snap_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	layer.add_child(_snap_panel)
+
+	var s_vbox := VBoxContainer.new()
+	_snap_panel.add_child(s_vbox)
+
+	var s_header := HBoxContainer.new()
+	s_vbox.add_child(s_header)
+	var s_title := Label.new()
+	s_title.text = "Snapping"
+	s_header.add_child(s_title)
+	var s_min_btn := Button.new()
+	s_min_btn.text = "_"
+	s_min_btn.pressed.connect(_set_snap_tray_minimized.bind(true))
+	s_header.add_child(s_min_btn)
+
+	_btn_all = Button.new()
+	_btn_all.toggle_mode = true
+	_btn_all.pressed.connect(_on_toggle_all)
+	s_vbox.add_child(_btn_all)
+
+	_btn_node = Button.new()
+	_btn_node.toggle_mode = true
+	_btn_node.pressed.connect(_on_toggle_mode.bind("node"))
+	s_vbox.add_child(_btn_node)
+
+	_btn_lane = Button.new()
+	_btn_lane.toggle_mode = true
+	_btn_lane.pressed.connect(_on_toggle_mode.bind("lane"))
+	s_vbox.add_child(_btn_lane)
+
+	_btn_seg = Button.new()
+	_btn_seg.toggle_mode = true
+	_btn_seg.pressed.connect(_on_toggle_mode.bind("seg"))
+	s_vbox.add_child(_btn_seg)
+
+	_btn_angle = Button.new()
+	_btn_angle.toggle_mode = true
+	_btn_angle.pressed.connect(_on_toggle_mode.bind("angle"))
+	s_vbox.add_child(_btn_angle)
+
+	_btn_guide = Button.new()
+	_btn_guide.toggle_mode = true
+	_btn_guide.pressed.connect(_on_toggle_mode.bind("guide"))
+	s_vbox.add_child(_btn_guide)
+
+	# --- Bottom-Left Floating Panel: Lane Connector Editor ---
+	_conn_panel = PanelContainer.new()
+	_conn_panel.anchor_top = 1.0
+	_conn_panel.anchor_bottom = 1.0
+	_conn_panel.offset_left = 12.0
+	_conn_panel.offset_top = -100.0
+	_conn_panel.offset_bottom = -12.0
+	_conn_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_conn_panel.visible = false
+	layer.add_child(_conn_panel)
+
+	var c_vbox := VBoxContainer.new()
+	_conn_panel.add_child(c_vbox)
+
+	_conn_info_label = Label.new()
+	_conn_info_label.text = "Click a Junction to edit lane connections"
+	c_vbox.add_child(_conn_info_label)
+
+	var c_btn_row := HBoxContainer.new()
+	c_vbox.add_child(c_btn_row)
+
+	_btn_conn_autofill = Button.new()
+	_btn_conn_autofill.text = "Auto-Fill Gaps"
+	_btn_conn_autofill.disabled = true
+	_btn_conn_autofill.pressed.connect(_on_conn_autofill_pressed)
+	c_btn_row.add_child(_btn_conn_autofill)
+
+	_btn_conn_reset = Button.new()
+	_btn_conn_reset.text = "Reset to Default"
+	_btn_conn_reset.disabled = true
+	_btn_conn_reset.pressed.connect(_on_conn_reset_pressed)
+	c_btn_row.add_child(_btn_conn_reset)
+
+	_btn_conn_undo = Button.new()
+	_btn_conn_undo.text = "Undo"
+	_btn_conn_undo.pressed.connect(_on_conn_undo_pressed)
+	c_btn_row.add_child(_btn_conn_undo)
+
+	_btn_conn_redo = Button.new()
+	_btn_conn_redo.text = "Redo"
+	_btn_conn_redo.pressed.connect(_on_conn_redo_pressed)
+	c_btn_row.add_child(_btn_conn_redo)
+	
+func _rebuild_junction_polygons() -> void:
+	_poly_mesh.clear_surfaces()
+	var tri_verts: Array[Vector3] = []
+	var tri_cols: Array[Color] = []
+
+	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
+	var is_conn_editing: bool = (_active_tool == ActiveTool.CONNECTOR and not _edit_junction_id.is_empty())
+
+	# 1. Existing graph junction asphalt fills
+	for n_item in _graph.nodes.values():
+		var node: JunctionNode = n_item
+		if has_live_preview and _preview_affected_nodes.has(node.id):
+			continue
+		var fill_col: Color = Color(0.25, 0.48, 0.78, 0.45)
+		if node.is_degenerate:
+			fill_col = Color(1.0, 0.15, 0.15, 0.55)
+		elif node.kind == JunctionNode.NodeKind.TRANSITION:
+			fill_col = Color(0.88, 0.55, 0.18, 0.42)
+
+		if is_conn_editing:
+			if node.id == _edit_junction_id:
+				fill_col = Color(0.22, 0.34, 0.52, 0.62)
+			else:
+				fill_col.a *= 0.45
+
+		var y_poly: float = 0.04
+		for poly in _get_node_polys(node):
+			if poly.size() < 3:
+				continue
+			var indices: PackedInt32Array = Geometry2D.triangulate_polygon(poly)
+			if indices.size() < 3:
+				continue
+			var idx_count: int = indices.size()
+			for i in range(0, idx_count, 3):
+				tri_verts.append(Geom2D.to_v3(poly[indices[i]], y_poly))
+				tri_verts.append(Geom2D.to_v3(poly[indices[i + 2]], y_poly))
+				tri_verts.append(Geom2D.to_v3(poly[indices[i + 1]], y_poly))
+				tri_cols.append(fill_col)
+				tri_cols.append(fill_col)
+				tri_cols.append(fill_col)
+
+	# 2. Live preview junction polygon(s)
+	if has_live_preview:
+		for pnid in _preview_affected_nodes:
+			var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
+			if pnode == null:
+				continue
+			var pfill: Color = Color(0.2, 0.92, 0.68, 0.45)
+			if pnode.is_degenerate:
+				pfill = Color(1.0, 0.18, 0.18, 0.6)
+
+			var y_prev: float = 0.045
+			for ppoly in _get_node_polys(pnode):
+				if ppoly.size() < 3:
+					continue
+				var pindices: PackedInt32Array = Geometry2D.triangulate_polygon(ppoly)
+				if pindices.size() < 3:
+					continue
+				var pcount: int = pindices.size()
+				for i in range(0, pcount, 3):
+					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i]], y_prev))
+					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 2]], y_prev))
+					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 1]], y_prev))
+					tri_cols.append(pfill)
+					tri_cols.append(pfill)
+					tri_cols.append(pfill)
+
+	# 3. Orphan-lane warning badges on non-edited junctions (single draw call, zero overhead)
+	for n_item in _graph.nodes.values():
+		var node: JunctionNode = n_item
+		if has_live_preview and _preview_affected_nodes.has(node.id):
+			continue
+		if is_conn_editing and node.id == _edit_junction_id:
+			continue
+		if (node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION) and node.has_orphan_lanes():
+			_append_orphan_warning_badge_tris(node, tri_verts, tri_cols, is_conn_editing)
+
+	# 4. Single-junction Lane Connector Editor ribbons, circles, rings & live preview
+	if is_conn_editing:
+		var edit_node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+		if edit_node != null:
+			_append_connector_editor_tris(edit_node, tri_verts, tri_cols)
+
+	if tri_verts.is_empty():
+		return
+
+	_poly_mesh.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in range(tri_verts.size()):
+		_poly_mesh.surface_set_color(tri_cols[i])
+		_poly_mesh.surface_add_vertex(tri_verts[i])
+	_poly_mesh.surface_end()
+	
+func _sync_connector_panel() -> void:
+	if _conn_panel == null:
+		return
+	_conn_panel.visible = (_active_tool == ActiveTool.CONNECTOR)
+	if not _conn_panel.visible:
+		return
+
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node == null:
+		_conn_info_label.text = "Click any Junction or Transition to edit lane connectors"
+		_btn_conn_reset.disabled = true
+		if _btn_conn_autofill != null:
+			_btn_conn_autofill.disabled = true
+		return
+
+	var active_cnt: int = node.active_lane_connections.size()
+	var total_cnt: int = node.all_lane_connections.size()
+	var sharp_cnt: int = 0
+	for c in node.all_lane_connections:
+		if bool(c.get("is_sharp_blocked", false)):
+			sharp_cnt += 1
+	var mode_tag: String = "CUSTOM (%d)" % node.manual_overrides.size() if node.has_manual_overrides else "DEFAULT"
+	var orphan_cnt: int = node.orphan_entry_count + node.orphan_exit_count
+	var orphan_tag: String = " | ORPHAN LANES: %d" % orphan_cnt if orphan_cnt > 0 else ""
+	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d)%s" % [
+		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, orphan_tag
+	]
+	_btn_conn_reset.disabled = not node.has_manual_overrides
+	if _btn_conn_autofill != null:
+		_btn_conn_autofill.disabled = (orphan_cnt == 0 or node.all_lane_connections.is_empty())
+		
+func _on_conn_autofill_pressed() -> void:
+	if _edit_junction_id.is_empty():
+		return
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+	if node == null or not node.has_orphan_lanes():
+		return
+
+	var added_keys: Array[String] = LaneConnectorAlgo.compute_auto_fill_gap_keys(node, _graph)
+	if added_keys.is_empty():
+		print("[CONNECTOR] No valid candidates available to fill orphan gaps on ", node.id)
+		return
+
+	var def_lookup: Dictionary = {}
+	for conn in node.all_lane_connections:
+		var ckey: String = LaneConnectorAlgo.make_connection_key(
+			str(conn["from_port_id"]),
+			int(conn["from_lane"]),
+			str(conn["to_port_id"]),
+			int(conn["to_lane"])
+		)
+		def_lookup[ckey] = bool(conn.get("is_default_active", false))
+
+	_graph.push_undo_snapshot()
+	for ckey in added_keys:
+		node.set_connection_override(ckey, true, bool(def_lookup.get(ckey, false)))
+	JunctionSolver.solve_junction(node, _graph)
+	_hover_connector.clear()
+	_sync_connector_panel()
+	print("[CONNECTOR] Auto-filled ", added_keys.size(), " gap(s) on ", node.id,
+		" (remaining orphans=", node.orphan_entry_count + node.orphan_exit_count, ")")
+	_rebuild_visuals()
+
+func _append_orphan_warning_badge_tris(
+	node: JunctionNode,
+	tri_verts: Array[Vector3],
+	tri_cols: Array[Color],
+	dimmed: bool
+) -> void:
+	var center: Vector2 = Geom2D.xz(node.anchor_pos)
+	if node.boundary_poly.size() >= 3:
+		var min_x: float = node.boundary_poly[0].x
+		var max_x: float = min_x
+		var min_y: float = node.boundary_poly[0].y
+		var max_y: float = min_y
+		for i in range(1, node.boundary_poly.size()):
+			var p: Vector2 = node.boundary_poly[i]
+			if p.x < min_x:
+				min_x = p.x
+			elif p.x > max_x:
+				max_x = p.x
+			if p.y < min_y:
+				min_y = p.y
+			elif p.y > max_y:
+				max_y = p.y
+		center = Vector2((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+
+	var alpha: float = 0.45 if dimmed else 0.96
+	var col_rim := Color(0.14, 0.08, 0.06, alpha)
+	var col_bg := Color(1.0, 0.58, 0.12, alpha)
+	var col_mark := Color(0.12, 0.08, 0.05, alpha)
+
+	var r_out: float = 1.65
+	var r_in: float = 1.38
+	var y_rim: float = 0.135
+	var y_bg: float = 0.138
+	var y_mark: float = 0.141
+
+	# Outer dark triangle rim
+	var o_top: Vector3 = Geom2D.to_v3(center + Vector2(0.0, -r_out), y_rim)
+	var o_br: Vector3 = Geom2D.to_v3(center + Vector2(r_out * 0.92, r_out * 0.72), y_rim)
+	var o_bl: Vector3 = Geom2D.to_v3(center + Vector2(-r_out * 0.92, r_out * 0.72), y_rim)
+	tri_verts.append(o_top)
+	tri_verts.append(o_br)
+	tri_verts.append(o_bl)
+	tri_cols.append(col_rim)
+	tri_cols.append(col_rim)
+	tri_cols.append(col_rim)
+
+	# Inner amber warning triangle
+	var i_top: Vector3 = Geom2D.to_v3(center + Vector2(0.0, -r_in), y_bg)
+	var i_br: Vector3 = Geom2D.to_v3(center + Vector2(r_in * 0.90, r_in * 0.68), y_bg)
+	var i_bl: Vector3 = Geom2D.to_v3(center + Vector2(-r_in * 0.90, r_in * 0.68), y_bg)
+	tri_verts.append(i_top)
+	tri_verts.append(i_br)
+	tri_verts.append(i_bl)
+	tri_cols.append(col_bg)
+	tri_cols.append(col_bg)
+	tri_cols.append(col_bg)
+
+	# Exclamation bar (quad) + dot (disc)
+	var bar_tl: Vector3 = Geom2D.to_v3(center + Vector2(-0.14, -0.68), y_mark)
+	var bar_tr: Vector3 = Geom2D.to_v3(center + Vector2(0.14, -0.68), y_mark)
+	var bar_br: Vector3 = Geom2D.to_v3(center + Vector2(0.10, 0.16), y_mark)
+	var bar_bl: Vector3 = Geom2D.to_v3(center + Vector2(-0.10, 0.16), y_mark)
+	tri_verts.append(bar_tl)
+	tri_verts.append(bar_tr)
+	tri_verts.append(bar_br)
+	tri_cols.append(col_mark)
+	tri_cols.append(col_mark)
+	tri_cols.append(col_mark)
+
+	tri_verts.append(bar_tl)
+	tri_verts.append(bar_br)
+	tri_verts.append(bar_bl)
+	tri_cols.append(col_mark)
+	tri_cols.append(col_mark)
+	tri_cols.append(col_mark)
+
+	_append_disc_tris(tri_verts, tri_cols, center + Vector2(0.0, 0.48), 0.16, y_mark, col_mark, 10)

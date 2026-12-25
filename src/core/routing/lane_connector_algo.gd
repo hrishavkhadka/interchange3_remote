@@ -466,3 +466,205 @@ static func _is_better_second_point(
 	if absf(align - best_align) > ALIGN_EPS:
 		return align > best_align
 	return leg_idx < best_leg
+
+# Standalone, manual-only gap filler for orphaned Entry/Exit lanes.
+# Never alters compute_default_connections; returns connection keys to activate.
+static func compute_auto_fill_gap_keys(node: JunctionNode, graph: RoadGraph) -> Array[String]:
+	var added_keys: Array[String] = []
+	if node == null or graph == null or node.all_lane_connections.is_empty():
+		return added_keys
+
+	var entry_lanes: Array[Dictionary] = []
+	var exit_lanes: Array[Dictionary] = []
+	var entry_counts: Dictionary = {} # "pid|lane" -> int
+	var exit_counts: Dictionary = {}  # "pid|lane" -> int
+	var port_in_counts: Dictionary = {}
+	var port_out_counts: Dictionary = {}
+	var anchor_dirs: Dictionary = {}  # "pid|lane" -> Vector2
+
+	for pid in node.port_ids:
+		var port: ConnectionPort = graph.ports.get(pid)
+		if port == null:
+			continue
+		var in_cnt: int = 0
+		var out_cnt: int = 0
+		for a_item in port.lane_anchors:
+			var a_dict: Dictionary = a_item
+			var lidx: int = int(a_dict.get("lane_index", 0))
+			var lkey: String = "%s|%d" % [port.id, lidx]
+			anchor_dirs[lkey] = a_dict.get("dir", Vector2.RIGHT)
+			if bool(a_dict.get("is_incoming", false)):
+				in_cnt += 1
+				entry_counts[lkey] = 0
+				entry_lanes.append({"port_id": port.id, "lane_index": lidx, "lkey": lkey})
+			else:
+				out_cnt += 1
+				exit_counts[lkey] = 0
+				exit_lanes.append({"port_id": port.id, "lane_index": lidx, "lkey": lkey})
+		port_in_counts[port.id] = in_cnt
+		port_out_counts[port.id] = out_cnt
+
+	var active_keys: Dictionary = {}
+	var stream_active_pairs: Dictionary = {} # "from_pid|to_pid" -> Array[Vector2i]
+	for conn in node.active_lane_connections:
+		var f_pid: String = str(conn["from_port_id"])
+		var f_lane: int = int(conn["from_lane"])
+		var t_pid: String = str(conn["to_port_id"])
+		var t_lane: int = int(conn["to_lane"])
+		var ckey: String = make_connection_key(f_pid, f_lane, t_pid, t_lane)
+		active_keys[ckey] = true
+		var ekey: String = "%s|%d" % [f_pid, f_lane]
+		var xkey: String = "%s|%d" % [t_pid, t_lane]
+		entry_counts[ekey] = int(entry_counts.get(ekey, 0)) + 1
+		exit_counts[xkey] = int(exit_counts.get(xkey, 0)) + 1
+		var skey: String = make_stream_key(f_pid, t_pid)
+		if not stream_active_pairs.has(skey):
+			stream_active_pairs[skey] = []
+		var sp_arr: Array = stream_active_pairs[skey]
+		sp_arr.append(Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0))))
+
+	# Pass 1: Fill every orphaned Entry lane
+	for e_rec in entry_lanes:
+		var ekey: String = str(e_rec["lkey"])
+		if int(entry_counts.get(ekey, 0)) > 0:
+			continue
+		var picked: Dictionary = _pick_best_gap_candidate(
+			node, true, str(e_rec["port_id"]), int(e_rec["lane_index"]),
+			active_keys, entry_counts, exit_counts, stream_active_pairs,
+			port_in_counts, port_out_counts, anchor_dirs
+		)
+		if not picked.is_empty():
+			var ckey: String = str(picked["ckey"])
+			var conn: Dictionary = picked["conn"]
+			added_keys.append(ckey)
+			active_keys[ckey] = true
+			entry_counts[ekey] = int(entry_counts.get(ekey, 0)) + 1
+			var xkey: String = "%s|%d" % [str(conn["to_port_id"]), int(conn["to_lane"])]
+			exit_counts[xkey] = int(exit_counts.get(xkey, 0)) + 1
+			var skey: String = make_stream_key(str(conn["from_port_id"]), str(conn["to_port_id"]))
+			if not stream_active_pairs.has(skey):
+				stream_active_pairs[skey] = []
+			var sp_arr: Array = stream_active_pairs[skey]
+			sp_arr.append(Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0))))
+
+	# Pass 2: Fill any remaining orphaned Exit lane
+	for x_rec in exit_lanes:
+		var xkey: String = str(x_rec["lkey"])
+		if int(exit_counts.get(xkey, 0)) > 0:
+			continue
+		var picked: Dictionary = _pick_best_gap_candidate(
+			node, false, str(x_rec["port_id"]), int(x_rec["lane_index"]),
+			active_keys, entry_counts, exit_counts, stream_active_pairs,
+			port_in_counts, port_out_counts, anchor_dirs
+		)
+		if not picked.is_empty():
+			var ckey: String = str(picked["ckey"])
+			var conn: Dictionary = picked["conn"]
+			added_keys.append(ckey)
+			active_keys[ckey] = true
+			exit_counts[xkey] = int(exit_counts.get(xkey, 0)) + 1
+			var ekey: String = "%s|%d" % [str(conn["from_port_id"]), int(conn["from_lane"])]
+			entry_counts[ekey] = int(entry_counts.get(ekey, 0)) + 1
+			var skey: String = make_stream_key(str(conn["from_port_id"]), str(conn["to_port_id"]))
+			if not stream_active_pairs.has(skey):
+				stream_active_pairs[skey] = []
+			var sp_arr: Array = stream_active_pairs[skey]
+			sp_arr.append(Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0))))
+
+	return added_keys
+
+static func _pick_best_gap_candidate(
+	node: JunctionNode,
+	for_entry: bool,
+	port_id: String,
+	lane_index: int,
+	active_keys: Dictionary,
+	entry_counts: Dictionary,
+	exit_counts: Dictionary,
+	stream_active_pairs: Dictionary,
+	port_in_counts: Dictionary,
+	port_out_counts: Dictionary,
+	anchor_dirs: Dictionary
+) -> Dictionary:
+	var tier1: Array[Dictionary] = [] # Not sharp AND not explicitly disabled
+	var tier2: Array[Dictionary] = [] # Not sharp (fallback if all non-sharp were disabled)
+	var tier3: Array[Dictionary] = [] # Any remaining candidate (sharp-only fallback)
+
+	for conn in node.all_lane_connections:
+		var f_pid: String = str(conn["from_port_id"])
+		var f_lane: int = int(conn["from_lane"])
+		var t_pid: String = str(conn["to_port_id"])
+		var t_lane: int = int(conn["to_lane"])
+		if for_entry:
+			if f_pid != port_id or f_lane != lane_index:
+				continue
+		else:
+			if t_pid != port_id or t_lane != lane_index:
+				continue
+
+		var ckey: String = make_connection_key(f_pid, f_lane, t_pid, t_lane)
+		if active_keys.has(ckey):
+			continue
+
+		var is_sharp: bool = bool(conn.get("is_sharp_blocked", false))
+		var explicitly_off: bool = node.manual_overrides.has(ckey) and (not bool(node.manual_overrides[ckey]))
+		var rec: Dictionary = {"ckey": ckey, "conn": conn}
+		if not is_sharp and not explicitly_off:
+			tier1.append(rec)
+		elif not is_sharp:
+			tier2.append(rec)
+		else:
+			tier3.append(rec)
+
+	var pool: Array[Dictionary] = tier1 if not tier1.is_empty() else (tier2 if not tier2.is_empty() else tier3)
+	if pool.is_empty():
+		return {}
+
+	var best_rec: Dictionary = {}
+	var best_score: float = -INF
+	for rec in pool:
+		var conn: Dictionary = rec["conn"]
+		var f_pid: String = str(conn["from_port_id"])
+		var f_lane: int = int(conn["from_lane"])
+		var t_pid: String = str(conn["to_port_id"])
+		var t_lane: int = int(conn["to_lane"])
+		var s_idx: int = int(conn.get("src_idx", 0))
+		var d_idx: int = int(conn.get("dst_idx", 0))
+
+		var partner_key: String = ("%s|%d" % [t_pid, t_lane]) if for_entry else ("%s|%d" % [f_pid, f_lane])
+		var partner_load: int = int(exit_counts.get(partner_key, 0)) if for_entry else int(entry_counts.get(partner_key, 0))
+		var partner_is_orphan: bool = (partner_load == 0)
+
+		var crosses: bool = false
+		var skey: String = make_stream_key(f_pid, t_pid)
+		if stream_active_pairs.has(skey):
+			var sp_arr: Array = stream_active_pairs[skey]
+			for pr_item in sp_arr:
+				var pr: Vector2i = pr_item
+				if (s_idx - pr.x) * (d_idx - pr.y) < 0:
+					crosses = true
+					break
+
+		var e_dir: Vector2 = anchor_dirs.get("%s|%d" % [f_pid, f_lane], Vector2.RIGHT)
+		var x_dir: Vector2 = anchor_dirs.get("%s|%d" % [t_pid, t_lane], Vector2.RIGHT)
+		var align: float = clampf(e_dir.dot(x_dir), -1.0, 1.0)
+
+		var src_norm: float = (float(s_idx) + 0.5) / float(maxi(1, int(port_in_counts.get(f_pid, 1))))
+		var dst_norm: float = (float(d_idx) + 0.5) / float(maxi(1, int(port_out_counts.get(t_pid, 1))))
+
+		var score: float = 0.0
+		if partner_is_orphan:
+			score += 100.0
+		if crosses:
+			score -= 40.0
+		score += 12.0 * align
+		score -= 8.0 * absf(src_norm - dst_norm)
+		score -= 2.5 * float(partner_load)
+		if bool(conn.get("is_default_active", false)):
+			score += 3.0
+
+		if score > best_score:
+			best_score = score
+			best_rec = rec
+
+	return best_rec
