@@ -98,6 +98,18 @@ var _conn_info_label: Label = null
 var _btn_conn_reset: Button = null
 var _btn_conn_autofill: Button = null
 
+# Traffic Simulation & UI references (Phase 5B)
+var _traffic_sim: TrafficSimulation = TrafficSimulation.new()
+var _traffic_renderer: TrafficRenderer = null
+var _traffic_panel: PanelContainer = null
+var _btn_traffic_play: Button = null
+var _btn_traffic_speed: Button = null
+var _btn_traffic_rate: Button = null
+var _btn_traffic_debug: Button = null
+var _spin_traffic_limit: SpinBox = null
+var _traffic_status_label: Label = null
+var _traffic_hud_accum: float = 0.0
+
 func _ready() -> void:
 	_setup_lighting_and_ground()
 	_setup_camera()
@@ -120,8 +132,14 @@ func _ready() -> void:
 	_poly_mesh_instance.material_override = poly_mat
 	add_child(_poly_mesh_instance)
 
+	_traffic_renderer = TrafficRenderer.new()
+	_traffic_renderer.name = "TrafficRenderer"
+	add_child(_traffic_renderer)
+	_notify_traffic_graph_changed()
+
 	_sync_snap_buttons()
 	_sync_tool_buttons()
+	_sync_traffic_ui()
 	_log_snap_status()
 	_rebuild_visuals()
 			
@@ -428,6 +446,7 @@ func _handle_tool_left_click(hit_pos: Vector3) -> void:
 			_graph.push_undo_snapshot()
 			if RoadEditOps.upgrade_road_type(_graph, uid, road_pattern, lane_width):
 				print("[UPGRADE] ", uid, " -> pattern=", road_pattern, " | ", _graph.debug_summary())
+				_notify_traffic_graph_changed()
 
 		ActiveTool.FLIP:
 			var picked_f: Dictionary = _pick_nearest_segment(hit_pos)
@@ -442,6 +461,7 @@ func _handle_tool_left_click(hit_pos: Vector3) -> void:
 				var fseg: RoadSegment = _graph.segments.get(fid)
 				var fpat: String = fseg.road_type.pattern if (fseg != null and fseg.road_type != null) else "?"
 				print("[FLIP] ", fid, ": ", old_pat, " -> ", fpat, " | ", _graph.debug_summary())
+				_notify_traffic_graph_changed()
 
 		ActiveTool.DEMOLISH:
 			var picked_d: Dictionary = _pick_nearest_segment(hit_pos)
@@ -452,6 +472,7 @@ func _handle_tool_left_click(hit_pos: Vector3) -> void:
 			if RoadEditOps.demolish_segment(_graph, did):
 				_hover_seg_id = ""
 				print("[DEMOLISH] Removed ", did, " | ", _graph.debug_summary())
+				_notify_traffic_graph_changed()
 
 func _build_lane_block_offsets(exist_rt: RoadType, new_half_w: float) -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
@@ -924,6 +945,7 @@ func _handle_left_click(pt: Vector3) -> void:
 		print("[ATTACH] start=", str(start_attach.get("via", "?")), " end=", str(end_attach.get("via", "?")))
 		print("[GRAPH] Created ", seg.id, " (", start_id, "[", s_kind, "] -> ", end_id, "[", e_kind, "]) len=", snappedf(seg.get_length(), 0.01), "m pattern=", rt.pattern, off_tag)
 		print("[GRAPH] ", _graph.debug_summary())
+		_notify_traffic_graph_changed()
 
 	_draft_points.clear()
 	_first_point_guided = false
@@ -948,6 +970,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				if _graph.redo():
 					_validate_edit_junction()
 					_sync_connector_panel()
+					_notify_traffic_graph_changed()
 					print("[REDO] ", _graph.debug_summary())
 					_rebuild_visuals()
 			elif _dragging_connector:
@@ -971,6 +994,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			elif _graph.undo():
 				_validate_edit_junction()
 				_sync_connector_panel()
+				_notify_traffic_graph_changed()
 				print("[UNDO] ", _graph.debug_summary())
 				_rebuild_visuals()
 			return
@@ -978,6 +1002,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			if _graph.redo():
 				_validate_edit_junction()
 				_sync_connector_panel()
+				_notify_traffic_graph_changed()
 				print("[REDO] ", _graph.debug_summary())
 				_rebuild_visuals()
 			return
@@ -1038,6 +1063,9 @@ func _unhandled_input(event: InputEvent) -> void:
 					print("[GRAPH] ", _graph.debug_summary())
 				KEY_TAB:
 					_log_snap_status()
+				KEY_SPACE:
+					_on_traffic_play_toggled()
+					return
 
 	if event is InputEventMouseMotion:
 		var m_event: InputEventMouseMotion = event
@@ -1128,6 +1156,7 @@ func _unhandled_input(event: InputEvent) -> void:
 					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
 						" actual_delta=", int(res.get("actual_delta", 0)),
 						" pattern=", new_pat, " | ", _graph.debug_summary())
+					_notify_traffic_graph_changed()
 				else:
 					print("[LANE DRAG] No lane change (delta=0)")
 				_dragging_edge = false
@@ -1581,13 +1610,9 @@ func _on_conn_reset_pressed() -> void:
 	JunctionSolver.solve_junction(node, _graph)
 	_hover_connector.clear()
 	_sync_connector_panel()
+	_notify_traffic_graph_changed()
 	print("[CONNECTOR] Reset ", node.id, " to default (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
 	_rebuild_visuals()
-	if _graph.redo():
-		_validate_edit_junction()
-		_sync_connector_panel()
-		print("[REDO] ", _graph.debug_summary())
-		_rebuild_visuals()
 
 func _find_editable_junction_at(world_pos: Vector3) -> String:
 	var jid: String = _find_junction_containing_point(_graph, world_pos)
@@ -1855,6 +1880,7 @@ func _toggle_junction_connection(
 	JunctionSolver.solve_junction(node, _graph)
 	_hover_connector.clear()
 	_sync_connector_panel()
+	_notify_traffic_graph_changed()
 	print("[CONNECTOR] ", node.id, " ", from_port_id, ":L", from_lane, " -> ", to_port_id, ":L", to_lane,
 		" => ", ("ACTIVE" if now_active else "INACTIVE"),
 		" (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
@@ -2472,6 +2498,71 @@ func _setup_ui_trays() -> void:
 	_btn_conn_reset.pressed.connect(_on_conn_reset_pressed)
 	c_btn_row.add_child(_btn_conn_reset)
 	
+	# --- Bottom-Right Panel: Traffic Simulation Controls (Phase 5B) ---
+	_traffic_panel = PanelContainer.new()
+	_traffic_panel.anchor_left = 1.0
+	_traffic_panel.anchor_right = 1.0
+	_traffic_panel.anchor_top = 1.0
+	_traffic_panel.anchor_bottom = 1.0
+	_traffic_panel.offset_left = -490.0
+	_traffic_panel.offset_right = -12.0
+	_traffic_panel.offset_top = -92.0
+	_traffic_panel.offset_bottom = -12.0
+	_traffic_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_traffic_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	layer.add_child(_traffic_panel)
+
+	var tr_vbox := VBoxContainer.new()
+	_traffic_panel.add_child(tr_vbox)
+
+	_traffic_status_label = Label.new()
+	_traffic_status_label.text = "Cars: 0 | Cleared: 0 | LC: 0 | Routes: 0"
+	tr_vbox.add_child(_traffic_status_label)
+
+	var tr_row := HBoxContainer.new()
+	tr_vbox.add_child(tr_row)
+
+	_btn_traffic_play = Button.new()
+	_btn_traffic_play.toggle_mode = true
+	_btn_traffic_play.text = "Play (Space)"
+	_btn_traffic_play.pressed.connect(_on_traffic_play_toggled)
+	tr_row.add_child(_btn_traffic_play)
+
+	_btn_traffic_speed = Button.new()
+	_btn_traffic_speed.text = "Speed: 1x"
+	_btn_traffic_speed.pressed.connect(_on_traffic_cycle_speed)
+	tr_row.add_child(_btn_traffic_speed)
+
+	_btn_traffic_rate = Button.new()
+	_btn_traffic_rate.text = "Spawn: 2.0/s"
+	_btn_traffic_rate.pressed.connect(_on_traffic_cycle_rate)
+	tr_row.add_child(_btn_traffic_rate)
+
+	_btn_traffic_debug = Button.new()
+	_btn_traffic_debug.toggle_mode = true
+	_btn_traffic_debug.text = "Debug: OFF"
+	_btn_traffic_debug.pressed.connect(_on_traffic_debug_toggled)
+	tr_row.add_child(_btn_traffic_debug)
+
+	var lbl_limit := Label.new()
+	lbl_limit.text = "Limit:"
+	tr_row.add_child(lbl_limit)
+
+	_spin_traffic_limit = SpinBox.new()
+	_spin_traffic_limit.min_value = 0.0
+	_spin_traffic_limit.max_value = 2000.0
+	_spin_traffic_limit.step = 10.0
+	_spin_traffic_limit.value = float(_traffic_sim.spawner.max_total_spawns)
+	_spin_traffic_limit.tooltip_text = "Total vehicles to spawn (0 = unlimited)"
+	_spin_traffic_limit.custom_minimum_size = Vector2(74.0, 0.0)
+	_spin_traffic_limit.value_changed.connect(_on_traffic_limit_changed)
+	tr_row.add_child(_spin_traffic_limit)
+	
+	var btn_traffic_clear := Button.new()
+	btn_traffic_clear.text = "Clear"
+	btn_traffic_clear.pressed.connect(_on_traffic_clear_pressed)
+	tr_row.add_child(btn_traffic_clear)
+	
 func _rebuild_junction_polygons() -> void:
 	_poly_mesh.clear_surfaces()
 	var tri_verts: Array[Vector3] = []
@@ -2632,6 +2723,7 @@ func _on_conn_autofill_pressed() -> void:
 	JunctionSolver.solve_junction(node, _graph)
 	_hover_connector.clear()
 	_sync_connector_panel()
+	_notify_traffic_graph_changed()
 	print("[CONNECTOR] Auto-filled ", added_keys.size(), " gap(s) on ", node.id,
 		" (remaining orphans=", node.orphan_entry_count + node.orphan_exit_count, ")")
 	_rebuild_visuals()
@@ -2740,3 +2832,89 @@ func _append_diamond_tris(
 	tri_cols.append(col)
 	tri_cols.append(col)
 	tri_cols.append(col)
+
+# --- Phase 5B: Traffic Simulation Loop, Live-Edit Sync & HUD ---
+
+func _physics_process(delta: float) -> void:
+	if _traffic_sim.running:
+		_traffic_sim.step(delta)
+		if _traffic_renderer != null:
+			_traffic_renderer.sync_from_sim(_traffic_sim)
+		_traffic_hud_accum += delta
+		if _traffic_hud_accum >= 0.2:
+			_traffic_hud_accum = 0.0
+			_sync_traffic_ui()
+
+func _notify_traffic_graph_changed() -> void:
+	_traffic_sim.rebuild_from_graph(_graph)
+	if _traffic_renderer != null:
+		_traffic_renderer.sync_from_sim(_traffic_sim)
+	_sync_traffic_ui()
+
+func _on_traffic_play_toggled() -> void:
+	_traffic_sim.running = not _traffic_sim.running
+	print("[TRAFFIC] ", "RUNNING" if _traffic_sim.running else "PAUSED", " | ", _traffic_sim.debug_summary())
+	_sync_traffic_ui()
+
+func _on_traffic_cycle_speed() -> void:
+	if _traffic_sim.speed_multiplier < 1.5:
+		_traffic_sim.speed_multiplier = 2.0
+	elif _traffic_sim.speed_multiplier < 3.0:
+		_traffic_sim.speed_multiplier = 4.0
+	else:
+		_traffic_sim.speed_multiplier = 1.0
+	print("[TRAFFIC] Speed=%.1fx" % _traffic_sim.speed_multiplier)
+	_sync_traffic_ui()
+
+func _on_traffic_cycle_rate() -> void:
+	var r: float = _traffic_sim.spawner.spawn_rate_per_sec
+	if r < 1.5:
+		_traffic_sim.spawner.spawn_rate_per_sec = 2.5
+	elif r < 4.0:
+		_traffic_sim.spawner.spawn_rate_per_sec = 6.0
+	elif r < 9.0:
+		_traffic_sim.spawner.spawn_rate_per_sec = 12.0
+	else:
+		_traffic_sim.spawner.spawn_rate_per_sec = 1.0
+	print("[TRAFFIC] SpawnRate=%.1f/s" % _traffic_sim.spawner.spawn_rate_per_sec)
+	_sync_traffic_ui()
+
+func _on_traffic_clear_pressed() -> void:
+	_traffic_sim.clear_vehicles()
+	if _traffic_renderer != null:
+		_traffic_renderer.sync_from_sim(_traffic_sim)
+	print("[TRAFFIC] Cleared all vehicles")
+	_sync_traffic_ui()
+
+func _on_traffic_debug_toggled() -> void:
+	if _traffic_renderer == null:
+		return
+	_traffic_renderer.show_debug_overlay = not _traffic_renderer.show_debug_overlay
+	_traffic_renderer.sync_from_sim(_traffic_sim)
+	print("[TRAFFIC] DebugOverlay=", _traffic_renderer.show_debug_overlay)
+	_sync_traffic_ui()
+
+func _on_traffic_limit_changed(val: float) -> void:
+	_traffic_sim.spawner.max_total_spawns = int(roundf(val))
+	print("[TRAFFIC] SpawnLimit=", _traffic_sim.spawner.max_total_spawns)
+	_sync_traffic_ui()
+
+func _sync_traffic_ui() -> void:
+	if _btn_traffic_play == null:
+		return
+	_btn_traffic_play.set_pressed_no_signal(_traffic_sim.running)
+	_btn_traffic_play.text = "Pause (Space)" if _traffic_sim.running else "Play (Space)"
+	_btn_traffic_speed.text = "Speed: %.0fx" % _traffic_sim.speed_multiplier
+	_btn_traffic_rate.text = "Spawn: %.1f/s" % _traffic_sim.spawner.spawn_rate_per_sec
+	var dbg_on: bool = (_traffic_renderer != null and _traffic_renderer.show_debug_overlay)
+	_btn_traffic_debug.set_pressed_no_signal(dbg_on)
+	_btn_traffic_debug.text = "Debug: %s" % ("ON" if dbg_on else "OFF")
+	var lim: int = _traffic_sim.spawner.max_total_spawns
+	var lim_str: String = ("%d/%d" % [_traffic_sim.total_spawned, lim]) if lim > 0 else ("%d/inf" % _traffic_sim.total_spawned)
+	_traffic_status_label.text = "Cars: %d | Spawned: %s | Cleared: %d | LC: %d | Routes: %d" % [
+		_traffic_sim.vehicles.size(),
+		lim_str,
+		_traffic_sim.total_cleared,
+		_traffic_sim.total_lane_changes,
+		_traffic_sim.spawner.valid_od_pairs.size()
+	]
