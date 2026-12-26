@@ -34,53 +34,89 @@
 - Tracks `segment_id`, `node_id`, `is_start`, `offset_mode`, `align_ref`, `local_offset_xz`, `world_pos`, `out_dir`, `right_dir`, `cutback_dist`, `t_cut`, and `lane_anchors` (`{lane_index, pos, dir, is_incoming, width}`).
 
 ### `junctions/junction_node.gd` (`class_name JunctionNode`)
-- **Persistent Graph Fields:** `id`, `anchor_pos`, `port_ids`, `has_manual_overrides: bool`, `manual_overrides: Dictionary` (`conn_key -> bool`). Serialized via `to_dict()` / `from_dict()`.
+- **Persistent Graph Fields:** `id`, `anchor_pos`, `port_ids`, `has_manual_overrides: bool`, `manual_overrides: Dictionary` (`conn_key -> bool`). Serialized via `to_dict()` / `from_dict()`. *(Phase 6 will add persistent junction control/signal configuration fields here, defaulting to `UNSIGNALIZED`.)*
 - **Computed Geometry & Routing Fields:** `kind` (`ORPHAN`, `ENDPOINT`, `CONTINUATION`, `TRANSITION`, `JUNCTION`), `boundary_poly`, `boundary_polys`, `corner_records`, `is_degenerate`, `all_lane_connections`, `default_lane_connections`, `active_lane_connections`, `orphan_entry_count`, `orphan_exit_count`.
 - **Computed Conflict & Reservation Fields:**
   - `lane_conflicts: Array[Dictionary]`: Canonical unique conflict records with stable integer `id`.
   - `connector_conflicts: Dictionary`: `conn_key -> Array[Dictionary]` pre-sorted by `my_s_enter` (exact encounter order along the connector).
   - `connector_lengths: Dictionary`: `conn_key -> float` (meters).
-- **Helper Methods:**
-  - `has_orphan_lanes() -> bool`
-  - `get_connector_conflicts(conn_key, blocking_only = true) -> Array[Dictionary]`
-  - `get_first_blocked_conflict(conn_key, reserved_conns: Dictionary) -> Dictionary` (supports `{conn_key: bool}`, `{conn_key: int}`, or `{conn_key: Array}` reservation maps)
-  - `count_conflicts_by_type() -> Dictionary` (`{crossing, merge, diverge, total}`)
-  - `set_connection_override(conn_key, want_active, is_default_active)`
-  - `toggle_manual_lane_connection(from_port_id, from_lane, to_port_id, to_lane) -> bool`
-  - `reset_to_default_connections()`
+- **Helper Methods:** `has_orphan_lanes()`, `get_connector_conflicts(conn_key, blocking_only = true)`, `get_first_blocked_conflict(conn_key, reserved_conns)`, `count_conflicts_by_type()`, `set_connection_override()`, `toggle_manual_lane_connection()`, `reset_to_default_connections()`.
 
 ### `junctions/junction_solver.gd` (`class_name JunctionSolver`)
 - `MAX_COMPATIBLE_TURN_DEG = 150.0`, `MAX_CUTBACK_METERS = 44.0`, `MIN_REMAINING_SEGMENT_BODY = 3.0`.
-- `solve_junction(node, graph)` pipeline:
-  1. World-space localized degree-2 check (`_ports_match_seamlessly_in_world`) -> `CONTINUATION` vs. `TRANSITION`.
-  2. Perimeter-aware CW sort, anchor-projected baselines, continuous opposing-taper blending, inner-curb acute gore clearance, and angle-capped curb/lane setbacks.
-  3. Up to 20 rebalancing passes: `_enforce_forward_facing_corners`, `_enforce_lane_turn_clearance` (physically grounded `min_arc_arm = clamp(5.0 * tan(theta/2), 2.2, 7.5)` + arm-balance ratio `0.24..0.46` across `22°..150°`), `_align_parallel_sibling_mouths`, and `_do_mouths_or_ribbons_collide`.
-  4. `_build_all_lane_connections()`: Generates complete cross-port curve pool via `_build_stream_beziers_2d()` (Mode 1 straight/shift `<= 16°`, Mode 2 hairpin `> 150°`, Mode 3 short-arm circular-arc Bezier `h0 = u - (1 - k_arc) * min(u, v)` preserving concentricity and eliminating $u/v^2$ exit whip, Mode 4 positive floor-bounded chord fallback), followed by `_untangle_shared_endpoint_curves()` (cross-stream diverge/merge interior-crossing removal with `>= 0.42` handle floor and stream-uniform scaling).
-  5. `_resolve_lane_connection_states()` (**skipped when `graph.is_preview_graph == true`**): Invokes `LaneConnectorAlgo.compute_default_connections()`, applies & prunes `node.manual_overrides`, populates `default_lane_connections` / `active_lane_connections`, counts orphans, and calls `ConflictDetector.analyze_junction(node)`.
-  6. `_build_lane_envelope_polygons()`: Builds fixed asphalt patch from `all_lane_connections` using `0.35m` straight mouth tails + `JOIN_ROUND` (`+0.015m` margin), hierarchical binary-tree Clipper2 union, `_clip_polygons_to_mouths()` flush cutter boxes, and `_simplify_collinear_polygon()`, with curb-fillet and convex-hull fallbacks.
+- `solve_junction(node, graph)` pipeline: world-space degree-2 check -> CW perimeter sort & cutbacks -> up to 20 rebalancing passes (`min_arc_arm`, arm-balance, sibling mouth alignment, collision avoidance) -> `_build_all_lane_connections()` (4-regime short-arm circular-arc Beziers + `_untangle_shared_endpoint_curves()`) -> `_resolve_lane_connection_states()` (skipped when `graph.is_preview_graph == true`) -> `_build_lane_envelope_polygons()` (fixed pool `JOIN_ROUND` + flush mouth clipping).
 
 ### `routing/lane_connector_algo.gd` (`class_name LaneConnectorAlgo`)
 - `make_connection_key(from_port_id, from_lane, to_port_id, to_lane) -> String` (`"portA|laneA|portB|laneB"`).
 - `make_stream_key(from_port_id, to_port_id) -> String`.
-- `get_sorted_port_lanes(port, mouth, want_incoming) -> Array[Dictionary]` (strictly left-to-right from driver perspective).
-- `compute_default_connections(leg_entries, mouth_data) -> Dictionary`: Custom default lane-assignment algorithm returning `{"active_keys": Dictionary, "sharp_blocked_streams": Dictionary}`.
+- `get_sorted_port_lanes(port, mouth, want_incoming) -> Array[Dictionary]` (left-to-right from driver perspective).
+- `compute_default_connections(leg_entries, mouth_data) -> Dictionary`.
 
 ### `routing/conflict_detector.gd` (`class_name ConflictDetector`)
 - `enum ConflictType { CROSSING, MERGE, DIVERGE }`
 - `enum PriorityRole { YIELD = -1, EQUAL = 0, PRIORITY = 1 }` (`PRIORITY_TURN_DIFF_DEG = 25.0`)
-- `analyze_junction(node: JunctionNode) -> Dictionary`: Samples active curves (`CURVE_SAMPLES = 16`), detects `DIVERGE` (`same_origin`, `blocks_reservation = false`), `MERGE` (`same_dest`, `blocks_reservation = true`, polyline proximity entry window), and `CROSSING` (AABB-culled segment intersection with deduplication & angle-scaled clearance zone `[s_enter, s_exit]`, `blocks_reservation = true`). Returns `{conflicts, by_connector, connector_lengths}`.
-- `detect_junction_conflicts(node) -> Array[Dictionary]`, `type_label()`, `priority_label()`.
+- `analyze_junction(node: JunctionNode) -> Dictionary`: Detects `DIVERGE` (`blocks_reservation = false`), `MERGE` (`blocks_reservation = true`), and `CROSSING` (`blocks_reservation = true`, angle-scaled `[s_enter, s_exit]`). Returns `{conflicts, by_connector, connector_lengths}`.
+
+---
+
+### `traffic/` (`src/core/traffic/` — Implemented in Phase 5)
+
+#### `traffic/traffic_config.gd` (`class_name TrafficConfig`)
+- Centralized tuning resource/object: `max_vehicles`, `vehicle_length`, `vehicle_width`, `max_speed`, `comfort_decel`, `max_decel`, `min_bumper_gap`, `follow_lookahead_steps`, `spawn_clear_distance`, `enable_lane_changes`, `lc_min_merge_length`, `lc_merge_time`, `lc_front_gap_time`, `lc_front_gap_min`, `lc_rear_gap_time`, `lc_rear_gap_min`, `lc_avoid_return_time`, `stuck_speed_threshold`.
+
+#### `traffic/lane_track.gd` (`class_name LaneTrack`)
+- `enum TrackKind { SEGMENT_LANE, JUNCTION_CONNECTOR }`
+- Uniform 1D arc-length track representation for both segment lanes and junction connectors: `id`, `kind`, `segment_id`, `lane_index`, `conn_key`, `length`, `lane_change_neighbor_ids`.
+- Geometry queries: `sample_pos(s)`, `sample_dir(s)`, `sample_speed_limit(s)`, `project_point_xz(world_pos)`.
+
+#### `traffic/route_graph.gd` (`class_name RouteGraph`) & `traffic/route_pathfinder.gd` (`class_name RoutePathfinder`)
+- `RouteGraph`: Compiles `RoadGraph` into indexed `LaneTrack`s (`tracks`, `node_departing_tracks`, `connector_by_key`, `segment_tracks`), bridging `CONTINUATION` nodes in world space and wiring `JUNCTION_CONNECTOR` transitions. Exposes `rebuild(graph, config)`, `get_track(tid)`, `can_reach_node(tid, dst_node_id, enable_lane_changes)`, `debug_summary()`.
+- `RoutePathfinder`: Static lane-level A* search `find_route(route_graph, start_tid, dst_node_id, config, enable_lane_changes) -> Dictionary` returning `{ok, track_ids, cost_sec}`.
+
+#### `traffic/vehicle_agent.gd` (`class_name VehicleAgent`)
+- `enum DriveState` (includes `LANE_CHANGING`, `IN_JUNCTION`, `STUCK`, plus normal cruising/following/yielding states).
+- Core state: `id`, `color_seed`, `length`, `width`, `target_node_id`, `route_track_ids`, `step_idx`, `s`, `speed`, `accel`, `world_pos`, `world_dir`, `state`.
+- Smooth lane-change state: `is_changing_lanes`, `lc_is_mandatory`, `lc_force_crawl`, `lc_from_track_id`, `lc_from_start_s`, `lc_target_track_id`, `lc_target_start_s`, `lc_target_end_s`, `lc_dist`, `lc_length`, `lc_points`, `lc_cum_dists`, `lc_cooldown` (`0.25s` onward chaining), `avoid_track_id`, `avoid_timer` (`config.lc_avoid_return_time` return block).
+- Junction & deadlock state: `reserved_node_id`, `reserved_conn_key`, `is_committed_to_junction`, `held_conflict_ids`, `arrival_ticket`, `junction_wait_time`, `stuck_timer`, `deadlock_recoveries`.
+- Key methods: `current_track_id()`, `next_track_id()`, `is_next_step_same_segment(route_graph)`, `lc_progress()`, `lc_projected_target_s()`, `begin_smooth_lane_change(...)`, `finish_lane_change()`, `sync_world_pose(route_graph)`.
+
+#### `traffic/vehicle_driver.gd` (`class_name VehicleDriver`)
+- Independent per-vehicle longitudinal controller:
+  - `compute_drive_command(v, track_limit, has_leader, leader_gap, leader_speed, stop_dist, junction_speed_cap, config) -> Dictionary` (`{accel, state}`).
+  - `should_attempt_overtake(v, has_leader, leader_gap, leader_speed, track_limit, config) -> bool`.
+
+#### `traffic/traffic_spawner.gd` (`class_name TrafficSpawner`)
+- Manages valid origin-destination pairs (`valid_od_pairs`) across dead-end/source nodes and triggers periodic spawns via `refresh_valid_pairs(route_graph, enable_lane_changes)`, `step(dt, sim)`, `reset()`.
+
+#### `traffic/junction_reservation_manager.gd` (`class_name JunctionReservationManager`)
+- Constants: `FAIRNESS_WAIT_SEC = 8.0` (tuned from `3.0`), `PRIORITY_ETA_WINDOW = 2.2`, `REAR_CLEAR_MARGIN = 0.35`, `MAX_PLATOON_SIZE = 7` (tuned from `4`).
+- Graph caches: `_nodes`, `_conn_to_node`, `_conn_conflicts`, `_conn_siblings`, `_conflict_points`.
+- Runtime state: `_conflict_holders[node_id][conflict_id] -> Array[{vid, conn_key}]`, `_waiting_by_node[node_id]`, `_committed_by_conn[conn_key] -> Array[vid]`, `_next_arrival_ticket`, `total_reservations_granted`.
+- Public API:
+  - `rebuild(graph)`, `clear_all()`, `get_node_id_for_connector(conn_key)`, `get_sibling_connectors(conn_key)`
+  - `begin_tick_approaches()`, `register_approach(v, conn_key, dist_to_entry, eta, d_commit)`
+  - `query_soft_lookahead(v, conn_key) -> Dictionary` (`{blocked, yield_priority}`)
+  - `try_claim_reservation(v, conn_key, dist_to_entry, config) -> bool`
+  - `release_cleared_conflicts(v, cur_s)` (early per-conflict rear-bumper release)
+  - `release_vehicle(v)`
+  - Debug/test helpers: `get_active_reservation_count()`, `get_reserved_conn_keys()`, `get_reserved_conflict_points()`, `has_conflicting_double_lock()`.
+- Platooning helpers: `_can_join_active_stream()`, `_is_conflict_held_by_same()`, `_is_conflict_held_by_other()`, `_has_starved_conflicting_waiter()`.
+
+#### `traffic/traffic_simulation.gd` (`class_name TrafficSimulation`)
+- Pure `RefCounted` simulation coordinator (`vehicles`, `running`, `speed_multiplier`, counters `total_spawned`, `total_cleared`, `total_lane_changes`, `total_rerouted_on_edit`, `total_alt_exit_switches`, `total_deadlock_recoveries`).
+- Tuning fields: `early_lc_seek_dist = 65.0`, `early_lc_seek_speed_ratio = 0.65`, `max_spawn_lane_change_offset = 0`, `mandatory_min_smooth_len = 6.5`, `mandatory_reserve_base = 10.0`, `mandatory_reserve_per_extra = 8.0`, `stuck_display_sec = 7.0`, `deadlock_first_wait_sec = 10.0`, `deadlock_repeat_wait_sec = 3.5`, `deadlock_mid_merge_wait_sec = 5.5`, `deadlock_crawl_speed = 2.6`.
+- Performance caches: dense `_track_occ`, `_active_mergers`, `_committed_exit_len`, and per-rebuild `_od_spawn_cache`.
+- Lifecycle & stepping: `rebuild_from_graph(graph)` (non-destructive vehicle preservation & live rerouting), `clear_vehicles()`, `step(dt)` (sub-stepped at `max_substep = 0.05s`), `try_spawn_between(src_node_id, dst_node_id)`, `debug_summary()`.
+- Lane changing: `_try_mandatory_lane_change()`, `_try_overtake_lane_change()` (lazy A*, eligible-lane-only, polite), `_is_swept_corridor_safe()`, `_is_overtake_polite_and_safe()`, `_check_zipper_merge_override()`, `_compute_early_lc_speed_cap()`, `_compute_mandatory_deadline()`, `_has_conflicting_active_merge()`.
+- Junction & deadlock: `_prepare_junction_approaches()`, `_can_participate_in_junction_claim()` (supports mixed-destination queue follow-through), `_evaluate_junction_reservation()`, `_is_connector_exit_clear()`, `_try_switch_to_open_exit_connector()`, `_try_deadlock_recovery()` (5 targeted queue-head cases).
 
 ## Implemented Engine Modules (`src/engine/`)
 - `debug/orbit_camera.gd` (`class_name OrbitCamera`): Modifier-safe orbit camera.
 - `debug/debug_sandbox.gd` & `debug/road_placement_test.gd`: Phase 0–1 visualizers.
-- `debug/snap_placement_sandbox.gd`: Primary interactive testbed featuring:
-  - Tools: `BUILD` (`B`), `LANE_DRAG` (`L`), `UPGRADE` (`U`), `FLIP` (`V`), `DEMOLISH` (`X`), `CONNECTOR` (`C`).
-  - Synced snap toggles (`_on_toggle_all`, `_on_toggle_mode`, `_sync_snap_buttons`).
-  - Single-junction Lane Connector Editor (`_append_connector_editor_tris`, `_sync_connector_panel`): Entry solid cyan circles, Exit hollow amber rings, red orphan dots, orphan warning badges on non-edited junctions, click-to-connect & direct ribbon toggle, Reset/Autofill buttons, `CROSSING`/`MERGE` conflict diamonds, and live **magenta** reservation-block preview on active-connector hover.
-  - Live `_preview_graph` (`as_preview = true`) with mid-segment split previews and global Undo/Redo.
+- `debug/snap_placement_sandbox.gd`: Primary interactive testbed integrating all build/edit/connector tools, live `_preview_graph`, global Undo/Redo, plus Phase 5 Traffic Simulation controls (Play/Pause, Reset, speed multiplier) and traffic/reservation visual overlays.
+- `traffic/`: Vehicle mesh rendering and live state/reservation debug visualization.
 
-## Planned Next Modules (Phase 5+)
-- `src/core/traffic/` **(Phase 5)**: Lane-level routing graph (bridging segments, `CONTINUATION` nodes, and junction `active_lane_connections`), A* lane pathfinder, Two-Stage Dynamic Lookahead junction reservation manager, 1D arc-length vehicle controller (IDM + curve speed limits), spawners, and sinks.
-- `src/engine/traffic/` **(Phase 5)**: `MultiMeshInstance3D` vehicle renderer & traffic debug overlays (reservations, braking distances, vehicle states).
-- `src/core/levels/` & `src/engine/` **(Phase 6+)**: 3D road/junction mesh extrusion, traffic signals/phases, Move-It node editing, level schema/scoring, and vertical elevation/bridges.
+## Planned Next Modules (Phase 6+)
+- `src/core/traffic/` **(Phase 6 — Active Next Target)**: `TrafficSignalController` (runtime phase clocks, `GREEN`/`YELLOW`/`RED` + All-Red state lookup by `conn_key`), persistent junction control config on `JunctionNode` (`UNSIGNALIZED`, `PRIORITY_SIGNS`, `TRAFFIC_LIGHT`), and signal-aware updates to `JunctionReservationManager` & `TrafficSimulation`.
+- `src/engine/` **(Phase 6)**: Interactive Junction Control / Signal Editor UI and 3D stop-line / signal-head visualizers in `snap_placement_sandbox.gd`.
+- `src/core/levels/` & `src/engine/` **(Phase 7+)**: Fixed-quota puzzle spawners with directional demand splits, level timer/win-fail evaluator, save/load level JSON, 3D road/junction mesh extrusion, Move-It node editing, vehicle variety/blinkers, and vertical elevation/bridges.

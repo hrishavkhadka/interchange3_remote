@@ -5,7 +5,7 @@
 - Built-in **Level Editor** used both for authoring puzzle levels and reproducing edge cases during development/debugging.
 
 ## 2. Coordinate & Engineering Rules
-- **Phase 1–5 (2D-First):** Ground plane is `Y = 0.0` (debug visuals at `Y = 0.01–0.13`), horizontal plane is `(X, Z)`. Vertical elevation (`Y`, grades, bridges) and 3D extruded meshes are deferred until flat topology, offset junctions, lane routing, and traffic simulation work cleanly.
+- **Phase 1–6 (2D-First):** Ground plane is `Y = 0.0` (debug visuals at `Y = 0.01–0.13`), horizontal plane is `(X, Z)`. Vertical elevation (`Y`, grades, bridges) and 3D extruded meshes remain deferred until flat topology, offset junctions, lane routing, traffic simulation, and junction signal controls work cleanly.
 - **Godot 4.8 Strict GDScript Typing:** Always write explicit types (`var x: float = ...`, `var hit: Dictionary = ...`) rather than untyped `:=` on function calls, dictionary `.get()`, or math builtins like `round()`/`clamp()`.
 - **Core / Engine Split:** `src/core/` contains pure `RefCounted` math, graph, snapping, junction, routing, traffic, and level logic. `src/engine/` contains Godot `Node3D` scenes, camera, HUD trays, input tools, 3D mesh builders, and debug renderers.
 
@@ -22,20 +22,27 @@
    - Custom default lane-connector assignment (`LaneConnectorAlgo`) with sharp-turn blocking (`-2`) and orphan-lane detection/autofill.
    - Stateless diff persistence (`manual_overrides: Dictionary`) so manual edits survive unrelated road changes, Undo/Redo, and auto-prune invalid or default-matching entries.
    - Interactive single-junction Lane Connector Editor (`CONNECTOR` / `C` tool) with click-to-connect Entry/Exit nodes, direct ribbon toggling, hover isolation, Reset/Autofill controls, and live conflict/reservation-block inspection.
-   - Precomputed `ConflictDetector` tables storing canonical `CROSSING`/`MERGE`/`DIVERGE` records and per-connector distance-sorted reservation lookup lists ready for Phase 5 traffic agents.
-6. **Editing & Manipulation Tools:** Edge lane-dragging (`LANE_DRAG`, opposite-edge locked), Upgrade/Downgrade (`UPGRADE`), Reverse/Flip (`FLIP`), Bulldoze (`DEMOLISH`), Connector Editor (`CONNECTOR`), live ghost junction + split preview (`is_preview_graph` fast path), and Snapshot Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`). Move-It remains for Phase 6+.
-7. **Custom Human Algorithms:**
+   - Precomputed `ConflictDetector` tables storing canonical `CROSSING`/`MERGE`/`DIVERGE` records and per-connector distance-sorted reservation lookup lists consumed directly by Phase 5 traffic agents.
+6. **1D Arc-Length Traffic Simulation & Junction Reservations (Phase 5 Complete):**
+   - Pure `RefCounted` simulation (`TrafficSimulation`) completely decoupled from `RoadGraph.to_snapshot()` and scene nodes, sustaining 120–200+ simultaneous vehicles well under the `16.6ms` frame budget via dense per-track occupancy arrays and per-tick/per-rebuild caches.
+   - Lane-level `RouteGraph` + `RoutePathfinder` (A* across segments, world-space bridged `CONTINUATION` nodes, and `JUNCTION_CONNECTOR` arcs).
+   - Direct-lane round-robin spawning (`max_spawn_lane_change_offset = 0`, clean deferral when entrances are full), non-destructive live road-edit recovery (`rebuild_from_graph()`), curvature-aware car-following (`VehicleDriver`), cubic-Bezier smooth lane changing with rigorous swept-corridor entry checks, full-duration (`85%`) dual-lane occupancy, asymmetric cooldowns, eligible-lane-only polite overtaking, and midpoint-cleared zipper merges.
+   - Two-Stage Dynamic Lookahead Junction Reservations (`JunctionReservationManager`) with per-conflict-point locks, early rear-bumper release, active-stream platooning, mixed-destination queue follow-through, exit-lane spillback checks with open sibling exit switching, and progressive queue-head-only anti-deadlock recovery.
+7. **Traffic Signals & Junction Controls (Active Phase 6 Target):**
+   - Per-junction control modes (`UNSIGNALIZED`, `PRIORITY_SIGNS` [Stop/Yield], `TRAFFIC_LIGHT` with configurable phase groups, `GREEN`/`YELLOW`/`RED` + All-Red clearance, and protected vs. permissive turns), built cleanly on top of Phase 5C's `JunctionReservationManager` and interactive editor UI.
+8. **Editing & Manipulation Tools:** Edge lane-dragging (`LANE_DRAG`, opposite-edge locked), Upgrade/Downgrade (`UPGRADE`), Reverse/Flip (`FLIP`), Bulldoze (`DEMOLISH`), Connector Editor (`CONNECTOR`), Traffic Sim controls (Play/Pause, Reset, Speed Multiplier), live ghost junction + split preview (`is_preview_graph` fast path), and Snapshot Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`). Move-It remains for Phase 7+.
+9. **Custom Human Algorithms:**
    - Default lane-connector assignment algorithm: **Implemented (`LaneConnectorAlgo`)**.
-   - Individual vehicle movement/behavior & reservation algorithm: **Active Phase 5 target** (modular hook operating in 1D arc-length `s` space using `RoadSegment.lut`, `active_lane_connections`, and `connector_conflicts`).
+   - Independent per-vehicle driving, swept-corridor lane changing, and reservation behavior: **Implemented (`VehicleDriver`, `TrafficSimulation`, `JunctionReservationManager`)**.
 
 ## 4. Repository Layout
-- `docs/`: Single-source-of-truth specs, architecture, workflow, debug playbook, decision/algorithm/placeholder log, `PHASE3_COMPLETION.md`, and `PHASE4_COMPLETION.md`.
+- `docs/`: Single-source-of-truth specs, architecture, workflow, debug playbook, decision/algorithm/placeholder log, `PHASE3_COMPLETION.md`, `PHASE4_COMPLETION.md`, and `PHASE5_COMPLETION.md`.
 - `src/core/math/`: `bezier4.gd`, `bezier_placement.gd`, `arc_length_lut.gd`, `geom2d.gd`.
 - `src/core/roads/`: `lane_def.gd`, `road_type.gd`, `road_segment.gd`, `road_graph.gd`, `road_edit_ops.gd`.
 - `src/core/snapping/`: `snap_result.gd`, `snap_config.gd`, `snap_resolver.gd`.
 - `src/core/junctions/`: `connection_port.gd`, `junction_node.gd`, `junction_solver.gd`.
 - `src/core/routing/`: `lane_connector_algo.gd`, `conflict_detector.gd`.
-- `src/core/traffic/`: Planned for Phase 5 (lane-level route graph, A* pathfinder, junction reservation manager, vehicle agent physics/IDM, spawners/sinks).
-- `src/core/levels/`: Planned for Phase 6+ (level schema, budget/flow goals, win/fail evaluator).
-- `src/engine/`: `debug/` (`orbit_camera.gd`, sandboxes), `tools/`, `editor/`.
-- `src/tests/`: Automated/scripted verification tests.
+- `src/core/traffic/`: `traffic_config.gd`, `lane_track.gd`, `route_graph.gd`, `route_pathfinder.gd`, `vehicle_agent.gd`, `vehicle_driver.gd`, `traffic_spawner.gd`, `junction_reservation_manager.gd`, `traffic_simulation.gd` (+ Phase 6 signal/control modules).
+- `src/core/levels/`: Planned for Phase 7+ (level schema, fixed-quota OD spawners, budget/flow goals, win/fail evaluator).
+- `src/engine/`: `debug/` (`orbit_camera.gd`, `snap_placement_sandbox.gd`, sandboxes), `traffic/` (vehicle renderer & overlays), `tools/`, `editor/`.
+- `src/tests/`: Automated headless verification scripts (`test_phase5b_simulation.gd`, `test_phase5c_reservations.gd`, plus future Phase 6 signal tests).
