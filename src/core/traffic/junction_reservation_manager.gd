@@ -8,9 +8,10 @@ extends RefCounted
 # arbitration, same-connector platooning, and anti-starvation fairness.
 # =============================================================================
 
-const FAIRNESS_WAIT_SEC: float = 3.0
+const FAIRNESS_WAIT_SEC: float = 8.0
 const PRIORITY_ETA_WINDOW: float = 2.2
 const REAR_CLEAR_MARGIN: float = 0.35
+const MAX_PLATOON_SIZE: int = 7 # Caps concurrent followers only when cross-traffic is waiting
 
 # Graph-derived caches (rebuilt on RoadGraph edits)
 var _nodes: Dictionary = {}             # node_id -> JunctionNode
@@ -136,21 +137,32 @@ func query_soft_lookahead(v: VehicleAgent, conn_key: String) -> Dictionary:
 		if _is_conflict_held_by_other(holders_map, cid, conn_key):
 			return {"blocked": true, "yield_priority": true}
 
-	# Check if a PRIORITY vehicle is approaching a conflicting connector within the lookahead window
 	var waiters: Array = _waiting_by_node.get(nid, [])
-	if not waiters.is_empty():
-		var other_role_map: Dictionary = _build_other_role_map(conflicts)
-		for w_item in waiters:
-			var w: Dictionary = w_item
-			var other_v: VehicleAgent = w["v"]
-			if other_v == v:
-				continue
-			var other_key: String = str(w["conn_key"])
-			if not other_role_map.has(other_key):
-				continue
-			var my_role: int = int(other_role_map[other_key])
-			if my_role == ConflictDetector.PriorityRole.YIELD and float(w["eta"]) <= PRIORITY_ETA_WINDOW + 0.8:
-				return {"blocked": true, "yield_priority": true}
+	if waiters.is_empty():
+		return {"blocked": false, "yield_priority": false}
+
+	var other_role_map: Dictionary = _build_other_role_map(conflicts)
+	var starved_conflict_waiting: bool = _has_starved_conflicting_waiter(v, waiters, other_role_map)
+	if starved_conflict_waiting:
+		return {"blocked": true, "yield_priority": true}
+
+	# Let a follower stay tucked smoothly behind an active same-connector leader
+	# instead of tapping the brakes for far cross-traffic that cannot enter yet.
+	if _can_join_active_stream(conn_key, holders_map, conflicts, starved_conflict_waiting):
+		return {"blocked": false, "yield_priority": false}
+
+	# Check if a PRIORITY vehicle is approaching a conflicting connector within the lookahead window
+	for w_item in waiters:
+		var w: Dictionary = w_item
+		var other_v: VehicleAgent = w["v"]
+		if other_v == v:
+			continue
+		var other_key: String = str(w["conn_key"])
+		if not other_role_map.has(other_key):
+			continue
+		var my_role: int = int(other_role_map[other_key])
+		if my_role == ConflictDetector.PriorityRole.YIELD and float(w["eta"]) <= PRIORITY_ETA_WINDOW + 0.8:
+			return {"blocked": true, "yield_priority": true}
 
 	return {"blocked": false, "yield_priority": false}
 
@@ -188,9 +200,16 @@ func try_claim_reservation(
 		if starved_conflict_waiting and _is_conflict_held_by_any(holders_map, cid):
 			return false
 
-	# 2. Arbitrate against competing un-committed vehicles on conflicting connectors
+	# 2. If a leader on this exact connector is already occupying a conflict point (and no
+	#    conflicting approach has starved), follow naturally without losing to cross-traffic
+	#    tickets or ETA checks that are blocked by the leader anyway.
+	var can_join_stream: bool = _can_join_active_stream(
+		conn_key, holders_map, conflicts, starved_conflict_waiting
+	)
+
+	# 3. Arbitrate fresh entries against competing uncommitted vehicles on conflicting connectors
 	var can_stop: bool = (v.speed < 1.0) or (dist_to_entry >= (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6)
-	if can_stop and not waiters.is_empty():
+	if can_stop and not can_join_stream and not waiters.is_empty():
 		for w_item in waiters:
 			var w: Dictionary = w_item
 			var other_v: VehicleAgent = w["v"]
@@ -222,7 +241,7 @@ func try_claim_reservation(
 					if other_ticket < v.arrival_ticket or (other_ticket == v.arrival_ticket and other_v.id < v.id):
 						return false
 
-	# 3. Grant reservation and lock every blocking conflict_id along this connector
+	# 4. Grant reservation and lock every blocking conflict_id along this connector
 	v.reserved_node_id = nid
 	v.reserved_conn_key = conn_key
 	v.is_committed_to_junction = true
@@ -345,6 +364,33 @@ func _build_other_role_map(conflicts: Array[Dictionary]) -> Dictionary:
 		if not out.has(ok) or role < int(out[ok]):
 			out[ok] = role
 	return out
+
+func _can_join_active_stream(
+	conn_key: String,
+	holders_map: Dictionary,
+	conflicts: Array[Dictionary],
+	starved_conflict_waiting: bool
+) -> bool:
+	if starved_conflict_waiting:
+		return false
+	var active_count: int = (_committed_by_conn[conn_key] as Array).size() if _committed_by_conn.has(conn_key) else 0
+	if active_count <= 0 or active_count >= MAX_PLATOON_SIZE:
+		return false
+	for crec in conflicts:
+		var cid: int = int(crec.get("conflict_id", -1))
+		if _is_conflict_held_by_same(holders_map, cid, conn_key):
+			return true
+	return false
+
+func _is_conflict_held_by_same(holders_map: Dictionary, cid: int, my_conn_key: String) -> bool:
+	if not holders_map.has(cid):
+		return false
+	var h_list: Array = holders_map[cid]
+	for h_item in h_list:
+		var h: Dictionary = h_item
+		if str(h["conn_key"]) == my_conn_key:
+			return true
+	return false
 
 func _is_conflict_held_by_other(holders_map: Dictionary, cid: int, my_conn_key: String) -> bool:
 	if not holders_map.has(cid):

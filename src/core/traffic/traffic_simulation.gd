@@ -599,14 +599,12 @@ func _compute_approach_distances(speed: float) -> Dictionary:
 	var d_commit: float = clampf((v_cur * v_cur) / (2.0 * (config.comfort_decel * 1.35)) + 2.8, 5.0, 16.0)
 	return {"approach": d_approach, "commit": d_commit}
 
-func _can_participate_in_junction_claim(v: VehicleAgent, cur_tr: LaneTrack, next_conn_key: String) -> bool:
+func _can_participate_in_junction_claim(v: VehicleAgent, cur_tr: LaneTrack, _next_conn_key: String) -> bool:
 	var ahead: Dictionary = _find_next_on_track(cur_tr.id, v.s, v)
 	if not bool(ahead.get("found", false)):
 		return true
 	var lead_v: VehicleAgent = ahead["v"]
-	return lead_v.is_committed_to_junction \
-		and lead_v.reserved_conn_key == next_conn_key \
-		and lead_v.speed > 0.35
+	return lead_v.is_committed_to_junction and lead_v.speed > 0.35
 
 func _prepare_junction_approaches() -> void:
 	reservations.begin_tick_approaches()
