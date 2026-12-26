@@ -2504,7 +2504,7 @@ func _setup_ui_trays() -> void:
 	_traffic_panel.anchor_right = 1.0
 	_traffic_panel.anchor_top = 1.0
 	_traffic_panel.anchor_bottom = 1.0
-	_traffic_panel.offset_left = -490.0
+	_traffic_panel.offset_left = -555.0
 	_traffic_panel.offset_right = -12.0
 	_traffic_panel.offset_top = -92.0
 	_traffic_panel.offset_bottom = -12.0
@@ -2557,6 +2557,12 @@ func _setup_ui_trays() -> void:
 	_spin_traffic_limit.custom_minimum_size = Vector2(74.0, 0.0)
 	_spin_traffic_limit.value_changed.connect(_on_traffic_limit_changed)
 	tr_row.add_child(_spin_traffic_limit)
+	
+	var btn_traffic_reset := Button.new()
+	btn_traffic_reset.text = "Reset"
+	btn_traffic_reset.tooltip_text = "Clear vehicles, reset spawn counter, and restart traffic wave"
+	btn_traffic_reset.pressed.connect(_on_traffic_reset_pressed)
+	tr_row.add_child(btn_traffic_reset)
 	
 	var btn_traffic_clear := Button.new()
 	btn_traffic_clear.text = "Clear"
@@ -2886,6 +2892,15 @@ func _on_traffic_clear_pressed() -> void:
 	print("[TRAFFIC] Cleared all vehicles")
 	_sync_traffic_ui()
 
+func _on_traffic_reset_pressed() -> void:
+	_traffic_sim.clear_vehicles()
+	_traffic_sim.rebuild_from_graph(_graph)
+	_traffic_sim.running = true
+	if _traffic_renderer != null:
+		_traffic_renderer.sync_from_sim(_traffic_sim)
+	print("[TRAFFIC] Simulation reset & restarted")
+	_sync_traffic_ui()
+	
 func _on_traffic_debug_toggled() -> void:
 	if _traffic_renderer == null:
 		return
@@ -2911,10 +2926,10 @@ func _sync_traffic_ui() -> void:
 	_btn_traffic_debug.text = "Debug: %s" % ("ON" if dbg_on else "OFF")
 	var lim: int = _traffic_sim.spawner.max_total_spawns
 	var lim_str: String = ("%d/%d" % [_traffic_sim.total_spawned, lim]) if lim > 0 else ("%d/inf" % _traffic_sim.total_spawned)
-	_traffic_status_label.text = "Cars: %d | Spawned: %s | Cleared: %d | LC: %d | Routes: %d" % [
+	_traffic_status_label.text = "Cars: %d | Spawned: %s | Cleared: %d | Res: %d | LC: %d" % [
 		_traffic_sim.vehicles.size(),
 		lim_str,
 		_traffic_sim.total_cleared,
-		_traffic_sim.total_lane_changes,
-		_traffic_sim.spawner.valid_od_pairs.size()
+		_traffic_sim.reservations.get_active_reservation_count(),
+		_traffic_sim.total_lane_changes
 	]

@@ -33,6 +33,7 @@ var world_dir: Vector3 = Vector3.FORWARD
 # Smooth Lane-Change Curve State (pure data polyline, no Node3D/Curve3D overhead)
 var is_changing_lanes: bool = false
 var lc_is_mandatory: bool = false
+var lc_force_crawl: bool = false
 var lc_from_track_id: int = -1
 var lc_from_start_s: float = 0.0
 var lc_target_track_id: int = -1
@@ -43,16 +44,20 @@ var lc_cum_dists: PackedFloat32Array = PackedFloat32Array()
 var lc_length: float = 0.0
 var lc_dist: float = 0.0
 
-# Timers & Anti-Ping-Pong Guards
+# Timers & Anti-Ping-Pong / Deadlock Guards
 var lc_cooldown: float = 0.0
 var avoid_track_id: int = -1
 var avoid_timer: float = 0.0
 var stuck_timer: float = 0.0
+var deadlock_recoveries: int = 0
 
-# Milestone 5C Reservation Hooks (kept on agent so 5C plugs in cleanly)
+# Milestone 5C Junction Reservation State
 var reserved_node_id: String = ""
 var reserved_conn_key: String = ""
 var is_committed_to_junction: bool = false
+var held_conflict_ids: Array[int] = []
+var arrival_ticket: int = 0
+var junction_wait_time: float = 0.0
 
 func current_track_id() -> int:
 	if step_idx < 0 or step_idx >= route_track_ids.size():
@@ -84,6 +89,7 @@ func begin_smooth_lane_change(
 ) -> void:
 	is_changing_lanes = true
 	lc_is_mandatory = mandatory
+	lc_force_crawl = false
 	lc_from_track_id = from_tid
 	lc_from_start_s = s
 	lc_target_track_id = target_tr.id
@@ -101,8 +107,12 @@ func begin_smooth_lane_change(
 
 	var p3: Vector3 = target_tr.sample_pos(lc_target_end_s)
 	var d3: Vector3 = target_tr.sample_dir(lc_target_end_s)
-	var chord: float = p0.distance_to(p3)
-	var handle: float = maxf(chord * 0.36, 1.5)
+	var delta: Vector3 = p3 - p0
+	delta.y = 0.0
+	var chord: float = delta.length()
+	var long_dist: float = maxf(delta.dot(d0), 0.5)
+	var max_h: float = maxf(chord * 0.28, 0.5)
+	var handle: float = clampf(minf(chord * 0.25, long_dist * 0.25), 0.5, max_h)
 	var p1: Vector3 = p0 + d0 * handle
 	var p2: Vector3 = p3 - d3 * handle
 
@@ -121,10 +131,11 @@ func begin_smooth_lane_change(
 		lc_cum_dists[i] = accum
 	lc_length = maxf(accum, 0.1)
 
-	lc_cooldown = config.lc_cooldown_after_change
-	if not mandatory:
-		avoid_track_id = from_tid
-		avoid_timer = config.lc_avoid_return_time
+	# Asymmetric cooldown: short onward cooldown for chaining across lanes,
+	# high return block (`avoid_track_id` + `avoid_timer`) to prevent ping-ponging back.
+	lc_cooldown = 0.25
+	avoid_track_id = from_tid
+	avoid_timer = config.lc_avoid_return_time
 	stuck_timer = 0.0
 
 func lc_progress() -> float:
@@ -138,6 +149,7 @@ func lc_projected_target_s() -> float:
 func finish_lane_change() -> void:
 	is_changing_lanes = false
 	lc_is_mandatory = false
+	lc_force_crawl = false
 	lc_from_track_id = -1
 	lc_target_track_id = -1
 	lc_points = PackedVector3Array()

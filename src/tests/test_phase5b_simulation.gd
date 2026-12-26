@@ -183,7 +183,7 @@ func _test_high_volume_performance_and_live_edit_safety() -> void:
 
 func _test_cross_lane_zipper_and_spawn_limit() -> void:
 	var g := RoadGraph.new()
-	# Reproduce screenshot layout: 4-lane forward approach splitting into 3 separate branches
+	# Reproduce 4-lane forward approach splitting into 3 separate branches
 	_add_straight(g, Vector3(0.0, 0.0, 0.0), Vector3(45.0, 0.0, 0.0), "FFFF")
 	_add_straight(g, Vector3(45.0, 0.0, 0.0), Vector3(85.0, 0.0, -35.0), "F")
 	_add_straight(g, Vector3(45.0, 0.0, 0.0), Vector3(95.0, 0.0, 0.0), "FF")
@@ -195,13 +195,32 @@ func _test_cross_lane_zipper_and_spawn_limit() -> void:
 	sim.rebuild_from_graph(g)
 	sim.running = true
 
-	# Run up to 35s simulated time; all 30 cars must spawn, unzip cross-lane shifts, and drain to 0
-	for _tick in range(2100):
+	var max_lc_angle_deg: float = 0.0
+	var min_pair_dist: float = INF
+
+	# Run up to 45s simulated time; all 30 cars must spawn, merge smoothly with zero overlap, and drain to 0
+	for _tick in range(2700):
 		sim.step(1.0 / 60.0)
+		for v in sim.vehicles:
+			if v.is_changing_lanes:
+				var tgt_tr: LaneTrack = sim.route_graph.get_track(v.lc_target_track_id)
+				if tgt_tr != null:
+					var lane_dir: Vector3 = tgt_tr.sample_dir(v.lc_projected_target_s())
+					var d_dot: float = clampf(v.world_dir.dot(lane_dir), -1.0, 1.0)
+					var ang: float = rad_to_deg(acos(d_dot))
+					if ang > max_lc_angle_deg:
+						max_lc_angle_deg = ang
+		for i in range(sim.vehicles.size()):
+			for j in range(i + 1, sim.vehicles.size()):
+				var d: float = sim.vehicles[i].world_pos.distance_to(sim.vehicles[j].world_pos)
+				if d < min_pair_dist:
+					min_pair_dist = d
 		if sim.total_spawned >= 30 and sim.vehicles.is_empty():
 			break
 
-	print("[TRAFFIC] Test 5 (4-lane split drain): %s" % sim.debug_summary())
+	print("[TRAFFIC] Test 5 (4-lane split drain): %s max_lc_angle=%.1fdeg min_dist=%.2fm" % [
+		sim.debug_summary(), max_lc_angle_deg, min_pair_dist
+	])
 	for rem_v in sim.vehicles:
 		var ctr: LaneTrack = sim.route_graph.get_track(rem_v.current_track_id())
 		var clen: float = ctr.length if ctr != null else 0.0
@@ -210,5 +229,7 @@ func _test_cross_lane_zipper_and_spawn_limit() -> void:
 			rem_v.speed, str(rem_v.is_changing_lanes), rem_v.stuck_timer
 		])
 	_expect(sim.total_spawned == 30, "Spawner stopped cleanly at exact limit (30/30)")
+	_expect(max_lc_angle_deg < 42.0, "All lane changes stayed shallow & smooth (max=%.1fdeg)" % max_lc_angle_deg)
+	_expect(min_pair_dist >= 2.3, "Zero body overlaps during multi-lane merges (min=%.2fm)" % min_pair_dist)
 	_expect(sim.total_cleared == 30 and sim.vehicles.is_empty(),
 		"Zero deadlocks on 4-lane 3-way split; all 30 vehicles drained cleanly (rem=%d)" % sim.vehicles.size())

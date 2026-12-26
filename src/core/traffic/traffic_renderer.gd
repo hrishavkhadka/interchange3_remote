@@ -2,7 +2,8 @@ class_name TrafficRenderer
 extends Node3D
 
 # High-throughput vehicle renderer using a single MultiMeshInstance3D draw call
-# plus an optional ImmediateMesh debug overlay (vehicle states, merge curves, bridges).
+# plus an optional ImmediateMesh debug overlay (vehicle states, merge curves,
+# reserved junction connectors, and actively locked conflict points).
 
 var show_debug_overlay: bool = false
 
@@ -26,7 +27,6 @@ const CAR_PALETTE: Array[Color] = [
 ]
 
 func _ready() -> void:
-	# Configure MultiMesh properties BEFORE setting instance_count (Godot 4 requirement)
 	_multimesh.transform_format = MultiMesh.TRANSFORM_3D
 	_multimesh.use_colors = true
 
@@ -69,7 +69,6 @@ func sync_from_sim(sim: TrafficSimulation) -> void:
 			fwd = Vector3.FORWARD
 		else:
 			fwd = fwd.normalized()
-		# Right-handed basis with +Z along travel direction and determinant +1
 		var right_v: Vector3 = Vector3.UP.cross(fwd).normalized()
 		var basis := Basis(right_v, Vector3.UP, fwd)
 		var origin := Vector3(v.world_pos.x, y_center, v.world_pos.z)
@@ -85,29 +84,51 @@ func _rebuild_debug_lines(sim: TrafficSimulation) -> void:
 	if not show_debug_overlay:
 		return
 
-	var has_lines: bool = false
-	for v in sim.vehicles:
-		if v.is_changing_lanes and v.lc_points.size() >= 2:
-			has_lines = true
-			break
-		if not sim.vehicles.is_empty():
-			has_lines = true
-			break
-	if not has_lines:
+	var res_conns: Dictionary = sim.reservations.get_reserved_conn_keys()
+	var res_pts: Array[Vector2] = sim.reservations.get_reserved_conflict_points()
+	if sim.vehicles.is_empty() and res_conns.is_empty() and res_pts.is_empty():
 		return
 
 	_dbg_mesh.surface_begin(Mesh.PRIMITIVE_LINES)
 	var y_line: float = ROAD_Y + 0.14
 
+	# 1. Reserved junction connector curves (bright green)
+	var res_col := Color(0.20, 1.0, 0.55, 1.0)
+	for ckey_item in res_conns.keys():
+		var ckey: String = str(ckey_item)
+		if not sim.route_graph.connector_by_key.has(ckey):
+			continue
+		var tid: int = int(sim.route_graph.connector_by_key[ckey])
+		var tr: LaneTrack = sim.route_graph.get_track(tid)
+		if tr == null or tr.length <= 0.1:
+			continue
+		var steps: int = 12
+		var prev_p: Vector3 = tr.sample_pos(0.0)
+		for k in range(1, steps + 1):
+			var cur_p: Vector3 = tr.sample_pos(tr.length * float(k) / float(steps))
+			_add_dbg_line(Vector3(prev_p.x, y_line + 0.04, prev_p.z), Vector3(cur_p.x, y_line + 0.04, cur_p.z), res_col)
+			prev_p = cur_p
+
+	# 2. Locked conflict point diamonds (bright red)
+	var lock_col := Color(1.0, 0.18, 0.20, 1.0)
+	for pt2 in res_pts:
+		var c := Vector3(pt2.x, y_line + 0.12, pt2.y)
+		var r: float = 0.75
+		_add_dbg_line(c + Vector3(0.0, 0.0, -r), c + Vector3(r, 0.0, 0.0), lock_col)
+		_add_dbg_line(c + Vector3(r, 0.0, 0.0), c + Vector3(0.0, 0.0, r), lock_col)
+		_add_dbg_line(c + Vector3(0.0, 0.0, r), c + Vector3(-r, 0.0, 0.0), lock_col)
+		_add_dbg_line(c + Vector3(-r, 0.0, 0.0), c + Vector3(0.0, 0.0, -r), lock_col)
+		_add_dbg_line(c + Vector3(-r * 0.6, 0.0, -r * 0.6), c + Vector3(r * 0.6, 0.0, r * 0.6), lock_col)
+		_add_dbg_line(c + Vector3(-r * 0.6, 0.0, r * 0.6), c + Vector3(r * 0.6, 0.0, -r * 0.6), lock_col)
+
+	# 3. Vehicle heading ticks & active lane-change curves
 	for v in sim.vehicles:
-		# Nose heading tick so forward direction is unmistakable
 		var base_p := Vector3(v.world_pos.x, y_line + 0.65, v.world_pos.z)
 		var nose_p: Vector3 = base_p + v.world_dir * (v.length * 0.65)
 		_add_dbg_line(base_p, nose_p, Color(1.0, 1.0, 1.0, 1.0))
 
-		# Active smooth lane-change merge curve (bright magenta)
 		if v.is_changing_lanes and v.lc_points.size() >= 2:
-			var lc_col: Color = Color(1.0, 0.25, 0.85, 1.0)
+			var lc_col := Color(1.0, 0.25, 0.85, 1.0)
 			for k in range(v.lc_points.size() - 1):
 				var a: Vector3 = v.lc_points[k]
 				var b: Vector3 = v.lc_points[k + 1]
