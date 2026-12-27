@@ -13,6 +13,7 @@ var route_graph: RouteGraph = RouteGraph.new()
 var driver: VehicleDriver = VehicleDriver.new()
 var spawner: TrafficSpawner = TrafficSpawner.new()
 var reservations: JunctionReservationManager = JunctionReservationManager.new()
+var signals: TrafficSignalController = TrafficSignalController.new()
 
 # --- Tuning Constants (safe to tweak directly for traffic feel) ---
 var early_lc_seek_dist: float = 65.0           # Distance (m) before merge deadline to begin speed-matching for early merges
@@ -27,6 +28,7 @@ var deadlock_first_wait_sec: float = 10.0      # First-strike wait (s) before an
 var deadlock_repeat_wait_sec: float = 3.5      # Shorter wait (s) for repeat recoveries on the same stalled vehicle
 var deadlock_mid_merge_wait_sec: float = 5.5   # Wait (s) before a car frozen mid-merge crawls clear to unlock both lanes
 var deadlock_crawl_speed: float = 2.6          # Gentle crawl speed (m/s) used during deadlock recovery
+var stop_sign_dwell_sec: float = 0.55          # Required near-halt dwell (s) at STOP-signed conflicting connectors
 
 var vehicles: Array[VehicleAgent] = []
 var running: bool = false
@@ -49,6 +51,9 @@ var _active_mergers: Array[VehicleAgent] = []
 var _committed_exit_len: Dictionary = {} # exit_tid: int -> float
 var _od_spawn_cache: Dictionary = {}     # cache_key: String -> Array[Dictionary]
 
+func _init() -> void:
+	reservations.signal_controller = signals
+
 func rebuild_from_graph(graph: RoadGraph) -> void:
 	# Snapshot each living vehicle's semantic location BEFORE rebuilding track IDs
 	var saved_locs: Array[Dictionary] = []
@@ -67,6 +72,8 @@ func rebuild_from_graph(graph: RoadGraph) -> void:
 		})
 
 	route_graph.rebuild(graph, config)
+	signals.rebuild(graph)
+	reservations.signal_controller = signals
 	reservations.rebuild(graph)
 	spawner.refresh_valid_pairs(route_graph, config.enable_lane_changes)
 	_last_spawn_track_by_node.clear()
@@ -110,6 +117,10 @@ func rebuild_from_graph(graph: RoadGraph) -> void:
 		v.held_conflict_ids.clear()
 		v.arrival_ticket = 0
 		v.junction_wait_time = 0.0
+		v.is_signal_held = false
+		v.is_stop_dwelling = false
+		v.stop_dwell_timer = 0.0
+		v.stopped_at_node_id = ""
 		v.sync_world_pose(route_graph)
 
 		# Re-lock conflict points immediately for any car already inside a junction connector
@@ -134,6 +145,7 @@ func rebuild_from_graph(graph: RoadGraph) -> void:
 func clear_vehicles() -> void:
 	vehicles.clear()
 	reservations.clear_all()
+	signals.clear_all()
 	_last_spawn_track_by_node.clear()
 	total_spawned = 0
 	total_cleared = 0
@@ -293,6 +305,7 @@ func debug_summary() -> String:
 func _step_single(dt: float) -> void:
 	_rebuild_occupancy()
 	spawner.step(dt, self)
+	signals.step(dt)
 	_prepare_junction_approaches()
 
 	var despawn_ids: Dictionary = {}
@@ -336,7 +349,7 @@ func _step_single(dt: float) -> void:
 		# Local speed limit (respects road bends + upcoming junction curve entry speed)
 		var track_limit: float = _sample_effective_speed_limit(v, cur_tr)
 
-		# Stop-line distance & Two-Stage Junction Reservation check
+		# Stop-line distance & Two-Stage Junction Reservation / Signal / Sign check
 		var stop_dist: float = INF
 		var junction_speed_cap: float = INF
 
@@ -387,12 +400,16 @@ func _step_single(dt: float) -> void:
 			v.deadlock_recoveries = 0
 
 		# Stuck timer, accurate STUCK color marking, and targeted queue-head deadlock recovery
+		# (Paused strictly during legal RED-light holds and active STOP-sign dwelling)
 		if v.speed < config.stuck_speed_threshold:
-			v.stuck_timer += dt
-			var is_queue_head: bool = (not has_leader) or (leader_gap > config.min_bumper_gap + 1.5) or v.is_changing_lanes or (stop_dist <= 2.5)
-			if v.stuck_timer >= stuck_display_sec and (is_queue_head or v.stuck_timer >= deadlock_first_wait_sec):
-				v.state = VehicleAgent.DriveState.STUCK
-			_try_deadlock_recovery(v, cur_tr, mandatory_lc, stop_dist, has_leader, leader_gap)
+			if v.is_signal_held or v.is_stop_dwelling:
+				v.stuck_timer = 0.0
+			else:
+				v.stuck_timer += dt
+				var is_queue_head: bool = (not has_leader) or (leader_gap > config.min_bumper_gap + 1.5) or v.is_changing_lanes or (stop_dist <= 2.5)
+				if v.stuck_timer >= stuck_display_sec and (is_queue_head or v.stuck_timer >= deadlock_first_wait_sec):
+					v.state = VehicleAgent.DriveState.STUCK
+				_try_deadlock_recovery(v, cur_tr, mandatory_lc, stop_dist, has_leader, leader_gap)
 		else:
 			v.stuck_timer = 0.0
 
@@ -423,6 +440,10 @@ func _try_deadlock_recovery(
 	has_leader: bool,
 	leader_gap: float
 ) -> void:
+	# Never run deadlock recovery on cars legally held by a RED light or dwelling at a STOP sign
+	if v.is_signal_held or v.is_stop_dwelling:
+		return
+
 	var wait_thresh: float = deadlock_first_wait_sec if v.deadlock_recoveries == 0 else deadlock_repeat_wait_sec
 
 	# Case 1: Vehicle frozen midway along a smooth lane-change curve -> crawl smoothly clear
@@ -493,9 +514,11 @@ func _try_deadlock_recovery(
 		var nxt_tr: LaneTrack = route_graph.get_track(v.next_track_id())
 		if nxt_tr == null or nxt_tr.kind != LaneTrack.TrackKind.JUNCTION_CONNECTOR:
 			return
+		var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
+		if reservations.connector_requires_stop_sign(nxt_tr.conn_key) and v.stopped_at_node_id != nid:
+			return
 		if v.stuck_timer >= wait_thresh:
-			var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
-			if not _has_moving_vehicle_in_junction(nid):
+			if not _has_moving_vehicle_in_junction(nid) and not reservations.has_approaching_priority_conflict(v, nxt_tr.conn_key):
 				v.s = minf(cur_tr.length - 0.05, v.s + v.length * 0.25)
 				v.speed = maxf(v.speed, deadlock_crawl_speed)
 				v.accel = 0.0
@@ -609,7 +632,11 @@ func _can_participate_in_junction_claim(v: VehicleAgent, cur_tr: LaneTrack, _nex
 func _prepare_junction_approaches() -> void:
 	reservations.begin_tick_approaches()
 	_committed_exit_len.clear()
+	var approaching_tids: Dictionary = {}
+
 	for v in vehicles:
+		v.is_signal_held = false
+		v.is_stop_dwelling = false
 		if v.is_committed_to_junction:
 			_record_committed_exit(v)
 			continue
@@ -621,17 +648,72 @@ func _prepare_junction_approaches() -> void:
 			continue
 		if cur_tr.kind != LaneTrack.TrackKind.SEGMENT_LANE or nxt_tr.kind != LaneTrack.TrackKind.JUNCTION_CONNECTOR:
 			continue
-		if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
-			continue
+
+		approaching_tids[cur_tr.id] = true
+
 		var dist_to_entry: float = maxf(cur_tr.length - v.s, 0.0)
 		var dists: Dictionary = _compute_approach_distances(v.speed)
 		var d_approach: float = float(dists["approach"])
 		var d_commit: float = float(dists["commit"])
+
+		if dist_to_entry <= d_approach:
+			var sig_state: int = signals.get_signal_state(nxt_tr.conn_key)
+			var can_stop: bool = (v.speed < 1.0) or (dist_to_entry >= (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6)
+			# RED-held vehicles do NOT register as competing reservation waiters
+			if sig_state == TrafficSignalController.SignalState.RED and can_stop:
+				v.is_signal_held = true
+				v.junction_wait_time = 0.0
+				continue
+			# Un-dwelled STOP-sign vehicles do NOT claim arrival tickets before completing their halt
+			var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
+			if sig_state != TrafficSignalController.SignalState.RED \
+					and reservations.connector_requires_stop_sign(nxt_tr.conn_key) \
+					and v.stopped_at_node_id != nid:
+				v.junction_wait_time = 0.0
+				continue
+
+		if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
+			continue
+
 		if dist_to_entry <= d_approach:
 			var est_v: float = maxf(v.speed, 3.0)
 			var eta: float = dist_to_entry / est_v
 			reservations.register_approach(v, nxt_tr.conn_key, dist_to_entry, eta, d_commit)
 
+	# Propagate `is_signal_held` backwards to followers queued directly behind a RED-held leader
+	# (handles shared lanes with split phases cleanly, e.g., Straight GREEN stuck behind Left RED).
+	for tid_item in approaching_tids.keys():
+		var tid: int = int(tid_item)
+		if tid < 0 or tid >= _track_occ.size():
+			continue
+		var arr: Array = _track_occ[tid]
+		var blocked_by_red_ahead: bool = false
+		var ahead_rear_s: float = INF
+		for k in range(arr.size() - 1, -1, -1):
+			var rec: Dictionary = arr[k]
+			var other_v: VehicleAgent = rec["v"]
+			if other_v.is_changing_lanes:
+				continue
+			var cur_s: float = float(rec["s"])
+			var cur_front_s: float = cur_s + other_v.length * 0.5
+			if other_v.is_committed_to_junction:
+				blocked_by_red_ahead = false
+				ahead_rear_s = cur_s - other_v.length * 0.5
+				continue
+			if other_v.is_signal_held:
+				blocked_by_red_ahead = true
+				ahead_rear_s = cur_s - other_v.length * 0.5
+				continue
+			if blocked_by_red_ahead \
+					and (ahead_rear_s - cur_front_s) <= 12.0 \
+					and not other_v.is_next_step_same_segment(route_graph):
+				other_v.is_signal_held = true
+				other_v.junction_wait_time = 0.0
+				ahead_rear_s = cur_s - other_v.length * 0.5
+			else:
+				blocked_by_red_ahead = false
+				ahead_rear_s = cur_s - other_v.length * 0.5
+				
 func _record_committed_exit(v: VehicleAgent) -> void:
 	var cur_t: LaneTrack = route_graph.get_track(v.current_track_id())
 	if cur_t == null:
@@ -657,8 +739,34 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 	if dist_to_entry > d_approach:
 		return {"stop_dist": INF, "speed_cap": INF}
 
+	# Check traffic signal first (never revoke already-committed reservations;
+	# instant-RED dilemma grace lets cars unable to brake at max_decel proceed through conflict locks)
+	var sig_state: int = signals.get_signal_state(nxt_tr.conn_key)
+	var can_stop: bool = (v.speed < 1.0) or (dist_to_entry >= (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6)
+	if sig_state == TrafficSignalController.SignalState.RED and can_stop:
+		v.is_signal_held = true
+		v.junction_wait_time = 0.0
+		return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}
+
 	if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
 		return {"stop_dist": INF, "speed_cap": INF}
+
+	# Check STOP sign dwell (applies only to connectors with blocking conflicts; skipped on dilemma grace)
+	if sig_state != TrafficSignalController.SignalState.RED:
+		var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
+		if reservations.connector_requires_stop_sign(nxt_tr.conn_key) and v.stopped_at_node_id != nid:
+			v.junction_wait_time = 0.0
+			if dist_to_entry <= 3.0 and v.speed <= 0.25:
+				v.is_stop_dwelling = true
+				v.stop_dwell_timer += dt
+				if v.stop_dwell_timer >= stop_sign_dwell_sec:
+					v.stopped_at_node_id = nid
+					v.stop_dwell_timer = 0.0
+					v.is_stop_dwelling = false
+			else:
+				v.stop_dwell_timer = 0.0
+				v.is_stop_dwelling = false
+			return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}
 
 	# Stage 1: Soft Lookahead (between d_commit and d_approach)
 	if dist_to_entry > d_commit:
@@ -730,7 +838,18 @@ func _try_switch_to_open_exit_connector(v: VehicleAgent, cur_conn_key: String) -
 	if siblings.is_empty():
 		return false
 
+	var cur_requires_stop: bool = reservations.connector_requires_stop_sign(cur_conn_key)
+	var cur_nid: String = reservations.get_node_id_for_connector(cur_conn_key)
+
 	for alt_ckey in siblings:
+		# Never divert onto a sibling connector whose signal is RED
+		if signals.get_signal_state(alt_ckey) == TrafficSignalController.SignalState.RED:
+			continue
+		# Avoid jumping from a conflict-free connector onto one that forces an unexpected STOP
+		if not cur_requires_stop \
+				and reservations.connector_requires_stop_sign(alt_ckey) \
+				and v.stopped_at_node_id != cur_nid:
+			continue
 		if not route_graph.connector_by_key.has(alt_ckey):
 			continue
 		var alt_tid: int = int(route_graph.connector_by_key[alt_ckey])

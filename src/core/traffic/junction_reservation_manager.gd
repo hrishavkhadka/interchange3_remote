@@ -2,21 +2,27 @@ class_name JunctionReservationManager
 extends RefCounted
 
 # =============================================================================
-# Two-Stage Dynamic Lookahead Junction Reservation Manager (Milestone 5C).
+# Two-Stage Dynamic Lookahead Junction Reservation Manager (Phase 5C + Phase 6).
 # Reads precomputed ConflictDetector tables from JunctionNode.connector_conflicts
 # and tracks per-conflict-point locks with early rear-bumper release, priority
-# arbitration, same-connector platooning, and anti-starvation fairness.
+# & Stop/Yield sign arbitration, signal-aware platooning, and optional fairness.
 # =============================================================================
 
-const FAIRNESS_WAIT_SEC: float = 8.0
 const PRIORITY_ETA_WINDOW: float = 2.2
 const REAR_CLEAR_MARGIN: float = 0.35
-const MAX_PLATOON_SIZE: int = 7 # Caps concurrent followers only when cross-traffic is waiting
+const MAX_PLATOON_SIZE: int = 7 # Caps concurrent followers on unsignalized connectors
+
+# Optional anti-starvation fairness timer (0.0 = disabled by default per Phase 6 design)
+var fairness_wait_sec: float = 0.0
+# Optional runtime signal controller (wired by TrafficSimulation)
+var signal_controller: TrafficSignalController = null
 
 # Graph-derived caches (rebuilt on RoadGraph edits)
 var _nodes: Dictionary = {}             # node_id -> JunctionNode
 var _conn_to_node: Dictionary = {}      # conn_key -> node_id
 var _conn_conflicts: Dictionary = {}    # conn_key -> Array[Dictionary] (blocking only)
+var _conn_has_conflicts: Dictionary = {} # conn_key -> bool
+var _conn_port_sign: Dictionary = {}    # conn_key -> JunctionNode.SignType (int)
 var _conn_siblings: Dictionary = {}     # conn_key -> Array[String] (same from_port + from_lane)
 var _conflict_points: Dictionary = {}   # node_id -> Dictionary(conflict_id -> Vector2)
 
@@ -35,6 +41,8 @@ func rebuild(graph: RoadGraph) -> void:
 	_nodes.clear()
 	_conn_to_node.clear()
 	_conn_conflicts.clear()
+	_conn_has_conflicts.clear()
+	_conn_port_sign.clear()
 	_conn_siblings.clear()
 	_conflict_points.clear()
 	clear_all()
@@ -46,6 +54,7 @@ func rebuild(graph: RoadGraph) -> void:
 		var node: JunctionNode = n_item
 		if node == null or node.active_lane_connections.is_empty():
 			continue
+		node.prune_control_config()
 		_nodes[node.id] = node
 		_conflict_holders[node.id] = {}
 		var pts_map: Dictionary = {}
@@ -61,8 +70,11 @@ func rebuild(graph: RoadGraph) -> void:
 			var t_pid: String = str(conn.get("to_port_id", ""))
 			var t_lane: int = int(conn.get("to_lane", 0))
 			var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+			var blocking_list: Array[Dictionary] = node.get_connector_conflicts(ckey, true)
 			_conn_to_node[ckey] = node.id
-			_conn_conflicts[ckey] = node.get_connector_conflicts(ckey, true)
+			_conn_conflicts[ckey] = blocking_list
+			_conn_has_conflicts[ckey] = not blocking_list.is_empty()
+			_conn_port_sign[ckey] = node.get_port_sign(f_pid)
 
 			var okey: String = "%s|%d" % [f_pid, f_lane]
 			if not by_origin.has(okey):
@@ -93,6 +105,15 @@ func get_node_id_for_connector(conn_key: String) -> String:
 func get_sibling_connectors(conn_key: String) -> Array[String]:
 	return _conn_siblings.get(conn_key, [] as Array[String])
 
+# Effective sign for `conn_key`: returns NONE if the connector has zero blocking conflicts.
+func get_effective_sign(conn_key: String) -> int:
+	if not bool(_conn_has_conflicts.get(conn_key, false)):
+		return JunctionNode.SignType.NONE
+	return int(_conn_port_sign.get(conn_key, JunctionNode.SignType.NONE))
+
+func connector_requires_stop_sign(conn_key: String) -> bool:
+	return get_effective_sign(conn_key) == JunctionNode.SignType.STOP
+
 func begin_tick_approaches() -> void:
 	_waiting_by_node.clear()
 
@@ -121,6 +142,31 @@ func register_approach(
 		"wait": v.junction_wait_time
 	})
 
+# Used by Deadlock Recovery Case 4 so yielding/stopped cars never jump into approaching priority traffic.
+func has_approaching_priority_conflict(v: VehicleAgent, conn_key: String) -> bool:
+	var nid: String = get_node_id_for_connector(conn_key)
+	if nid.is_empty():
+		return false
+	var conflicts: Array[Dictionary] = _conn_conflicts.get(conn_key, [] as Array[Dictionary])
+	if conflicts.is_empty():
+		return false
+	var waiters: Array = _waiting_by_node.get(nid, [])
+	if waiters.is_empty():
+		return false
+	var other_role_map: Dictionary = _build_other_role_map(conn_key, conflicts)
+	for w_item in waiters:
+		var w: Dictionary = w_item
+		var other_v: VehicleAgent = w["v"]
+		if other_v == v:
+			continue
+		var ok: String = str(w["conn_key"])
+		if not other_role_map.has(ok):
+			continue
+		if int(other_role_map[ok]) == ConflictDetector.PriorityRole.YIELD:
+			if float(w["eta"]) <= PRIORITY_ETA_WINDOW + 1.0 or float(w["dist"]) <= float(w["d_commit"]) + 2.0:
+				return true
+	return false
+
 # Stage 1 Soft Lookahead: returns whether a conflicting path is currently held or approaching with priority.
 func query_soft_lookahead(v: VehicleAgent, conn_key: String) -> Dictionary:
 	var nid: String = get_node_id_for_connector(conn_key)
@@ -141,17 +187,19 @@ func query_soft_lookahead(v: VehicleAgent, conn_key: String) -> Dictionary:
 	if waiters.is_empty():
 		return {"blocked": false, "yield_priority": false}
 
-	var other_role_map: Dictionary = _build_other_role_map(conflicts)
+	var other_role_map: Dictionary = _build_other_role_map(conn_key, conflicts)
 	var starved_conflict_waiting: bool = _has_starved_conflicting_waiter(v, waiters, other_role_map)
 	if starved_conflict_waiting:
 		return {"blocked": true, "yield_priority": true}
 
+	var is_green: bool = _is_conn_signal_green(conn_key)
+	var eff_sign: int = get_effective_sign(conn_key)
 	# Let a follower stay tucked smoothly behind an active same-connector leader
-	# instead of tapping the brakes for far cross-traffic that cannot enter yet.
-	if _can_join_active_stream(conn_key, holders_map, conflicts, starved_conflict_waiting):
+	# (unless gated by a STOP sign or a YIELD sign facing oncoming priority traffic).
+	if _can_join_active_stream(v, conn_key, holders_map, conflicts, starved_conflict_waiting, is_green, eff_sign, waiters, other_role_map):
 		return {"blocked": false, "yield_priority": false}
 
-	# Check if a PRIORITY vehicle is approaching a conflicting connector within the lookahead window
+	# Check if a higher-priority vehicle is approaching a conflicting connector within the lookahead window
 	for w_item in waiters:
 		var w: Dictionary = w_item
 		var other_v: VehicleAgent = w["v"]
@@ -188,10 +236,10 @@ func try_claim_reservation(
 	var conflicts: Array[Dictionary] = _conn_conflicts.get(conn_key, [] as Array[Dictionary])
 	var holders_map: Dictionary = _conflict_holders.get(nid, {})
 	var waiters: Array = _waiting_by_node.get(nid, [])
-	var other_role_map: Dictionary = _build_other_role_map(conflicts)
+	var other_role_map: Dictionary = _build_other_role_map(conn_key, conflicts)
 
 	# 1. Check whether any blocking conflict is currently locked by a DIFFERENT connector
-	#    (or by same connector while a conflicting stream has hit the anti-starvation wait limit).
+	#    (or by same connector while optional fairness timer has triggered).
 	var starved_conflict_waiting: bool = _has_starved_conflicting_waiter(v, waiters, other_role_map)
 	for crec in conflicts:
 		var cid: int = int(crec.get("conflict_id", -1))
@@ -200,11 +248,12 @@ func try_claim_reservation(
 		if starved_conflict_waiting and _is_conflict_held_by_any(holders_map, cid):
 			return false
 
-	# 2. If a leader on this exact connector is already occupying a conflict point (and no
-	#    conflicting approach has starved), follow naturally without losing to cross-traffic
-	#    tickets or ETA checks that are blocked by the leader anyway.
+	# 2. Same-connector active-stream platooning (bypasses MAX_PLATOON_SIZE on GREEN signals,
+	#    disabled on STOP signs, and checks oncoming priority on YIELD signs).
+	var is_green: bool = _is_conn_signal_green(conn_key)
+	var eff_sign: int = get_effective_sign(conn_key)
 	var can_join_stream: bool = _can_join_active_stream(
-		conn_key, holders_map, conflicts, starved_conflict_waiting
+		v, conn_key, holders_map, conflicts, starved_conflict_waiting, is_green, eff_sign, waiters, other_role_map
 	)
 
 	# 3. Arbitrate fresh entries against competing uncommitted vehicles on conflicting connectors
@@ -226,13 +275,14 @@ func try_claim_reservation(
 			var other_d_commit: float = float(w["d_commit"])
 			var other_ticket: int = int(w["ticket"])
 
-			# Anti-starvation fairness beats normal priority when one stream has waited long enough
-			if other_wait >= FAIRNESS_WAIT_SEC and v.junction_wait_time < FAIRNESS_WAIT_SEC:
-				return false
-			if v.junction_wait_time >= FAIRNESS_WAIT_SEC and other_wait < FAIRNESS_WAIT_SEC:
-				continue
+			# Optional anti-starvation fairness (disabled when fairness_wait_sec <= 0.0)
+			if fairness_wait_sec > 0.0:
+				if other_wait >= fairness_wait_sec and v.junction_wait_time < fairness_wait_sec:
+					return false
+				if v.junction_wait_time >= fairness_wait_sec and other_wait < fairness_wait_sec:
+					continue
 
-			# Straight / higher-priority traffic wins over turning traffic arriving nearby
+			# Higher sign rank / straight-over-turn priority beats yielding approaches
 			if my_role == ConflictDetector.PriorityRole.YIELD:
 				if other_eta <= PRIORITY_ETA_WINDOW or other_dist <= other_d_commit:
 					return false
@@ -315,6 +365,10 @@ func release_vehicle(v: VehicleAgent) -> void:
 	v.held_conflict_ids.clear()
 	v.arrival_ticket = 0
 	v.junction_wait_time = 0.0
+	v.stopped_at_node_id = ""
+	v.stop_dwell_timer = 0.0
+	v.is_stop_dwelling = false
+	v.is_signal_held = false
 
 func get_active_reservation_count() -> int:
 	var total: int = 0
@@ -356,26 +410,78 @@ func has_conflicting_double_lock() -> bool:
 # Internal Helpers
 # =============================================================================
 
-func _build_other_role_map(conflicts: Array[Dictionary]) -> Dictionary:
+func _is_conn_signal_green(conn_key: String) -> bool:
+	if signal_controller == null:
+		return false
+	return signal_controller.get_signal_state(conn_key) == TrafficSignalController.SignalState.GREEN
+
+# Sign rank hierarchy: NONE (2) > YIELD (1) > STOP (0).
+func _get_effective_sign_rank(conn_key: String) -> int:
+	var st: int = get_effective_sign(conn_key)
+	match st:
+		JunctionNode.SignType.STOP:
+			return 0
+		JunctionNode.SignType.YIELD:
+			return 1
+		_:
+			return 2
+
+func _compute_effective_priority_role(my_conn_key: String, other_conn_key: String, base_role: int) -> int:
+	var my_rank: int = _get_effective_sign_rank(my_conn_key)
+	var other_rank: int = _get_effective_sign_rank(other_conn_key)
+	if my_rank > other_rank:
+		return ConflictDetector.PriorityRole.PRIORITY
+	if my_rank < other_rank:
+		return ConflictDetector.PriorityRole.YIELD
+	# Equal STOP signs arbitrate strictly by arrival FIFO
+	if my_rank == 0:
+		return ConflictDetector.PriorityRole.EQUAL
+	return base_role
+
+func _build_other_role_map(my_conn_key: String, conflicts: Array[Dictionary]) -> Dictionary:
 	var out: Dictionary = {}
 	for crec in conflicts:
 		var ok: String = str(crec.get("other_conn_key", ""))
-		var role: int = int(crec.get("priority_role", ConflictDetector.PriorityRole.EQUAL))
+		var base_role: int = int(crec.get("priority_role", ConflictDetector.PriorityRole.EQUAL))
+		var role: int = _compute_effective_priority_role(my_conn_key, ok, base_role)
 		if not out.has(ok) or role < int(out[ok]):
 			out[ok] = role
 	return out
 
 func _can_join_active_stream(
+	v: VehicleAgent,
 	conn_key: String,
 	holders_map: Dictionary,
 	conflicts: Array[Dictionary],
-	starved_conflict_waiting: bool
+	starved_conflict_waiting: bool,
+	is_green: bool,
+	eff_sign: int,
+	waiters: Array,
+	other_role_map: Dictionary
 ) -> bool:
+	# Every car must halt individually at a STOP sign
+	if eff_sign == JunctionNode.SignType.STOP:
+		return false
 	if starved_conflict_waiting:
 		return false
 	var active_count: int = (_committed_by_conn[conn_key] as Array).size() if _committed_by_conn.has(conn_key) else 0
-	if active_count <= 0 or active_count >= MAX_PLATOON_SIZE:
+	if active_count <= 0:
 		return false
+	if not is_green and active_count >= MAX_PLATOON_SIZE:
+		return false
+	# On a YIELD sign, do not blindly trail a leader into oncoming priority traffic
+	if eff_sign == JunctionNode.SignType.YIELD:
+		for w_item in waiters:
+			var w: Dictionary = w_item
+			var other_v: VehicleAgent = w["v"]
+			if other_v == v or other_v.is_committed_to_junction:
+				continue
+			var ok: String = str(w["conn_key"])
+			if not other_role_map.has(ok):
+				continue
+			if int(other_role_map[ok]) == ConflictDetector.PriorityRole.YIELD:
+				if float(w["eta"]) <= PRIORITY_ETA_WINDOW or float(w["dist"]) <= float(w["d_commit"]):
+					return false
 	for crec in conflicts:
 		var cid: int = int(crec.get("conflict_id", -1))
 		if _is_conflict_held_by_same(holders_map, cid, conn_key):
@@ -412,14 +518,14 @@ func _has_starved_conflicting_waiter(
 	waiters: Array,
 	other_role_map: Dictionary
 ) -> bool:
-	if v.junction_wait_time >= FAIRNESS_WAIT_SEC:
+	if fairness_wait_sec <= 0.0 or v.junction_wait_time >= fairness_wait_sec:
 		return false
 	for w_item in waiters:
 		var w: Dictionary = w_item
 		var other_v: VehicleAgent = w["v"]
 		if other_v == v or other_v.is_committed_to_junction:
 			continue
-		if other_role_map.has(str(w["conn_key"])) and float(w["wait"]) >= FAIRNESS_WAIT_SEC:
+		if other_role_map.has(str(w["conn_key"])) and float(w["wait"]) >= fairness_wait_sec:
 			return true
 	return false
 

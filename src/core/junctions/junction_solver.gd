@@ -1372,6 +1372,11 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		node.kind = JunctionNode.NodeKind.ORPHAN
 		if not graph.is_preview_graph:
 			node.reset_to_default_connections()
+			node.port_signs.clear()
+			node.lights_enabled = false
+			node.always_green_conns.clear()
+			node.signal_phases.clear()
+			node.has_custom_signal_plan = false
 		return
 
 	if n_legs == 1:
@@ -1380,6 +1385,11 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		_apply_port_cutback(only_entry["port"], only_entry["seg"], 0.0)
 		if not graph.is_preview_graph:
 			node.reset_to_default_connections()
+			node.port_signs.clear()
+			node.lights_enabled = false
+			node.always_green_conns.clear()
+			node.signal_phases.clear()
+			node.has_custom_signal_plan = false
 		return
 
 	# Classify degree-2 nodes using localized world-space lane composition (not raw pattern string)
@@ -1401,6 +1411,11 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 			_apply_port_cutback(e1["port"], s1, 0.0)
 			if not graph.is_preview_graph:
 				node.reset_to_default_connections()
+				node.port_signs.clear()
+				node.lights_enabled = false
+				node.always_green_conns.clear()
+				node.signal_phases.clear()
+				node.has_custom_signal_plan = false
 			return
 		node.kind = JunctionNode.NodeKind.TRANSITION
 	else:
@@ -1590,7 +1605,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	# Step 4A: Generate ALL possible cross-port lane connections (fixed geometry pool)
 	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data)
 
-	# Compute default active connections, manual overrides, and conflict/reservation tables
+	# Compute default active connections, manual overrides, conflict tables, and control pruning
 	# ONLY on committed graphs — skipped during live cursor previews.
 	if not graph.is_preview_graph:
 		_resolve_lane_connection_states(node, leg_entries, mouth_data)
@@ -1660,7 +1675,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		node.is_degenerate = false
 		node.boundary_poly = clean_poly
 		node.boundary_polys = [clean_poly]
-		
+
 static func _resolve_lane_connection_states(
 	node: JunctionNode,
 	leg_entries: Array[Dictionary],
@@ -1755,6 +1770,9 @@ static func _resolve_lane_connection_states(
 		node.lane_conflicts.append(c_item)
 	node.connector_conflicts = conflict_res.get("by_connector", {})
 	node.connector_lengths = conflict_res.get("connector_lengths", {})
+
+	# 6. Prune stale port signs and inactive connectors from Phase 6 control config
+	node.prune_control_config()
 
 static func _clip_polygons_to_mouths(
 	polys: Array[PackedVector2Array],

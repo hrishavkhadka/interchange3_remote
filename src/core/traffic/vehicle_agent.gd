@@ -59,6 +59,12 @@ var held_conflict_ids: Array[int] = []
 var arrival_ticket: int = 0
 var junction_wait_time: float = 0.0
 
+# Phase 6 Traffic Signal & Stop/Yield Sign State
+var is_signal_held: bool = false
+var is_stop_dwelling: bool = false
+var stop_dwell_timer: float = 0.0
+var stopped_at_node_id: String = ""
+
 func current_track_id() -> int:
 	if step_idx < 0 or step_idx >= route_track_ids.size():
 		return -1
