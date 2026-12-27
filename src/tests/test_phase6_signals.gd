@@ -332,18 +332,19 @@ func _test_instant_red_dilemma_grace_and_red_hold() -> void:
 	var net: Dictionary = _build_four_way_cross()
 	var g: RoadGraph = net["graph"]
 	var center_node: JunctionNode = g.nodes[net["center"]]
-	var p_w_in: String = (net["w"] as RoadSegment).end_port_id
-	var p_e_out: String = (net["e"] as RoadSegment).start_port_id
-	var p_n_in: String = (net["n"] as RoadSegment).end_port_id
-	var p_s_out: String = (net["s"] as RoadSegment).start_port_id
-	var ck_we: String = _find_conn_key(center_node, p_w_in, p_e_out)
-	var ck_ns: String = _find_conn_key(center_node, p_n_in, p_s_out)
+	var p_w: String = (net["w"] as RoadSegment).end_port_id
+	var p_e: String = (net["e"] as RoadSegment).start_port_id
+	var p_n: String = (net["n"] as RoadSegment).end_port_id
+	var p_s: String = (net["s"] as RoadSegment).start_port_id
+	var ck_we: String = _find_conn_key(center_node, p_w, p_e)
+	var ck_ew: String = _find_conn_key(center_node, p_e, p_w)
+	var ck_ns: String = _find_conn_key(center_node, p_n, p_s)
 
 	center_node.lights_enabled = true
 	center_node.has_custom_signal_plan = true
 	center_node.signal_phases = [
-		{"name": "EW", "active_conns": [ck_we] as Array[String], "start_buffer": 0.0, "phase_duration": 1.0},
-		{"name": "NS", "active_conns": [ck_ns] as Array[String], "start_buffer": 0.0, "phase_duration": 5.0}
+		{"name": "EW", "active_conns": [ck_we, ck_ew] as Array[String], "start_buffer": 0.0, "phase_duration": 2.0},
+		{"name": "NS", "active_conns": [ck_ns] as Array[String], "start_buffer": 0.0, "phase_duration": 4.0}
 	]
 
 	var s_w: RoadSegment = net["w"]
@@ -356,36 +357,48 @@ func _test_instant_red_dilemma_grace_and_red_hold() -> void:
 	sim.rebuild_from_graph(g)
 	sim.running = true
 
-	# Advance clock right to 1.05s so EW flips instant-RED while fast car is inside braking distance
-	sim.signals.step(1.05)
-	_expect(sim.signals.get_signal_state(ck_we) == TrafficSignalController.SignalState.RED,
-		"EW connector flipped to instant RED at t=1.05s")
+	# Advance clock right to 2.05s so EW flips instant-RED
+	sim.signals.step(2.05)
+	_expect(
+		sim.signals.get_signal_state(ck_we) == TrafficSignalController.SignalState.RED
+		and sim.signals.get_signal_state(ck_ew) == TrafficSignalController.SignalState.RED,
+		"EW connectors flipped to instant RED at t=2.05s"
+	)
 
-	# Car 1: 4.5m from mouth at 12 m/s (cannot stop at max_decel=7.0 -> dilemma grace)
-	# Car 2: 32.0m from mouth at 10 m/s (can easily stop -> must hold on RED)
-	sim.try_spawn_between(n_west, n_east)
-	sim.try_spawn_between(n_west, n_east)
+	# Car 1 (West -> East): 4.5m from mouth at 12 m/s (inside braking distance -> dilemma grace)
+	var ok1: bool = sim.try_spawn_between(n_west, n_east)
+	_expect(ok1 and sim.vehicles.size() == 1, "Spawned fast dilemma-zone vehicle")
+
+	# Car 2 (East -> West): 32.0m from mouth at 10 m/s (plenty of room to stop -> must hold on RED)
+	var ok2: bool = sim.try_spawn_between(n_east, n_west)
+	_expect(ok2 and sim.vehicles.size() == 2, "Spawned opposing RED-hold vehicle")
+	if not ok1 or not ok2 or sim.vehicles.size() < 2:
+		return
+
 	var v_fast: VehicleAgent = sim.vehicles[0]
 	var v_hold: VehicleAgent = sim.vehicles[1]
-	var tr: LaneTrack = sim.route_graph.get_track(v_fast.current_track_id())
-	v_fast.s = maxf(0.0, tr.length - 4.5)
+	var tr_fast: LaneTrack = sim.route_graph.get_track(v_fast.current_track_id())
+	var tr_hold: LaneTrack = sim.route_graph.get_track(v_hold.current_track_id())
+	v_fast.s = maxf(0.0, tr_fast.length - 4.5)
 	v_fast.speed = 12.0
-	v_hold.s = maxf(0.0, tr.length - 32.0)
-	v_hold.speed = 10.0
 	v_fast.sync_world_pose(sim.route_graph)
+
+	v_hold.s = maxf(0.0, tr_hold.length - 32.0)
+	v_hold.speed = 10.0
 	v_hold.sync_world_pose(sim.route_graph)
 
 	var fast_entered_on_red: bool = false
 	var hold_stopped_on_red: bool = false
 
-	for _tick in range(900):
+	for _tick in range(1200):
 		sim.step(1.0 / 60.0)
-		var sig_now: int = sim.signals.get_signal_state(ck_we)
-		if sim.vehicles.has(v_fast) and sig_now == TrafficSignalController.SignalState.RED:
+		var sig_we: int = sim.signals.get_signal_state(ck_we)
+		var sig_ew: int = sim.signals.get_signal_state(ck_ew)
+		if sim.vehicles.has(v_fast) and sig_we == TrafficSignalController.SignalState.RED:
 			var tfc: LaneTrack = sim.route_graph.get_track(v_fast.current_track_id())
 			if tfc != null and tfc.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
 				fast_entered_on_red = true
-		if sim.vehicles.has(v_hold) and sig_now == TrafficSignalController.SignalState.RED:
+		if sim.vehicles.has(v_hold) and sig_ew == TrafficSignalController.SignalState.RED:
 			if v_hold.is_signal_held and v_hold.speed < 0.5:
 				hold_stopped_on_red = true
 		if sim.vehicles.is_empty():
@@ -395,7 +408,7 @@ func _test_instant_red_dilemma_grace_and_red_hold() -> void:
 		str(fast_entered_on_red), str(hold_stopped_on_red), sim.total_cleared
 	])
 	_expect(fast_entered_on_red, "Fast car inside braking distance cleared instant-RED via dilemma grace")
-	_expect(hold_stopped_on_red, "Following car with room to brake held cleanly at RED line")
+	_expect(hold_stopped_on_red, "Opposing car with room to brake held cleanly at RED line")
 	_expect(sim.total_cleared == 2, "Both dilemma-grace and RED-held cars completed route cleanly")
 
 func _test_serialization_undo_redo_and_edit_pruning() -> void:
@@ -404,11 +417,12 @@ func _test_serialization_undo_redo_and_edit_pruning() -> void:
 	var center_nid: String = net["center"]
 	var center_node: JunctionNode = g.nodes[center_nid]
 	var s_s: RoadSegment = net["s"]
+	var s_w: RoadSegment = net["w"]
 	var p_s_in: String = s_s.start_port_id
-	var p_w_in: String = (net["w"] as RoadSegment).end_port_id
+	var p_w_in: String = s_w.end_port_id
 	var p_e_out: String = (net["e"] as RoadSegment).start_port_id
 
-	# Configure signs, lights, offset, custom phase, and leave some connectors unassigned
+	# Configure signs, lights, offset, custom phases, and editable phase name
 	center_node.set_port_sign(p_s_in, JunctionNode.SignType.STOP)
 	center_node.set_port_sign(p_w_in, JunctionNode.SignType.YIELD)
 	center_node.lights_enabled = true
@@ -421,6 +435,7 @@ func _test_serialization_undo_redo_and_edit_pruning() -> void:
 		{"name": "OnlyWE", "active_conns": [ck_we] as Array[String], "start_buffer": 1.5, "phase_duration": 6.0},
 		{"name": "OnlySouth", "active_conns": [ck_se] as Array[String], "start_buffer": 0.0, "phase_duration": 5.0}
 	]
+	_expect(center_node.rename_signal_phase(0, "East-West Express"), "Renamed phase 0 cleanly")
 
 	var unassigned_before: Array[String] = center_node.get_unassigned_signal_conns()
 	_expect(unassigned_before.size() > 0,
@@ -435,10 +450,10 @@ func _test_serialization_undo_redo_and_edit_pruning() -> void:
 		"Snapshot preserved lights_enabled and signal_cycle_offset")
 	_expect(copy_node.get_port_sign(p_s_in) == JunctionNode.SignType.STOP and copy_node.get_port_sign(p_w_in) == JunctionNode.SignType.YIELD,
 		"Snapshot preserved port_signs")
-	_expect(copy_node.signal_phases.size() == 2 and copy_node.always_green_conns.has(ck_se),
-		"Snapshot preserved signal_phases and always_green_conns")
+	_expect(copy_node.signal_phases.size() == 2 and str(copy_node.signal_phases[0].get("name", "")) == "East-West Express" and copy_node.always_green_conns.has(ck_se),
+		"Snapshot preserved custom signal_phases, edited name, and always_green_conns")
 
-	# Push undo snapshot, demolish South leg -> solver must immediately prune South sign, South always-green, and emptied South phase
+	# Push undo snapshot, demolish South leg -> solver prunes South sign AND resets lights to 3-way default preset
 	g.push_undo_snapshot()
 	g.remove_segment(s_s.id)
 	var after_del: JunctionNode = g.nodes[center_nid]
@@ -446,14 +461,24 @@ func _test_serialization_undo_redo_and_edit_pruning() -> void:
 		"Demolishing South leg pruned South port sign immediately")
 	_expect(after_del.get_port_sign(p_w_in) == JunctionNode.SignType.YIELD,
 		"Surviving West port sign remained intact after South demolish")
-	_expect(not after_del.always_green_conns.has(ck_se),
-		"Demolishing South leg pruned deleted connector from always_green_conns")
-	_expect(after_del.signal_phases.size() == 1,
-		"Phase emptied by topology deletion was pruned cleanly (remaining=%d)" % after_del.signal_phases.size())
+	_expect(after_del.lights_enabled and not after_del.has_custom_signal_plan and after_del.always_green_conns.is_empty(),
+		"Demolishing a leg reset signalized junction to default preset")
+	_expect(after_del.signal_phases.size() == 3 and after_del.get_unassigned_signal_conns().is_empty(),
+		"Recalculated 3-way default preset covers all active connectors (phases=%d)" % after_del.signal_phases.size())
 
-	# Undo must restore everything identically
+	# Undo must restore custom plan, phase name, always_green_conns, and South sign identically
 	var did_undo: bool = g.undo()
 	var after_undo: JunctionNode = g.nodes[center_nid]
 	_expect(did_undo and after_undo.get_port_sign(p_s_in) == JunctionNode.SignType.STOP \
-		and after_undo.always_green_conns.has(ck_se) and after_undo.signal_phases.size() == 2,
-		"Undo restored pruned signs, always_green_conns, and signal_phases identically")
+		and after_undo.always_green_conns.has(ck_se) and after_undo.signal_phases.size() == 2 \
+		and str(after_undo.signal_phases[0].get("name", "")) == "East-West Express",
+		"Undo restored custom phases, renamed phase, always_green_conns, and signs identically")
+
+	# Upgrade West road (BF -> FFBB) -> solver must recalculate & reset to default preset with all new lanes covered
+	var seg_w_restored: RoadSegment = g.segments[s_w.id]
+	seg_w_restored.road_type = RoadType.from_pattern("FFBB", 3.5)
+	JunctionSolver.solve_junction(after_undo, g)
+	_expect(after_undo.lights_enabled and not after_undo.has_custom_signal_plan and after_undo.always_green_conns.is_empty(),
+		"Upgrading an attached road reset signalized junction to default preset")
+	_expect(after_undo.signal_phases.size() == 4 and after_undo.get_unassigned_signal_conns().is_empty(),
+		"Upgraded 4-way default preset covers all new lane connectors (phases=%d)" % after_undo.signal_phases.size())

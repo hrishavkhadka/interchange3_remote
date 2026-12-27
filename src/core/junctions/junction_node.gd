@@ -38,6 +38,7 @@ var signal_cycle_offset: float = 0.0
 var has_custom_signal_plan: bool = false
 var always_green_conns: Array[String] = [] # Active conn_keys that stay green across all phases
 var signal_phases: Array[Dictionary] = []  # [{name, active_conns: Array[String], start_buffer, phase_duration}]
+var signal_topology_sig: String = ""
 
 # Computed solver fields (populated by JunctionSolver)
 var kind: NodeKind = NodeKind.ORPHAN
@@ -485,11 +486,13 @@ func to_dict() -> Dictionary:
 		"signal_cycle_offset": signal_cycle_offset,
 		"has_custom_signal_plan": has_custom_signal_plan,
 		"always_green_conns": ag_copy,
-		"signal_phases": phases_copy
+		"signal_phases": phases_copy,
+		"signal_topology_sig": signal_topology_sig
 	}
 
 static func from_dict(d: Dictionary) -> JunctionNode:
 	var n := JunctionNode.new()
+	n.signal_topology_sig = str(d.get("signal_topology_sig", ""))
 	n.id = str(d.get("id", ""))
 	n.anchor_pos = d.get("anchor_pos", Vector3.ZERO)
 	var raw_pids: Array = d.get("port_ids", [])
@@ -499,7 +502,7 @@ static func from_dict(d: Dictionary) -> JunctionNode:
 	for k_item in raw_ov.keys():
 		n.manual_overrides[str(k_item)] = bool(raw_ov[k_item])
 	n.has_manual_overrides = not n.manual_overrides.is_empty()
-
+	
 	var raw_signs: Dictionary = d.get("port_signs", {})
 	for s_item in raw_signs.keys():
 		var st: int = int(raw_signs[s_item])
@@ -510,7 +513,7 @@ static func from_dict(d: Dictionary) -> JunctionNode:
 	n.signal_is_smart = bool(d.get("signal_is_smart", false))
 	n.signal_cycle_offset = maxf(0.0, float(d.get("signal_cycle_offset", 0.0)))
 	n.has_custom_signal_plan = bool(d.get("has_custom_signal_plan", false))
-
+	
 	var raw_ag: Array = d.get("always_green_conns", [])
 	for ag_item in raw_ag:
 		n.always_green_conns.append(str(ag_item))
@@ -529,3 +532,16 @@ static func from_dict(d: Dictionary) -> JunctionNode:
 			"phase_duration": maxf(0.1, float(p.get("phase_duration", DEFAULT_PHASE_DURATION)))
 		})
 	return n
+
+func rename_signal_phase(phase_idx: int, new_name: String) -> bool:
+	if phase_idx < 0 or phase_idx >= signal_phases.size():
+		return false
+	var cleaned: String = new_name.strip_edges()
+	if cleaned.is_empty():
+		cleaned = "Phase %d" % (phase_idx + 1)
+	var phase: Dictionary = signal_phases[phase_idx]
+	if str(phase.get("name", "")) == cleaned:
+		return false
+	phase["name"] = cleaned
+	has_custom_signal_plan = true
+	return true

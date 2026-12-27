@@ -3,10 +3,10 @@ extends Node3D
 
 # =============================================================================
 # Phase 6B: Junction Control Overlay & Tray (Signs + Regular Traffic Lights).
-# Keeps snap_placement_sandbox.gd lean by encapsulating:
-#   - Always-visible 3D Yield/Stop signs & live Red/Green signal heads
-#   - Interactive Signals (T) tool picking & phase/always-green curve highlights
-#   - Bottom-left Junction Control Tray UI with Undo/Redo snapshot support
+#   - Centered, single-layer 3D Yield/Stop signs & roadside live signal heads
+#   - Interactive Signals (T) picking & phase/always-green curve highlights
+#   - Bottom-left Junction Control Tray with editable phase names, live active
+#     phase border highlight, and panel-click deselection to live-phase preview
 # =============================================================================
 
 signal graph_modified
@@ -21,10 +21,12 @@ var _hover_junction_id: String = ""
 var _hover_port_id: String = ""
 var _hover_conn_key: String = ""
 var _edit_always_green_mode: bool = false
-var _selected_phase_idx: int = 0
+var _selected_phase_idx: int = -1 # -1 = deselected (highlights live active phase)
 
 var _is_syncing_ui: bool = false
 var _live_ui_accum: float = 0.0
+var _last_live_phase_idx: int = -2
+var _last_live_substate: int = -2
 
 # Dedicated 3D mesh (rebuilt on graph edit or live signal tick without touching static road mesh)
 var _mesh: ImmediateMesh = ImmediateMesh.new()
@@ -41,8 +43,13 @@ var _port_signs_row: HBoxContainer = null
 var _lights_section: VBoxContainer = null
 var _spin_offset: SpinBox = null
 var _btn_always_green_sel: Button = null
+var _phases_scroll: ScrollContainer = null
 var _phases_vbox: VBoxContainer = null
 var _hint_label: Label = null
+
+var _phase_boxes: Array[PanelContainer] = []
+var _phase_sel_buttons: Array[Button] = []
+var _phase_name_edits: Array[LineEdit] = []
 
 func setup(graph: RoadGraph, traffic_sim: TrafficSimulation, hud_layer: CanvasLayer) -> void:
 	_graph = graph
@@ -71,6 +78,8 @@ func set_tool_active(active: bool) -> void:
 	_hover_conn_key = ""
 	if not _tool_active:
 		_edit_junction_id = ""
+		_selected_phase_idx = -1
+		_edit_always_green_mode = false
 	_sync_panel_full()
 	sync_live_visuals()
 
@@ -91,7 +100,7 @@ func tick_live_ui(delta: float) -> void:
 	_live_ui_accum += delta
 	if _live_ui_accum >= 0.15:
 		_live_ui_accum = 0.0
-		_update_live_status_label()
+		_update_live_status_and_borders()
 
 # =============================================================================
 # 3D Mouse Interaction (Signals Tool)
@@ -109,8 +118,8 @@ func handle_mouse_motion(hit_pos: Vector3) -> void:
 	_hover_conn_key = ""
 
 	if edit_node != null:
-		_hover_port_id = _pick_port_sign_badge(edit_node, cur_2d, 1.85)
-		if _hover_port_id.is_empty() and edit_node.lights_enabled:
+		_hover_port_id = _pick_port_sign_badge(edit_node, cur_2d, 2.2)
+		if _hover_port_id.is_empty() and edit_node.lights_enabled and _has_curve_edit_target():
 			_hover_conn_key = _pick_active_connector_key(edit_node, cur_2d, 0.45)
 
 	var new_sig: String = "%s|%s|%s" % [_hover_junction_id, _hover_port_id, _hover_conn_key]
@@ -125,13 +134,13 @@ func handle_left_click(hit_pos: Vector3) -> void:
 
 	if edit_node != null:
 		# 1. Click on an incoming port sign badge -> cycle NONE -> YIELD -> STOP -> NONE
-		var hit_pid: String = _pick_port_sign_badge(edit_node, cur_2d, 1.85)
+		var hit_pid: String = _pick_port_sign_badge(edit_node, cur_2d, 2.2)
 		if not hit_pid.is_empty():
 			_cycle_port_sign(edit_node, hit_pid)
 			return
 
-		# 2. When Lights ON: click on an active connector curve -> toggle in Always Green or selected Phase
-		if edit_node.lights_enabled:
+		# 2. When Lights ON and a phase/Always Green box is selected: toggle connector curve
+		if edit_node.lights_enabled and _has_curve_edit_target():
 			var hit_ckey: String = _pick_active_connector_key(edit_node, cur_2d, 0.45)
 			if not hit_ckey.is_empty():
 				_toggle_connector_in_active_target(edit_node, hit_ckey)
@@ -141,7 +150,8 @@ func handle_left_click(hit_pos: Vector3) -> void:
 	var hit_jid: String = _find_editable_junction_at(hit_pos)
 	if hit_jid != _edit_junction_id:
 		_edit_junction_id = hit_jid
-		_selected_phase_idx = 0
+		var next_node: JunctionNode = _get_edit_node()
+		_selected_phase_idx = 0 if (next_node != null and next_node.lights_enabled and not next_node.signal_phases.is_empty()) else -1
 		_edit_always_green_mode = false
 		_hover_port_id = ""
 		_hover_conn_key = ""
@@ -157,11 +167,16 @@ func handle_right_click() -> void:
 		return
 	if not _edit_junction_id.is_empty():
 		_edit_junction_id = ""
+		_selected_phase_idx = -1
+		_edit_always_green_mode = false
 		_hover_port_id = ""
 		_hover_conn_key = ""
 		_sync_panel_full()
 		sync_live_visuals()
 		print("[CONTROL] Deselected junction")
+
+func _has_curve_edit_target() -> bool:
+	return _edit_always_green_mode or _selected_phase_idx >= 0
 
 # =============================================================================
 # Mutations (All Undo/Redo Snapshot Protected)
@@ -183,9 +198,9 @@ func _toggle_connector_in_active_target(node: JunctionNode, conn_key: String) ->
 		graph_modified.emit()
 		return
 
-	if node.signal_phases.is_empty():
+	if _selected_phase_idx < 0 or _selected_phase_idx >= node.signal_phases.size():
 		return
-	var idx: int = clampi(_selected_phase_idx, 0, node.signal_phases.size() - 1)
+	var idx: int = _selected_phase_idx
 	_graph.push_undo_snapshot()
 	var in_phase: bool = node.toggle_conn_in_phase(idx, conn_key)
 	print("[CONTROL] ", node.id, " Phase ", idx + 1, " ", conn_key, " => ", ("ON" if in_phase else "OFF"))
@@ -200,7 +215,7 @@ func _on_lights_toggled() -> void:
 		return
 	_graph.push_undo_snapshot()
 	node.set_lights_enabled(_btn_lights_toggle.button_pressed)
-	_selected_phase_idx = 0
+	_selected_phase_idx = 0 if (node.lights_enabled and not node.signal_phases.is_empty()) else -1
 	_edit_always_green_mode = false
 	print("[CONTROL] ", node.id, " Lights=", node.lights_enabled, " phases=", node.signal_phases.size())
 	_sync_panel_full()
@@ -212,7 +227,7 @@ func _on_apply_preset(preset: int) -> void:
 		return
 	_graph.push_undo_snapshot()
 	node.apply_signal_preset(preset)
-	_selected_phase_idx = 0
+	_selected_phase_idx = 0 if not node.signal_phases.is_empty() else -1
 	_edit_always_green_mode = false
 	var pname: String = "Cycle Entries" if preset == JunctionNode.SignalPreset.CYCLE_ENTRIES else "Cycle Exits"
 	print("[CONTROL] ", node.id, " applied preset ", pname, " (", node.signal_phases.size(), " phases)")
@@ -242,15 +257,94 @@ func _on_offset_changed(val: float) -> void:
 	graph_modified.emit()
 
 func _on_select_always_green_mode() -> void:
-	_edit_always_green_mode = true
-	_sync_panel_full()
+	if _btn_always_green_sel != null and _btn_always_green_sel.button_pressed:
+		_edit_always_green_mode = true
+		_selected_phase_idx = -1
+	else:
+		_edit_always_green_mode = false
+		_selected_phase_idx = -1
+	_hover_conn_key = ""
+	_refresh_phase_box_styles()
+	_update_hint_text()
 	sync_live_visuals()
 
-func _on_select_phase(idx: int) -> void:
+func _on_phase_sel_button_pressed(idx: int, btn: Button) -> void:
+	if btn != null and not btn.button_pressed:
+		_deselect_phase_box()
+	else:
+		_select_phase_in_place(idx)
+
+func _select_phase_in_place(idx: int) -> void:
+	var node: JunctionNode = _get_edit_node()
+	if node == null or idx < 0 or idx >= node.signal_phases.size():
+		return
+	if not _edit_always_green_mode and _selected_phase_idx == idx:
+		return
 	_edit_always_green_mode = false
 	_selected_phase_idx = idx
-	_sync_panel_full()
+	_hover_conn_key = ""
+	_refresh_phase_box_styles()
+	_update_hint_text()
 	sync_live_visuals()
+
+func _deselect_phase_box(release_ui_focus: bool = true) -> void:
+	if release_ui_focus:
+		var vp: Viewport = get_viewport()
+		if vp != null:
+			var focus_owner: Control = vp.gui_get_focus_owner()
+			if focus_owner != null and _panel != null and _panel.is_ancestor_of(focus_owner):
+				focus_owner.release_focus()
+	if _selected_phase_idx == -1 and not _edit_always_green_mode:
+		return
+	_selected_phase_idx = -1
+	_edit_always_green_mode = false
+	_hover_conn_key = ""
+	_refresh_phase_box_styles()
+	_update_hint_text()
+	sync_live_visuals()
+
+func _on_panel_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			_deselect_phase_box(true)
+
+func _on_phase_box_gui_input(event: InputEvent, idx: int, box: PanelContainer) -> void:
+	if event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			_select_phase_in_place(idx)
+			box.accept_event()
+
+func _on_phase_name_submitted(new_text: String, idx: int, edit: LineEdit) -> void:
+	_commit_phase_name(new_text, idx, edit)
+	if edit != null:
+		edit.release_focus()
+
+func _on_phase_name_focus_exited(idx: int, edit: LineEdit) -> void:
+	if edit != null:
+		_commit_phase_name(edit.text, idx, edit)
+
+func _commit_phase_name(raw_text: String, idx: int, edit: LineEdit) -> void:
+	if _is_syncing_ui:
+		return
+	var node: JunctionNode = _get_edit_node()
+	if node == null or idx < 0 or idx >= node.signal_phases.size():
+		return
+	var cleaned: String = raw_text.strip_edges()
+	if cleaned.is_empty():
+		cleaned = "Phase %d" % (idx + 1)
+	var cur_name: String = str(node.signal_phases[idx].get("name", ""))
+	if cur_name == cleaned:
+		if edit != null and edit.text != cleaned:
+			edit.text = cleaned
+		return
+	_graph.push_undo_snapshot()
+	node.rename_signal_phase(idx, cleaned)
+	if edit != null:
+		edit.text = cleaned
+	_update_live_status_and_borders()
+	graph_modified.emit()
 
 func _on_phase_buffer_changed(val: float, idx: int) -> void:
 	if _is_syncing_ui:
@@ -296,7 +390,10 @@ func _on_remove_phase(idx: int) -> void:
 		return
 	_graph.push_undo_snapshot()
 	node.remove_signal_phase(idx)
-	_selected_phase_idx = clampi(_selected_phase_idx, 0, maxi(0, node.signal_phases.size() - 1))
+	if node.signal_phases.is_empty():
+		_selected_phase_idx = -1
+	elif _selected_phase_idx >= 0:
+		_selected_phase_idx = clampi(_selected_phase_idx, 0, node.signal_phases.size() - 1)
 	_sync_panel_full()
 	graph_modified.emit()
 
@@ -322,11 +419,12 @@ func _build_ui_tray() -> void:
 	_panel.anchor_top = 1.0
 	_panel.anchor_bottom = 1.0
 	_panel.offset_left = 12.0
-	_panel.offset_top = -340.0
+	_panel.offset_top = -360.0
 	_panel.offset_bottom = -12.0
-	_panel.custom_minimum_size = Vector2(440.0, 0.0)
+	_panel.custom_minimum_size = Vector2(500.0, 0.0)
 	_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	_panel.visible = false
+	_panel.gui_input.connect(_on_panel_gui_input)
 	_hud_layer.add_child(_panel)
 
 	var root_vb := VBoxContainer.new()
@@ -404,6 +502,7 @@ func _build_ui_tray() -> void:
 	_spin_offset.step = 0.5
 	_spin_offset.custom_minimum_size = Vector2(72.0, 0.0)
 	_spin_offset.value_changed.connect(_on_offset_changed)
+	_spin_offset.get_line_edit().focus_entered.connect(_deselect_phase_box.bind(false))
 	off_row.add_child(_spin_offset)
 
 	_warn_label = Label.new()
@@ -414,19 +513,21 @@ func _build_ui_tray() -> void:
 	# Always Green box (pinned ABOVE phases)
 	_btn_always_green_sel = Button.new()
 	_btn_always_green_sel.toggle_mode = true
-	_btn_always_green_sel.text = "Always Green (0) — click curves to toggle"
+	_btn_always_green_sel.text = "Always Green (0)"
 	_btn_always_green_sel.pressed.connect(_on_select_always_green_mode)
 	_lights_section.add_child(_btn_always_green_sel)
 
 	# Scrollable phases list
-	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(420.0, 130.0)
-	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	_lights_section.add_child(scroll)
+	_phases_scroll = ScrollContainer.new()
+	_phases_scroll.custom_minimum_size = Vector2(480.0, 150.0)
+	_phases_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_phases_scroll.gui_input.connect(_on_panel_gui_input)
+	_lights_section.add_child(_phases_scroll)
 
 	_phases_vbox = VBoxContainer.new()
 	_phases_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	scroll.add_child(_phases_vbox)
+	_phases_vbox.add_theme_constant_override("separation", 4)
+	_phases_scroll.add_child(_phases_vbox)
 
 	var add_row := HBoxContainer.new()
 	_lights_section.add_child(add_row)
@@ -436,7 +537,7 @@ func _build_ui_tray() -> void:
 	add_row.add_child(btn_add_phase)
 
 	_hint_label = Label.new()
-	_hint_label.text = "Click a port badge to cycle Sign | Right-click deselects"
+	_hint_label.text = "Click a road sign to cycle Sign | Right-click deselects"
 	root_vb.add_child(_hint_label)
 
 func _sync_panel_full() -> void:
@@ -447,6 +548,11 @@ func _sync_panel_full() -> void:
 		return
 
 	_is_syncing_ui = true
+	_phase_boxes.clear()
+	_phase_sel_buttons.clear()
+	_phase_name_edits.clear()
+	_last_live_phase_idx = -2
+	_last_live_substate = -2
 
 	var node: JunctionNode = _get_edit_node()
 	if node == null:
@@ -487,33 +593,48 @@ func _sync_panel_full() -> void:
 		var unassigned: Array[String] = node.get_unassigned_signal_conns()
 		_warn_label.text = ("! %d unassigned" % unassigned.size()) if not unassigned.is_empty() else ""
 
-		_btn_always_green_sel.set_pressed_no_signal(_edit_always_green_mode)
-		_btn_always_green_sel.text = "%sAlways Green (%d)" % [
-			">> " if _edit_always_green_mode else "",
-			node.always_green_conns.size()
-		]
+		if node.signal_phases.is_empty():
+			_selected_phase_idx = -1
+		elif _selected_phase_idx >= node.signal_phases.size():
+			_selected_phase_idx = node.signal_phases.size() - 1
 
-		# Rebuild phase rows
+		# Rebuild phase boxes
 		_clear_container_children(_phases_vbox)
-		if not node.signal_phases.is_empty():
-			_selected_phase_idx = clampi(_selected_phase_idx, 0, node.signal_phases.size() - 1)
-		else:
-			_selected_phase_idx = 0
-
 		for i in range(node.signal_phases.size()):
 			var phase: Dictionary = node.signal_phases[i]
+			var box := PanelContainer.new()
+			box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			box.gui_input.connect(_on_phase_box_gui_input.bind(i, box))
+			_phases_vbox.add_child(box)
+			_phase_boxes.append(box)
+
 			var row := HBoxContainer.new()
-			_phases_vbox.add_child(row)
+			row.add_theme_constant_override("separation", 4)
+			box.add_child(row)
 
 			var p_conns: Array = phase.get("active_conns", [])
 			var is_sel: bool = (not _edit_always_green_mode) and (i == _selected_phase_idx)
+
 			var btn_sel := Button.new()
 			btn_sel.toggle_mode = true
 			btn_sel.set_pressed_no_signal(is_sel)
-			btn_sel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-			btn_sel.text = "%s%s (%d)" % [">> " if is_sel else "", str(phase.get("name", "Phase %d" % (i + 1))), p_conns.size()]
-			btn_sel.pressed.connect(_on_select_phase.bind(i))
+			btn_sel.custom_minimum_size = Vector2(64.0, 0.0)
+			btn_sel.text = "%s#%d (%d)" % [">> " if is_sel else "", i + 1, p_conns.size()]
+			btn_sel.tooltip_text = "Select Phase %d to toggle curves (click again to view live phase)" % (i + 1)
+			btn_sel.pressed.connect(_on_phase_sel_button_pressed.bind(i, btn_sel))
 			row.add_child(btn_sel)
+			_phase_sel_buttons.append(btn_sel)
+
+			var name_edit := LineEdit.new()
+			name_edit.text = str(phase.get("name", "Phase %d" % (i + 1)))
+			name_edit.placeholder_text = "Phase name"
+			name_edit.custom_minimum_size = Vector2(105.0, 0.0)
+			name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			name_edit.focus_entered.connect(_select_phase_in_place.bind(i))
+			name_edit.text_submitted.connect(_on_phase_name_submitted.bind(i, name_edit))
+			name_edit.focus_exited.connect(_on_phase_name_focus_exited.bind(i, name_edit))
+			row.add_child(name_edit)
+			_phase_name_edits.append(name_edit)
 
 			var l_buf := Label.new()
 			l_buf.text = "Buf"
@@ -523,9 +644,10 @@ func _sync_panel_full() -> void:
 			sp_buf.min_value = 0.0
 			sp_buf.max_value = 30.0
 			sp_buf.step = 0.5
-			sp_buf.custom_minimum_size = Vector2(64.0, 0.0)
+			sp_buf.custom_minimum_size = Vector2(62.0, 0.0)
 			sp_buf.set_value_no_signal(float(phase.get("start_buffer", JunctionNode.DEFAULT_PHASE_START_BUFFER)))
 			sp_buf.value_changed.connect(_on_phase_buffer_changed.bind(i))
+			sp_buf.get_line_edit().focus_entered.connect(_select_phase_in_place.bind(i))
 			row.add_child(sp_buf)
 
 			var l_dur := Label.new()
@@ -536,9 +658,10 @@ func _sync_panel_full() -> void:
 			sp_dur.min_value = 0.5
 			sp_dur.max_value = 60.0
 			sp_dur.step = 0.5
-			sp_dur.custom_minimum_size = Vector2(64.0, 0.0)
+			sp_dur.custom_minimum_size = Vector2(62.0, 0.0)
 			sp_dur.set_value_no_signal(float(phase.get("phase_duration", JunctionNode.DEFAULT_PHASE_DURATION)))
 			sp_dur.value_changed.connect(_on_phase_duration_changed.bind(i))
+			sp_dur.get_line_edit().focus_entered.connect(_select_phase_in_place.bind(i))
 			row.add_child(sp_dur)
 
 			var btn_up := Button.new()
@@ -558,14 +681,91 @@ func _sync_panel_full() -> void:
 			btn_del.pressed.connect(_on_remove_phase.bind(i))
 			row.add_child(btn_del)
 
-		_hint_label.text = "Click curves to toggle in selected phase/Always Green | Click port badge for Sign"
-	else:
-		_hint_label.text = "Click port badge (or buttons above) to cycle NONE -> YIELD -> STOP"
+		_refresh_phase_box_styles()
 
-	_update_live_status_label()
+	_update_hint_text()
+	_update_live_status_and_borders()
 	_is_syncing_ui = false
 
-func _update_live_status_label() -> void:
+func _update_hint_text() -> void:
+	if _hint_label == null:
+		return
+	var node: JunctionNode = _get_edit_node()
+	if node == null:
+		_hint_label.text = "Click any Junction or Transition to edit Signs & Traffic Lights"
+	elif not node.lights_enabled:
+		_hint_label.text = "Click road sign (or buttons above) to cycle NONE -> YIELD -> STOP"
+	elif _has_curve_edit_target():
+		_hint_label.text = "Click curves to toggle | Click panel background to deselect & view live phase"
+	else:
+		_hint_label.text = "Viewing LIVE active phase | Click any phase box or Always Green to edit curves"
+
+func _refresh_phase_box_styles() -> void:
+	var node: JunctionNode = _get_edit_node()
+	if node == null or not node.lights_enabled:
+		return
+
+	var live_idx: int = -1
+	var live_sub: int = TrafficSignalController.PhaseSubstate.INACTIVE
+	if _traffic_sim != null:
+		var info: Dictionary = _traffic_sim.signals.get_node_runtime_info(node.id)
+		if bool(info.get("signalized", false)):
+			live_idx = int(info.get("phase_idx", -1))
+			live_sub = int(info.get("substate", TrafficSignalController.PhaseSubstate.INACTIVE))
+
+	_last_live_phase_idx = live_idx
+	_last_live_substate = live_sub
+
+	if _btn_always_green_sel != null:
+		_btn_always_green_sel.set_pressed_no_signal(_edit_always_green_mode)
+		_btn_always_green_sel.text = "%sAlways Green (%d)" % [
+			">> " if _edit_always_green_mode else "",
+			node.always_green_conns.size()
+		]
+
+	for i in range(_phase_boxes.size()):
+		if i >= node.signal_phases.size():
+			break
+		var box: PanelContainer = _phase_boxes[i]
+		var is_sel: bool = (not _edit_always_green_mode) and (i == _selected_phase_idx)
+		var is_live: bool = (i == live_idx)
+
+		var sb := StyleBoxFlat.new()
+		sb.corner_radius_top_left = 4
+		sb.corner_radius_top_right = 4
+		sb.corner_radius_bottom_left = 4
+		sb.corner_radius_bottom_right = 4
+		sb.content_margin_left = 5
+		sb.content_margin_right = 5
+		sb.content_margin_top = 3
+		sb.content_margin_bottom = 3
+
+		if is_sel:
+			sb.bg_color = Color(0.18, 0.30, 0.44, 0.92)
+		elif is_live:
+			sb.bg_color = Color(0.12, 0.22, 0.16, 0.86)
+		else:
+			sb.bg_color = Color(0.14, 0.16, 0.20, 0.72)
+
+		if is_live:
+			sb.border_color = Color(1.0, 0.78, 0.18, 1.0) if live_sub == TrafficSignalController.PhaseSubstate.START_BUFFER else Color(0.18, 0.96, 0.42, 1.0)
+			sb.set_border_width_all(3)
+		elif is_sel:
+			sb.border_color = Color(0.45, 0.84, 1.0, 0.96)
+			sb.set_border_width_all(2)
+		else:
+			sb.border_color = Color(0.32, 0.36, 0.44, 0.65)
+			sb.set_border_width_all(1)
+
+		box.add_theme_stylebox_override("panel", sb)
+
+		if i < _phase_sel_buttons.size():
+			var p_conns: Array = node.signal_phases[i].get("active_conns", [])
+			var btn: Button = _phase_sel_buttons[i]
+			btn.set_pressed_no_signal(is_sel)
+			btn.text = "%s#%d (%d)" % [">> " if is_sel else "", i + 1, p_conns.size()]
+
+func _update_live_status_and_borders() -> void:
 	if _live_label == null or not _live_label.visible or _traffic_sim == null:
 		return
 	var node: JunctionNode = _get_edit_node()
@@ -574,6 +774,8 @@ func _update_live_status_label() -> void:
 	var info: Dictionary = _traffic_sim.signals.get_node_runtime_info(node.id)
 	if not bool(info.get("signalized", false)):
 		_live_label.text = "Live: No active phases"
+		if _last_live_phase_idx != -1:
+			_refresh_phase_box_styles()
 		return
 	var p_idx: int = int(info.get("phase_idx", 0))
 	var sub: int = int(info.get("substate", TrafficSignalController.PhaseSubstate.INACTIVE))
@@ -585,9 +787,11 @@ func _update_live_status_label() -> void:
 		p_name, sub_str, float(info.get("phase_elapsed", 0.0)),
 		float(info.get("phase_total", 0.0)), float(info.get("total_cycle", 0.0))
 	]
+	if p_idx != _last_live_phase_idx or sub != _last_live_substate:
+		_refresh_phase_box_styles()
 
 # =============================================================================
-# 3D Rendering (Signs, Live Signal Heads, and Edit-Mode Phase Ribbons)
+# 3D Rendering (Centered Signs, Live Signal Heads, and Phase Ribbons)
 # =============================================================================
 
 func sync_live_visuals() -> void:
@@ -611,7 +815,7 @@ func sync_live_visuals() -> void:
 		if _tool_active and node.id == _hover_junction_id and not is_edited:
 			_append_node_border_tris(node, tri_verts, tri_cols, Color(0.28, 0.92, 0.72, 0.85), 0.14, 0.082)
 
-		# 2. Always-visible Port Signs (plus clickable empty slots on the edited junction)
+		# 2. Always-visible centered Port Signs (plus clickable empty slots on the edited junction)
 		for pid in node.port_ids:
 			var st: int = node.get_port_sign(pid)
 			var is_hov_port: bool = is_edited and (pid == _hover_port_id)
@@ -627,7 +831,7 @@ func sync_live_visuals() -> void:
 		if node.lights_enabled and _traffic_sim != null:
 			_append_node_traffic_lights_3d(node, tri_verts, tri_cols)
 
-		# 4. Edit-mode Junction Border + Phase / Always-Green Connector Ribbons
+		# 4. Edit-mode Junction Border + Phase / Always-Green / Live-Phase Connector Ribbons
 		if is_edited:
 			_append_edited_junction_overlay(node, tri_verts, tri_cols)
 
@@ -651,25 +855,40 @@ func _append_edited_junction_overlay(
 	var sel_set: Dictionary = {}
 	var ag_set: Dictionary = {}
 	var unassigned_set: Dictionary = {}
+	var live_preview_mode: bool = false
+	var live_in_buffer: bool = false
 
 	if node.lights_enabled:
 		for ag_ck in node.always_green_conns:
 			ag_set[ag_ck] = true
 		for un_ck in node.get_unassigned_signal_conns():
 			unassigned_set[un_ck] = true
+
 		if _edit_always_green_mode:
 			sel_set = ag_set
 		elif _selected_phase_idx >= 0 and _selected_phase_idx < node.signal_phases.size():
 			var raw_c: Array = node.signal_phases[_selected_phase_idx].get("active_conns", [])
 			for c_item in raw_c:
 				sel_set[str(c_item)] = true
+		else:
+			# Deselected state: highlight connectors belonging to the CURRENT LIVE ACTIVE PHASE
+			live_preview_mode = true
+			if _traffic_sim != null:
+				var info: Dictionary = _traffic_sim.signals.get_node_runtime_info(node.id)
+				if bool(info.get("signalized", false)):
+					var live_idx: int = int(info.get("phase_idx", -1))
+					live_in_buffer = (int(info.get("substate", TrafficSignalController.PhaseSubstate.INACTIVE)) == TrafficSignalController.PhaseSubstate.START_BUFFER)
+					if live_idx >= 0 and live_idx < node.signal_phases.size():
+						var raw_live: Array = node.signal_phases[live_idx].get("active_conns", [])
+						for c_item in raw_live:
+							sel_set[str(c_item)] = true
 
 	for conn in node.active_lane_connections:
 		var ckey: String = LaneConnectorAlgo.make_connection_key(
 			str(conn["from_port_id"]), int(conn["from_lane"]),
 			str(conn["to_port_id"]), int(conn["to_lane"])
 		)
-		var is_hov: bool = (ckey == _hover_conn_key)
+		var is_hov: bool = (not live_preview_mode) and (ckey == _hover_conn_key)
 		var col: Color = Color(0.45, 0.62, 0.78, 0.42)
 		var hw: float = 0.13
 		var y: float = 0.098
@@ -685,6 +904,26 @@ func _append_edited_junction_overlay(
 				hw = 0.23
 				y = 0.112
 				chev = true
+			elif live_preview_mode:
+				if in_ag:
+					col = Color(0.18, 0.96, 0.88, 0.94)
+					hw = 0.19
+					y = 0.107
+					chev = true
+				elif in_sel:
+					col = Color(1.0, 0.78, 0.18, 0.92) if live_in_buffer else Color(0.16, 0.96, 0.42, 0.95)
+					hw = 0.19
+					y = 0.106
+					chev = true
+				elif is_unassigned:
+					col = Color(1.0, 0.38, 0.14, 0.78)
+					hw = 0.15
+					y = 0.102
+					chev = true
+				else:
+					col = Color(0.48, 0.54, 0.62, 0.26)
+					hw = 0.11
+					y = 0.096
 			elif in_sel:
 				col = Color(0.18, 0.96, 0.88, 0.94) if _edit_always_green_mode else Color(0.16, 0.96, 0.42, 0.94)
 				hw = 0.19
@@ -770,7 +1009,6 @@ func _append_node_traffic_lights_3d(
 
 			var bar_center: Vector2 = apos + out2 * 0.45
 			if ng > 0 and nr > 0:
-				# Split phase on same lane: draw half green + half red stop bar
 				_append_quad_2d(tri_verts, tri_cols, bar_center - right2 * 0.55, right2, out2, 0.55, 0.26, 0.128, col_green)
 				_append_quad_2d(tri_verts, tri_cols, bar_center + right2 * 0.55, right2, out2, 0.55, 0.26, 0.128, col_red)
 			else:
@@ -780,11 +1018,11 @@ func _append_node_traffic_lights_3d(
 		if not has_in:
 			continue
 
-		# 3D roadside traffic-light post + dual glowing lens housing at port curb
-		var anchor_info: Dictionary = _compute_port_sign_anchor(pid)
-		if not bool(anchor_info.get("valid", false)):
+		# Roadside traffic-light post + glowing lens housing at port curb
+		var curb_info: Dictionary = _compute_port_curb_anchor(pid)
+		if not bool(curb_info.get("valid", false)):
 			continue
-		var post_2d: Vector2 = (anchor_info["pos"] as Vector2) - out2 * 1.15
+		var post_2d: Vector2 = curb_info["pos"]
 		_append_vertical_post(tri_verts, tri_cols, post_2d, 0.05, 2.75, 0.10, col_housing)
 		_append_disc_tris(tri_verts, tri_cols, post_2d, 0.62, 2.78, col_housing, 14)
 
@@ -792,7 +1030,6 @@ func _append_node_traffic_lights_3d(
 		var pr: int = int(port_red.get(pid, 0))
 		var top_col: Color = col_green if (pg > 0 and pr == 0) else (col_red if pr > 0 else Color(0.35, 0.35, 0.40, 0.9))
 		if pg > 0 and pr > 0:
-			# Split-phase top housing: side-by-side green & red lamps
 			_append_disc_tris(tri_verts, tri_cols, post_2d - right2 * 0.24, 0.26, 2.82, col_green, 12)
 			_append_disc_tris(tri_verts, tri_cols, post_2d + right2 * 0.24, 0.26, 2.82, col_red, 12)
 		else:
@@ -805,32 +1042,26 @@ func _append_sign_3d(
 	sign_type: int,
 	is_hovered: bool
 ) -> void:
-	var pole_col := Color(0.22, 0.24, 0.28, 0.96)
+	# Single flat ground badge centered on the road leg (no duplicate stacked sign)
 	if is_hovered:
-		_append_disc_tris(tri_verts, tri_cols, pos2, 1.25, 0.122, Color(1.0, 1.0, 1.0, 0.85), 16)
+		_append_disc_tris(tri_verts, tri_cols, pos2, 1.85, 0.130, Color(1.0, 1.0, 1.0, 0.86), 20)
 
 	if sign_type == JunctionNode.SignType.NONE:
-		var slot_col := Color(0.45, 0.52, 0.62, 0.65) if is_hovered else Color(0.30, 0.36, 0.45, 0.48)
-		_append_disc_tris(tri_verts, tri_cols, pos2, 0.85, 0.125, slot_col, 14)
+		var slot_col := Color(0.48, 0.58, 0.70, 0.72) if is_hovered else Color(0.30, 0.36, 0.46, 0.52)
+		_append_disc_tris(tri_verts, tri_cols, pos2, 1.18, 0.134, slot_col, 18)
 		return
-
-	_append_vertical_post(tri_verts, tri_cols, pos2, 0.05, 2.05, 0.09, pole_col)
 
 	if sign_type == JunctionNode.SignType.STOP:
 		var col_red := Color(0.96, 0.14, 0.16, 0.98)
 		var col_white := Color(0.98, 0.98, 0.98, 0.98)
-		# Top-down ground badge + elevated 3D octagon plate
-		for y_lvl in [0.128, 2.08]:
-			_append_regular_poly(tri_verts, tri_cols, pos2, 0.92, 8, PI / 8.0, y_lvl, col_white)
-			_append_regular_poly(tri_verts, tri_cols, pos2, 0.78, 8, PI / 8.0, y_lvl + 0.008, col_red)
-			_append_quad_2d(tri_verts, tri_cols, pos2, Vector2.RIGHT, Vector2.DOWN, 0.46, 0.11, y_lvl + 0.015, col_white)
+		_append_regular_poly(tri_verts, tri_cols, pos2, 1.52, 8, PI / 8.0, 0.134, col_white)
+		_append_regular_poly(tri_verts, tri_cols, pos2, 1.30, 8, PI / 8.0, 0.138, col_red)
+		_append_quad_2d(tri_verts, tri_cols, pos2, Vector2.RIGHT, Vector2.DOWN, 0.76, 0.18, 0.142, col_white)
 	elif sign_type == JunctionNode.SignType.YIELD:
 		var col_red := Color(0.96, 0.18, 0.16, 0.98)
 		var col_white := Color(0.98, 0.96, 0.92, 0.98)
-		# Inverted yield triangle (ground badge + elevated 3D plate)
-		for y_lvl in [0.128, 2.08]:
-			_append_regular_poly(tri_verts, tri_cols, pos2, 1.02, 3, PI * 0.5, y_lvl, col_red)
-			_append_regular_poly(tri_verts, tri_cols, pos2, 0.64, 3, PI * 0.5, y_lvl + 0.010, col_white)
+		_append_regular_poly(tri_verts, tri_cols, pos2, 1.72, 3, PI * 0.5, 0.134, col_red)
+		_append_regular_poly(tri_verts, tri_cols, pos2, 1.08, 3, PI * 0.5, 0.139, col_white)
 
 # =============================================================================
 # Picking & Geometry Helpers
@@ -847,8 +1078,15 @@ func _validate_selection() -> void:
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
 	if node == null or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION):
 		_edit_junction_id = ""
+		_selected_phase_idx = -1
+		_edit_always_green_mode = false
 		_hover_port_id = ""
 		_hover_conn_key = ""
+	elif not node.lights_enabled or node.signal_phases.is_empty():
+		_selected_phase_idx = -1
+		_edit_always_green_mode = false
+	elif _selected_phase_idx >= node.signal_phases.size():
+		_selected_phase_idx = node.signal_phases.size() - 1
 
 func _port_has_incoming_lanes(port_id: String) -> bool:
 	var port: ConnectionPort = _graph.ports.get(port_id)
@@ -860,6 +1098,31 @@ func _port_has_incoming_lanes(port_id: String) -> bool:
 	return false
 
 func _compute_port_sign_anchor(port_id: String) -> Dictionary:
+	# Place sign in the middle of the road/leg just behind the cutback mouth
+	var port: ConnectionPort = _graph.ports.get(port_id)
+	if port == null:
+		return {"valid": false}
+	var seg: RoadSegment = _graph.segments.get(port.segment_id)
+	if seg == null or seg.road_type == null:
+		return {"valid": false}
+	if not _port_has_incoming_lanes(port_id):
+		return {"valid": false}
+
+	var mouth_center_3d: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut)
+	var tan_3d: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut)
+	var away_2d: Vector2 = Geom2D.xz(tan_3d) if port.is_start else -Geom2D.xz(tan_3d)
+	if away_2d.length_squared() < 0.000001:
+		away_2d = port.out_dir
+	else:
+		away_2d = away_2d.normalized()
+
+	var rem_len: float = maxf(0.0, seg.cached_length - port.cutback_dist)
+	var back_offset: float = minf(2.4, maxf(1.0, rem_len * 0.35))
+	var sign_pos: Vector2 = Geom2D.xz(mouth_center_3d) + away_2d * back_offset
+	return {"valid": true, "pos": sign_pos}
+
+func _compute_port_curb_anchor(port_id: String) -> Dictionary:
+	# Roadside curb position for 3D traffic light posts (outside the driving lanes)
 	var port: ConnectionPort = _graph.ports.get(port_id)
 	if port == null:
 		return {"valid": false}
@@ -885,8 +1148,8 @@ func _compute_port_sign_anchor(port_id: String) -> Dictionary:
 
 	if not found:
 		return {"valid": false}
-	var sign_pos: Vector2 = best_in_pos + curb_dir * 2.45 + port.out_dir * 0.85
-	return {"valid": true, "pos": sign_pos}
+	var post_pos: Vector2 = best_in_pos + curb_dir * 2.35 - port.out_dir * 0.25
+	return {"valid": true, "pos": post_pos}
 
 func _pick_port_sign_badge(node: JunctionNode, pos_2d: Vector2, max_dist: float) -> String:
 	var best_pid: String = ""
@@ -1166,7 +1429,6 @@ func _append_vertical_post(
 	half_r: float,
 	col: Color
 ) -> void:
-	# Two crossed vertical planes so the post is visible from every orbit angle
 	for axis in [Vector2(1.0, 0.0), Vector2(0.0, 1.0)]:
 		var a2: Vector2 = center - axis * half_r
 		var b2: Vector2 = center + axis * half_r

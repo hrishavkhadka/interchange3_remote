@@ -1377,6 +1377,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 			node.always_green_conns.clear()
 			node.signal_phases.clear()
 			node.has_custom_signal_plan = false
+			node.signal_topology_sig = ""
 		return
 
 	if n_legs == 1:
@@ -1390,6 +1391,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 			node.always_green_conns.clear()
 			node.signal_phases.clear()
 			node.has_custom_signal_plan = false
+			node.signal_topology_sig = ""
 		return
 
 	# Classify degree-2 nodes using localized world-space lane composition (not raw pattern string)
@@ -1416,6 +1418,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 				node.always_green_conns.clear()
 				node.signal_phases.clear()
 				node.has_custom_signal_plan = false
+				node.signal_topology_sig = ""
 			return
 		node.kind = JunctionNode.NodeKind.TRANSITION
 	else:
@@ -1605,7 +1608,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	# Step 4A: Generate ALL possible cross-port lane connections (fixed geometry pool)
 	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data)
 
-	# Compute default active connections, manual overrides, conflict tables, and control pruning
+	# Compute default active connections, manual overrides, conflict tables, and control sync
 	# ONLY on committed graphs — skipped during live cursor previews.
 	if not graph.is_preview_graph:
 		_resolve_lane_connection_states(node, leg_entries, mouth_data)
@@ -1771,7 +1774,33 @@ static func _resolve_lane_connection_states(
 	node.connector_conflicts = conflict_res.get("by_connector", {})
 	node.connector_lengths = conflict_res.get("connector_lengths", {})
 
-	# 6. Prune stale port signs and inactive connectors from Phase 6 control config
+	# 6. Detect junction topology/road changes; reset signalized junctions to default preset
+	var port_parts: Array[String] = []
+	for entry in leg_entries:
+		var p: ConnectionPort = entry["port"]
+		var s: RoadSegment = entry["seg"]
+		var pat: String = s.road_type.pattern if (s != null and s.road_type != null) else ""
+		port_parts.append("%s:%s:%s" % [p.id, ("S" if p.is_start else "E"), pat])
+	port_parts.sort()
+
+	var conn_parts: Array[String] = []
+	for conn in node.active_lane_connections:
+		conn_parts.append(LaneConnectorAlgo.make_connection_key(
+			str(conn["from_port_id"]), int(conn["from_lane"]),
+			str(conn["to_port_id"]), int(conn["to_lane"])
+		))
+	conn_parts.sort()
+
+	var new_topo_sig: String = "%s||%s" % [",".join(port_parts), ",".join(conn_parts)]
+	var topo_changed: bool = (not node.signal_topology_sig.is_empty()) and (node.signal_topology_sig != new_topo_sig)
+	node.signal_topology_sig = new_topo_sig
+
+	if topo_changed and node.lights_enabled:
+		node.always_green_conns.clear()
+		node.has_custom_signal_plan = false
+		node.apply_default_signal_preset()
+
+	# Prune stale port signs and any remaining invalid references
 	node.prune_control_config()
 
 static func _clip_polygons_to_mouths(
