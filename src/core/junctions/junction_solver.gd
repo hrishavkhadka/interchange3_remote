@@ -1704,7 +1704,6 @@ static func _resolve_lane_connection_states(
 			node.default_lane_connections.append(conn)
 
 	# 2. Stateless diff persistence: overlay surviving non-default overrides over the new default.
-	# Drop any override whose connector no longer exists OR now matches the new default.
 	var active_key_set: Dictionary = default_keys.duplicate()
 	var cleaned_overrides: Dictionary = {}
 	for k_item in node.manual_overrides.keys():
@@ -1771,8 +1770,23 @@ static func _resolve_lane_connection_states(
 	node.connector_conflicts = conflict_res.get("by_connector", {})
 	node.connector_lengths = conflict_res.get("connector_lengths", {})
 
-	# 6. Prune stale port signs and inactive connectors from Phase 6 control config
+	# 6. Prune stale signs/connectors; if roads changed on an already-solved junction, reset lights to default preset
+	var sig_parts: PackedStringArray = PackedStringArray()
+	for pid in node.port_ids:
+		sig_parts.append("P:" + pid)
+	for conn in node.all_lane_connections:
+		sig_parts.append(LaneConnectorAlgo.make_connection_key(
+			str(conn["from_port_id"]), int(conn["from_lane"]),
+			str(conn["to_port_id"]), int(conn["to_lane"])
+		))
+	sig_parts.sort()
+	var new_topo_sig: String = ";".join(sig_parts)
+	var topo_changed: bool = (not node.control_topology_sig.is_empty()) and (node.control_topology_sig != new_topo_sig)
+	node.control_topology_sig = new_topo_sig
+
 	node.prune_control_config()
+	if topo_changed and node.lights_enabled:
+		node.reset_signals_to_default_preset()
 
 static func _clip_polygons_to_mouths(
 	polys: Array[PackedVector2Array],

@@ -342,8 +342,8 @@ func _test_instant_red_dilemma_grace_and_red_hold() -> void:
 	center_node.lights_enabled = true
 	center_node.has_custom_signal_plan = true
 	center_node.signal_phases = [
-		{"name": "EW", "active_conns": [ck_we] as Array[String], "start_buffer": 0.0, "phase_duration": 1.0},
-		{"name": "NS", "active_conns": [ck_ns] as Array[String], "start_buffer": 0.0, "phase_duration": 5.0}
+		{"name": "EW", "active_conns": [ck_we] as Array[String], "start_buffer": 0.0, "phase_duration": 2.0},
+		{"name": "NS", "active_conns": [ck_ns] as Array[String], "start_buffer": 0.0, "phase_duration": 7.0}
 	]
 
 	var s_w: RoadSegment = net["w"]
@@ -356,29 +356,53 @@ func _test_instant_red_dilemma_grace_and_red_hold() -> void:
 	sim.rebuild_from_graph(g)
 	sim.running = true
 
-	# Advance clock right to 1.05s so EW flips instant-RED while fast car is inside braking distance
-	sim.signals.step(1.05)
+	# Advance clock right to 2.05s so EW flips instant-RED with ~6.95s remaining
+	sim.signals.step(2.05)
 	_expect(sim.signals.get_signal_state(ck_we) == TrafficSignalController.SignalState.RED,
-		"EW connector flipped to instant RED at t=1.05s")
+		"EW connector flipped to instant RED at t=2.05s")
 
-	# Car 1: 4.5m from mouth at 12 m/s (cannot stop at max_decel=7.0 -> dilemma grace)
-	# Car 2: 32.0m from mouth at 10 m/s (can easily stop -> must hold on RED)
-	sim.try_spawn_between(n_west, n_east)
-	sim.try_spawn_between(n_west, n_east)
+	# Spawn Car 1 and hold it mid-segment while ticking past any per-origin spawn cooldown for Car 2
+	var ok1: bool = sim.try_spawn_between(n_west, n_east)
+	_expect(ok1 and sim.vehicles.size() == 1, "Spawned dilemma-zone test vehicle 1")
+	if not ok1:
+		return
 	var v_fast: VehicleAgent = sim.vehicles[0]
-	var v_hold: VehicleAgent = sim.vehicles[1]
 	var tr: LaneTrack = sim.route_graph.get_track(v_fast.current_track_id())
+	v_fast.s = minf(20.0, tr.length * 0.5)
+	v_fast.speed = 0.0
+	v_fast.sync_world_pose(sim.route_graph)
+
+	var ok2: bool = false
+	for _wait in range(180):
+		ok2 = sim.try_spawn_between(n_west, n_east)
+		if ok2:
+			break
+		sim.step(1.0 / 60.0)
+		v_fast.s = minf(20.0, tr.length * 0.5)
+		v_fast.speed = 0.0
+		v_fast.stuck_timer = 0.0
+		v_fast.sync_world_pose(sim.route_graph)
+
+	_expect(ok2 and sim.vehicles.size() == 2, "Spawned RED-hold test vehicle 2")
+	if not ok2:
+		return
+	var v_hold: VehicleAgent = sim.vehicles[1]
+
+	# Place Car 1 inside braking distance (dilemma grace) and Car 2 well back (must hold at RED)
 	v_fast.s = maxf(0.0, tr.length - 4.5)
 	v_fast.speed = 12.0
+	v_fast.stuck_timer = 0.0
+	v_fast.sync_world_pose(sim.route_graph)
+
 	v_hold.s = maxf(0.0, tr.length - 32.0)
 	v_hold.speed = 10.0
-	v_fast.sync_world_pose(sim.route_graph)
+	v_hold.stuck_timer = 0.0
 	v_hold.sync_world_pose(sim.route_graph)
 
 	var fast_entered_on_red: bool = false
 	var hold_stopped_on_red: bool = false
 
-	for _tick in range(900):
+	for _tick in range(1200):
 		sim.step(1.0 / 60.0)
 		var sig_now: int = sim.signals.get_signal_state(ck_we)
 		if sim.vehicles.has(v_fast) and sig_now == TrafficSignalController.SignalState.RED:
@@ -438,7 +462,7 @@ func _test_serialization_undo_redo_and_edit_pruning() -> void:
 	_expect(copy_node.signal_phases.size() == 2 and copy_node.always_green_conns.has(ck_se),
 		"Snapshot preserved signal_phases and always_green_conns")
 
-	# Push undo snapshot, demolish South leg -> solver must immediately prune South sign, South always-green, and emptied South phase
+	# Push undo snapshot, demolish South leg -> prunes South sign and resets lights to 3-way default preset
 	g.push_undo_snapshot()
 	g.remove_segment(s_s.id)
 	var after_del: JunctionNode = g.nodes[center_nid]
@@ -446,14 +470,14 @@ func _test_serialization_undo_redo_and_edit_pruning() -> void:
 		"Demolishing South leg pruned South port sign immediately")
 	_expect(after_del.get_port_sign(p_w_in) == JunctionNode.SignType.YIELD,
 		"Surviving West port sign remained intact after South demolish")
-	_expect(not after_del.always_green_conns.has(ck_se),
-		"Demolishing South leg pruned deleted connector from always_green_conns")
-	_expect(after_del.signal_phases.size() == 1,
-		"Phase emptied by topology deletion was pruned cleanly (remaining=%d)" % after_del.signal_phases.size())
+	_expect(after_del.always_green_conns.is_empty() and not after_del.has_custom_signal_plan,
+		"Topology change reset always_green_conns and custom signal plan flag")
+	_expect(after_del.signal_phases.size() == 3,
+		"Demolishing South leg recalculated 3-way default preset (phases=%d)" % after_del.signal_phases.size())
 
 	# Undo must restore everything identically
 	var did_undo: bool = g.undo()
 	var after_undo: JunctionNode = g.nodes[center_nid]
 	_expect(did_undo and after_undo.get_port_sign(p_s_in) == JunctionNode.SignType.STOP \
 		and after_undo.always_green_conns.has(ck_se) and after_undo.signal_phases.size() == 2,
-		"Undo restored pruned signs, always_green_conns, and signal_phases identically")
+		"Undo restored custom signs, always_green_conns, and signal_phases identically")

@@ -36,6 +36,7 @@ var lights_enabled: bool = false
 var signal_is_smart: bool = false         # Placeholder for future Smart Traffic Lights tier
 var signal_cycle_offset: float = 0.0
 var has_custom_signal_plan: bool = false
+var control_topology_sig: String = ""
 var always_green_conns: Array[String] = [] # Active conn_keys that stay green across all phases
 var signal_phases: Array[Dictionary] = []  # [{name, active_conns: Array[String], start_buffer, phase_duration}]
 
@@ -529,3 +530,18 @@ static func from_dict(d: Dictionary) -> JunctionNode:
 			"phase_duration": maxf(0.1, float(p.get("phase_duration", DEFAULT_PHASE_DURATION)))
 		})
 	return n
+
+func reset_signals_to_default_preset() -> void:
+	always_green_conns.clear()
+	signal_phases.clear()
+	has_custom_signal_plan = false
+	if not lights_enabled:
+		return
+	var in_ports: Dictionary = {}
+	var out_ports: Dictionary = {}
+	for conn in active_lane_connections:
+		in_ports[str(conn["from_port_id"])] = true
+		out_ports[str(conn["to_port_id"])] = true
+	var preset: int = SignalPreset.CYCLE_ENTRIES if in_ports.size() <= out_ports.size() else SignalPreset.CYCLE_EXITS
+	apply_signal_preset(preset)
+	has_custom_signal_plan = false
