@@ -39,6 +39,7 @@ var has_custom_signal_plan: bool = false
 var always_green_conns: Array[String] = [] # Active conn_keys that stay green across all phases
 var signal_phases: Array[Dictionary] = []  # [{name, active_conns: Array[String], start_buffer, phase_duration}]
 var signal_topology_sig: String = ""
+var allow_enter_blocked: bool = false
 
 # Computed solver fields (populated by JunctionSolver)
 var kind: NodeKind = NodeKind.ORPHAN
@@ -487,7 +488,8 @@ func to_dict() -> Dictionary:
 		"has_custom_signal_plan": has_custom_signal_plan,
 		"always_green_conns": ag_copy,
 		"signal_phases": phases_copy,
-		"signal_topology_sig": signal_topology_sig
+		"signal_topology_sig": signal_topology_sig,
+		"allow_enter_blocked": allow_enter_blocked,
 	}
 
 static func from_dict(d: Dictionary) -> JunctionNode:
@@ -513,6 +515,7 @@ static func from_dict(d: Dictionary) -> JunctionNode:
 	n.signal_is_smart = bool(d.get("signal_is_smart", false))
 	n.signal_cycle_offset = maxf(0.0, float(d.get("signal_cycle_offset", 0.0)))
 	n.has_custom_signal_plan = bool(d.get("has_custom_signal_plan", false))
+	n.allow_enter_blocked = bool(d.get("allow_enter_blocked", false))
 	
 	var raw_ag: Array = d.get("always_green_conns", [])
 	for ag_item in raw_ag:

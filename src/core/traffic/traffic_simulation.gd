@@ -498,15 +498,20 @@ func _try_deadlock_recovery(
 		return
 
 	# Case 3: Vehicle stalled inside a junction connector -> gentle quarter-length nudge forward
+	# Guard on leader clearance so vehicles legally queued inside a keep-clear-override junction never telescope.
 	if cur_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
-		if v.stuck_timer >= wait_thresh:
-			v.s = minf(cur_tr.length - 0.05, v.s + v.length * 0.25)
-			v.speed = maxf(v.speed, deadlock_crawl_speed)
-			v.accel = 0.0
-			v.stuck_timer = 0.0
-			v.deadlock_recoveries += 1
-			total_deadlock_recoveries += 1
-			print("[DEADLOCK RECOVERY] id=%d in-junction nudge (strike=%d)" % [v.id, v.deadlock_recoveries])
+		if v.stuck_timer >= wait_thresh and (not has_leader or leader_gap > config.min_bumper_gap + 1.5):
+			var max_nudge: float = v.length * 0.25
+			if has_leader:
+				max_nudge = minf(max_nudge, maxf(0.0, leader_gap - config.min_bumper_gap))
+			if max_nudge > 0.05:
+				v.s = minf(cur_tr.length - 0.05, v.s + max_nudge)
+				v.speed = maxf(v.speed, deadlock_crawl_speed)
+				v.accel = 0.0
+				v.stuck_timer = 0.0
+				v.deadlock_recoveries += 1
+				total_deadlock_recoveries += 1
+				print("[DEADLOCK RECOVERY] id=%d in-junction nudge (strike=%d)" % [v.id, v.deadlock_recoveries])
 		return
 
 	# Case 4: Queue head completely stalled at an inactive junction mouth
@@ -517,18 +522,22 @@ func _try_deadlock_recovery(
 		var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
 		if reservations.connector_requires_stop_sign(nxt_tr.conn_key) and v.stopped_at_node_id != nid:
 			return
-		if v.stuck_timer >= wait_thresh:
+		if v.stuck_timer >= wait_thresh and (not has_leader or leader_gap > config.min_bumper_gap + 1.5):
 			if not _has_moving_vehicle_in_junction(nid) and not reservations.has_approaching_priority_conflict(v, nxt_tr.conn_key):
-				v.s = minf(cur_tr.length - 0.05, v.s + v.length * 0.25)
-				v.speed = maxf(v.speed, deadlock_crawl_speed)
-				v.accel = 0.0
-				v.stuck_timer = 0.0
-				v.junction_wait_time = 0.0
-				v.deadlock_recoveries += 1
-				total_deadlock_recoveries += 1
-				if reservations.try_claim_reservation(v, nxt_tr.conn_key, 0.0, config):
-					_record_committed_exit(v)
-				print("[DEADLOCK RECOVERY] id=%d stalled-junction nudge (strike=%d)" % [v.id, v.deadlock_recoveries])
+				var max_nudge: float = v.length * 0.25
+				if has_leader:
+					max_nudge = minf(max_nudge, maxf(0.0, leader_gap - config.min_bumper_gap))
+				if max_nudge > 0.05:
+					v.s = minf(cur_tr.length - 0.05, v.s + max_nudge)
+					v.speed = maxf(v.speed, deadlock_crawl_speed)
+					v.accel = 0.0
+					v.stuck_timer = 0.0
+					v.junction_wait_time = 0.0
+					v.deadlock_recoveries += 1
+					total_deadlock_recoveries += 1
+					if reservations.try_claim_reservation(v, nxt_tr.conn_key, 0.0, config):
+						_record_committed_exit(v)
+					print("[DEADLOCK RECOVERY] id=%d stalled-junction nudge (strike=%d)" % [v.id, v.deadlock_recoveries])
 		return
 
 	# Case 5: Mid-lane STUCK queue head (no close leader blocking it) -> gentle quarter-length nudge
@@ -541,6 +550,7 @@ func _try_deadlock_recovery(
 		total_deadlock_recoveries += 1
 		print("[DEADLOCK RECOVERY] id=%d queue-head nudge (strike=%d)" % [v.id, v.deadlock_recoveries])
 
+		
 func _has_moving_vehicle_in_junction(node_id: String) -> bool:
 	if node_id.is_empty():
 		return false
@@ -768,6 +778,8 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 				v.is_stop_dwelling = false
 			return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}
 
+	var allow_blocked: bool = reservations.allow_enter_blocked(nxt_tr.conn_key)
+
 	# Stage 1: Soft Lookahead (between d_commit and d_approach)
 	if dist_to_entry > d_commit:
 		var exit_clear_soft: bool = _is_connector_exit_clear(v, v.step_idx + 2)
@@ -775,7 +787,7 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 			nxt_tr = route_graph.get_track(v.next_track_id())
 			exit_clear_soft = _is_connector_exit_clear(v, v.step_idx + 2)
 		var soft: Dictionary = reservations.query_soft_lookahead(v, nxt_tr.conn_key)
-		if bool(soft.get("blocked", false)) or not exit_clear_soft:
+		if bool(soft.get("blocked", false)) or (not exit_clear_soft and not allow_blocked):
 			var caution_v: float = sqrt(2.0 * config.comfort_decel * maxf(dist_to_entry - 1.5, 0.5))
 			return {"stop_dist": INF, "speed_cap": maxf(caution_v, 3.5)}
 		return {"stop_dist": INF, "speed_cap": INF}
@@ -784,7 +796,7 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 	if not _is_connector_exit_clear(v, v.step_idx + 2):
 		if _try_switch_to_open_exit_connector(v, nxt_tr.conn_key):
 			nxt_tr = route_graph.get_track(v.next_track_id())
-		else:
+		elif not allow_blocked:
 			if dist_to_entry <= 6.0 and v.speed < 2.5:
 				v.junction_wait_time += dt
 			return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}

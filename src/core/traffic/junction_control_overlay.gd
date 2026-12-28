@@ -39,6 +39,7 @@ var _live_label: Label = null
 var _warn_label: Label = null
 var _btn_lights_toggle: Button = null
 var _btn_smart_placeholder: Button = null
+var _btn_enter_blocked: Button = null
 var _port_signs_row: HBoxContainer = null
 var _lights_section: VBoxContainer = null
 var _spin_offset: SpinBox = null
@@ -218,6 +219,18 @@ func _on_lights_toggled() -> void:
 	_selected_phase_idx = 0 if (node.lights_enabled and not node.signal_phases.is_empty()) else -1
 	_edit_always_green_mode = false
 	print("[CONTROL] ", node.id, " Lights=", node.lights_enabled, " phases=", node.signal_phases.size())
+	_sync_panel_full()
+	graph_modified.emit()
+
+func _on_enter_blocked_toggled() -> void:
+	if _is_syncing_ui:
+		return
+	var node: JunctionNode = _get_edit_node()
+	if node == null:
+		return
+	_graph.push_undo_snapshot()
+	node.allow_enter_blocked = _btn_enter_blocked.button_pressed
+	print("[CONTROL] ", node.id, " allow_enter_blocked=", node.allow_enter_blocked)
 	_sync_panel_full()
 	graph_modified.emit()
 
@@ -456,14 +469,22 @@ func _build_ui_tray() -> void:
 	_live_label.text = ""
 	root_vb.add_child(_live_label)
 
-	# Port signs quick-strip
+	# Port signs quick-strip + Keep-Clear Override toggle
 	var sign_row_wrap := HBoxContainer.new()
 	root_vb.add_child(sign_row_wrap)
 	var sign_lbl := Label.new()
 	sign_lbl.text = "Signs:"
 	sign_row_wrap.add_child(sign_lbl)
 	_port_signs_row = HBoxContainer.new()
+	_port_signs_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	sign_row_wrap.add_child(_port_signs_row)
+
+	_btn_enter_blocked = Button.new()
+	_btn_enter_blocked.toggle_mode = true
+	_btn_enter_blocked.text = "Keep-Clear: ON"
+	_btn_enter_blocked.tooltip_text = "Toggle whether vehicles may enter this junction when the exit lane is backed up"
+	_btn_enter_blocked.pressed.connect(_on_enter_blocked_toggled)
+	sign_row_wrap.add_child(_btn_enter_blocked)
 
 	# Lights configuration section
 	_lights_section = VBoxContainer.new()
@@ -559,6 +580,7 @@ func _sync_panel_full() -> void:
 		_header_label.text = "Signals & Signs: Click any Junction"
 		_btn_lights_toggle.visible = false
 		_btn_smart_placeholder.visible = false
+		_btn_enter_blocked.visible = false
 		_live_label.visible = false
 		_lights_section.visible = false
 		_clear_container_children(_port_signs_row)
@@ -571,6 +593,9 @@ func _sync_panel_full() -> void:
 	_btn_smart_placeholder.visible = true
 	_btn_lights_toggle.set_pressed_no_signal(node.lights_enabled)
 	_btn_lights_toggle.text = "Lights: ON" if node.lights_enabled else "Lights: OFF"
+	_btn_enter_blocked.visible = true
+	_btn_enter_blocked.set_pressed_no_signal(node.allow_enter_blocked)
+	_btn_enter_blocked.text = "Keep-Clear: OFF" if node.allow_enter_blocked else "Keep-Clear: ON"
 	_live_label.visible = node.lights_enabled
 
 	# Rebuild port sign quick buttons (only incoming ports)
@@ -814,6 +839,15 @@ func sync_live_visuals() -> void:
 		# 1. Hovered junction outline in Signals mode
 		if _tool_active and node.id == _hover_junction_id and not is_edited:
 			_append_node_border_tris(node, tri_verts, tri_cols, Color(0.28, 0.92, 0.72, 0.85), 0.14, 0.082)
+
+		# 1b. Subtle amber center X marker when Keep-Clear Override (allow_enter_blocked) is enabled
+		if node.allow_enter_blocked:
+			var center2: Vector2 = Geom2D.xz(node.anchor_pos)
+			var d_a: Vector2 = Vector2(0.70710678, 0.70710678)
+			var d_b: Vector2 = Vector2(-0.70710678, 0.70710678)
+			var x_col: Color = Color(1.0, 0.78, 0.16, 0.85 if _tool_active else 0.42)
+			_append_quad_2d(tri_verts, tri_cols, center2, d_a, d_b, 1.45, 0.16, 0.080, x_col)
+			_append_quad_2d(tri_verts, tri_cols, center2, d_b, d_a, 1.45, 0.16, 0.080, x_col)
 
 		# 2. Always-visible centered Port Signs (plus clickable empty slots on the edited junction)
 		for pid in node.port_ids:
@@ -1116,7 +1150,7 @@ func _compute_port_sign_anchor(port_id: String) -> Dictionary:
 	else:
 		away_2d = away_2d.normalized()
 
-	var rem_len: float = maxf(0.0, seg.cached_length - port.cutback_dist)
+	var rem_len: float = maxf(0.0, seg.get_length() - port.cutback_dist)
 	var back_offset: float = minf(2.4, maxf(1.0, rem_len * 0.35))
 	var sign_pos: Vector2 = Geom2D.xz(mouth_center_3d) + away_2d * back_offset
 	return {"valid": true, "pos": sign_pos}

@@ -101,7 +101,8 @@ func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
 		segment_tracks[seg.id] = seg_ids
 
 		# 3. Link adjacent same-direction lanes on this segment for lane changing
-		_build_segment_lane_change_links(seg_ids, config)
+		if seg.allow_lane_changes:
+			_build_segment_lane_change_links(seg_ids, config)
 
 	# 4. Bridge CONTINUATION nodes (world-space matching) & Junction/Transition active connectors
 	for n_item in graph.nodes.values():
