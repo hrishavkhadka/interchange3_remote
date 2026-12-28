@@ -14,6 +14,7 @@ var t_cut_start: float = 0.0
 var t_cut_end: float = 1.0
 var tangent_lock_start: bool = false
 var tangent_lock_end: bool = false
+var allow_lane_changes: bool = true
 
 func rebuild_lut(steps: int = 64) -> void:
 	lut.build(p0, p1, p2, p3, steps)
@@ -65,7 +66,8 @@ func to_dict() -> Dictionary:
 		"t_cut_start": t_cut_start,
 		"t_cut_end": t_cut_end,
 		"tangent_lock_start": tangent_lock_start,
-		"tangent_lock_end": tangent_lock_end
+		"tangent_lock_end": tangent_lock_end,
+		"allow_lane_changes": allow_lane_changes
 	}
 
 static func from_dict(d: Dictionary) -> RoadSegment:
@@ -96,5 +98,6 @@ static func from_dict(d: Dictionary) -> RoadSegment:
 	s.t_cut_end = float(d.get("t_cut_end", 1.0))
 	s.tangent_lock_start = bool(d.get("tangent_lock_start", false))
 	s.tangent_lock_end = bool(d.get("tangent_lock_end", false))
+	s.allow_lane_changes = bool(d.get("allow_lane_changes", true))
 	s.rebuild_lut()
 	return s

@@ -497,9 +497,9 @@ func _try_deadlock_recovery(
 			print("[DEADLOCK RECOVERY] id=%d stalled-merge recovery (strike=%d)" % [v.id, v.deadlock_recoveries])
 		return
 
-	# Case 3: Vehicle stalled inside a junction connector -> gentle quarter-length nudge forward
+	# Case 3: Vehicle stalled inside a junction connector -> gentle quarter-length nudge ONLY if no close leader ahead
 	if cur_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
-		if v.stuck_timer >= wait_thresh:
+		if v.stuck_timer >= wait_thresh and (not has_leader or leader_gap > config.min_bumper_gap + 1.5):
 			v.s = minf(cur_tr.length - 0.05, v.s + v.length * 0.25)
 			v.speed = maxf(v.speed, deadlock_crawl_speed)
 			v.accel = 0.0
@@ -768,6 +768,8 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 				v.is_stop_dwelling = false
 			return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}
 
+	var allow_blocked: bool = reservations.is_enter_blocked_allowed(nxt_tr.conn_key)
+
 	# Stage 1: Soft Lookahead (between d_commit and d_approach)
 	if dist_to_entry > d_commit:
 		var exit_clear_soft: bool = _is_connector_exit_clear(v, v.step_idx + 2)
@@ -775,7 +777,7 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 			nxt_tr = route_graph.get_track(v.next_track_id())
 			exit_clear_soft = _is_connector_exit_clear(v, v.step_idx + 2)
 		var soft: Dictionary = reservations.query_soft_lookahead(v, nxt_tr.conn_key)
-		if bool(soft.get("blocked", false)) or not exit_clear_soft:
+		if bool(soft.get("blocked", false)) or (not exit_clear_soft and not allow_blocked):
 			var caution_v: float = sqrt(2.0 * config.comfort_decel * maxf(dist_to_entry - 1.5, 0.5))
 			return {"stop_dist": INF, "speed_cap": maxf(caution_v, 3.5)}
 		return {"stop_dist": INF, "speed_cap": INF}
@@ -784,7 +786,7 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 	if not _is_connector_exit_clear(v, v.step_idx + 2):
 		if _try_switch_to_open_exit_connector(v, nxt_tr.conn_key):
 			nxt_tr = route_graph.get_track(v.next_track_id())
-		else:
+		elif not allow_blocked:
 			if dist_to_entry <= 6.0 and v.speed < 2.5:
 				v.junction_wait_time += dt
 			return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}

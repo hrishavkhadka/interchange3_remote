@@ -32,6 +32,7 @@ var manual_overrides: Dictionary = {} # conn_key ("from_port|from_lane|to_port|t
 
 # Persistent Phase 6 junction control fields (serialized; skipped by live runtime clocks)
 var port_signs: Dictionary = {}           # port_id (String) -> SignType (int); absent == NONE
+var allow_enter_blocked: bool = false
 var lights_enabled: bool = false
 var signal_is_smart: bool = false         # Placeholder for future Smart Traffic Lights tier
 var signal_cycle_offset: float = 0.0
@@ -443,6 +444,49 @@ func prune_control_config(valid_port_ids: Array[String] = []) -> void:
 # Serialization (Deep-Copied for Safe Undo/Redo Snapshots)
 # =============================================================================
 
+static func from_dict(d: Dictionary) -> JunctionNode:
+	var n := JunctionNode.new()
+	n.id = str(d.get("id", ""))
+	n.anchor_pos = d.get("anchor_pos", Vector3.ZERO)
+	var raw_pids: Array = d.get("port_ids", [])
+	for pid_item in raw_pids:
+		n.port_ids.append(str(pid_item))
+	var raw_ov: Dictionary = d.get("manual_overrides", {})
+	for k_item in raw_ov.keys():
+		n.manual_overrides[str(k_item)] = bool(raw_ov[k_item])
+	n.has_manual_overrides = not n.manual_overrides.is_empty()
+
+	var raw_signs: Dictionary = d.get("port_signs", {})
+	for s_item in raw_signs.keys():
+		var st: int = int(raw_signs[s_item])
+		if st != SignType.NONE:
+			n.port_signs[str(s_item)] = clampi(st, SignType.NONE, SignType.STOP)
+
+	n.allow_enter_blocked = bool(d.get("allow_enter_blocked", false))
+	n.lights_enabled = bool(d.get("lights_enabled", false))
+	n.signal_is_smart = bool(d.get("signal_is_smart", false))
+	n.signal_cycle_offset = maxf(0.0, float(d.get("signal_cycle_offset", 0.0)))
+	n.has_custom_signal_plan = bool(d.get("has_custom_signal_plan", false))
+
+	var raw_ag: Array = d.get("always_green_conns", [])
+	for ag_item in raw_ag:
+		n.always_green_conns.append(str(ag_item))
+
+	var raw_phases: Array = d.get("signal_phases", [])
+	for p_item in raw_phases:
+		var p: Dictionary = p_item
+		var conns: Array[String] = []
+		var raw_conns: Array = p.get("active_conns", [])
+		for c_item in raw_conns:
+			conns.append(str(c_item))
+		n.signal_phases.append({
+			"name": str(p.get("name", "Phase")),
+			"active_conns": conns,
+			"start_buffer": maxf(0.0, float(p.get("start_buffer", DEFAULT_PHASE_START_BUFFER))),
+			"phase_duration": maxf(0.1, float(p.get("phase_duration", DEFAULT_PHASE_DURATION)))
+		})
+	return n
+
 func to_dict() -> Dictionary:
 	var pids: Array[String] = []
 	for pid in port_ids:
@@ -481,6 +525,7 @@ func to_dict() -> Dictionary:
 		"has_manual_overrides": has_manual_overrides,
 		"manual_overrides": overrides_copy,
 		"port_signs": signs_copy,
+		"allow_enter_blocked": allow_enter_blocked,
 		"lights_enabled": lights_enabled,
 		"signal_is_smart": signal_is_smart,
 		"signal_cycle_offset": signal_cycle_offset,
@@ -488,48 +533,6 @@ func to_dict() -> Dictionary:
 		"always_green_conns": ag_copy,
 		"signal_phases": phases_copy
 	}
-
-static func from_dict(d: Dictionary) -> JunctionNode:
-	var n := JunctionNode.new()
-	n.id = str(d.get("id", ""))
-	n.anchor_pos = d.get("anchor_pos", Vector3.ZERO)
-	var raw_pids: Array = d.get("port_ids", [])
-	for pid_item in raw_pids:
-		n.port_ids.append(str(pid_item))
-	var raw_ov: Dictionary = d.get("manual_overrides", {})
-	for k_item in raw_ov.keys():
-		n.manual_overrides[str(k_item)] = bool(raw_ov[k_item])
-	n.has_manual_overrides = not n.manual_overrides.is_empty()
-
-	var raw_signs: Dictionary = d.get("port_signs", {})
-	for s_item in raw_signs.keys():
-		var st: int = int(raw_signs[s_item])
-		if st != SignType.NONE:
-			n.port_signs[str(s_item)] = clampi(st, SignType.NONE, SignType.STOP)
-
-	n.lights_enabled = bool(d.get("lights_enabled", false))
-	n.signal_is_smart = bool(d.get("signal_is_smart", false))
-	n.signal_cycle_offset = maxf(0.0, float(d.get("signal_cycle_offset", 0.0)))
-	n.has_custom_signal_plan = bool(d.get("has_custom_signal_plan", false))
-
-	var raw_ag: Array = d.get("always_green_conns", [])
-	for ag_item in raw_ag:
-		n.always_green_conns.append(str(ag_item))
-
-	var raw_phases: Array = d.get("signal_phases", [])
-	for p_item in raw_phases:
-		var p: Dictionary = p_item
-		var conns: Array[String] = []
-		var raw_conns: Array = p.get("active_conns", [])
-		for c_item in raw_conns:
-			conns.append(str(c_item))
-		n.signal_phases.append({
-			"name": str(p.get("name", "Phase")),
-			"active_conns": conns,
-			"start_buffer": maxf(0.0, float(p.get("start_buffer", DEFAULT_PHASE_START_BUFFER))),
-			"phase_duration": maxf(0.1, float(p.get("phase_duration", DEFAULT_PHASE_DURATION)))
-		})
-	return n
 
 func reset_signals_to_default_preset() -> void:
 	always_green_conns.clear()

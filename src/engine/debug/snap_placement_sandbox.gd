@@ -58,7 +58,8 @@ enum ActiveTool {
 	FLIP,
 	DEMOLISH,
 	CONNECTOR,
-	SIGNALS
+	SIGNALS,
+	RULES
 }
 
 var _active_tool: ActiveTool = ActiveTool.BUILD
@@ -116,6 +117,9 @@ var _hud_layer: CanvasLayer = null
 var _control_overlay: JunctionControlOverlay = null
 var _btn_tool_signals: Button = null
 
+var _rules_overlay: SegmentRulesOverlay = null
+var _btn_tool_rules: Button = null
+
 func _ready() -> void:
 	_setup_lighting_and_ground()
 	_setup_camera()
@@ -147,6 +151,11 @@ func _ready() -> void:
 	add_child(_control_overlay)
 	_control_overlay.setup(_graph, _traffic_sim, _hud_layer)
 	_control_overlay.graph_modified.connect(_on_control_overlay_graph_modified)
+	
+	_rules_overlay = SegmentRulesOverlay.new()
+	add_child(_rules_overlay)
+	_rules_overlay.setup(_graph, _hud_layer)
+	_rules_overlay.graph_modified.connect(_on_rules_overlay_graph_modified)
 
 	_notify_traffic_graph_changed()
 
@@ -985,6 +994,8 @@ func _unhandled_input(event: InputEvent) -> void:
 					_sync_connector_panel()
 					if _control_overlay != null:
 						_control_overlay.on_graph_replaced_or_undone()
+					if _rules_overlay != null:
+						_rules_overlay.on_graph_replaced_or_undone()
 					_notify_traffic_graph_changed()
 					print("[REDO] ", _graph.debug_summary())
 					_rebuild_visuals()
@@ -1011,6 +1022,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				_sync_connector_panel()
 				if _control_overlay != null:
 					_control_overlay.on_graph_replaced_or_undone()
+				if _rules_overlay != null:
+					_rules_overlay.on_graph_replaced_or_undone()
 				_notify_traffic_graph_changed()
 				print("[UNDO] ", _graph.debug_summary())
 				_rebuild_visuals()
@@ -1021,6 +1034,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				_sync_connector_panel()
 				if _control_overlay != null:
 					_control_overlay.on_graph_replaced_or_undone()
+				if _rules_overlay != null:
+					_rules_overlay.on_graph_replaced_or_undone()
 				_notify_traffic_graph_changed()
 				print("[REDO] ", _graph.debug_summary())
 				_rebuild_visuals()
@@ -1048,6 +1063,9 @@ func _unhandled_input(event: InputEvent) -> void:
 					return
 				KEY_T:
 					_set_active_tool(ActiveTool.SIGNALS)
+					return
+				KEY_G:
+					_set_active_tool(ActiveTool.RULES)
 					return
 				KEY_J:
 					_show_junction_debug = not _show_junction_debug
@@ -1127,6 +1145,10 @@ func _unhandled_input(event: InputEvent) -> void:
 				_snap_align_valid = false
 				if _control_overlay != null:
 					_control_overlay.handle_mouse_motion(hit_pos)
+			elif _active_tool == ActiveTool.RULES:
+				_snap_align_valid = false
+				if _rules_overlay != null:
+					_rules_overlay.handle_mouse_motion(hit_pos)
 			else:
 				_snap_align_valid = false
 				var picked: Dictionary = _pick_nearest_segment(hit_pos)
@@ -1169,6 +1191,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				elif _active_tool == ActiveTool.SIGNALS:
 					if _control_overlay != null:
 						_control_overlay.handle_left_click(hit_pos)
+				elif _active_tool == ActiveTool.RULES:
+					if _rules_overlay != null:
+						_rules_overlay.handle_left_click(hit_pos)
 				else:
 					_handle_tool_left_click(hit_pos)
 				_rebuild_visuals()
@@ -1196,6 +1221,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			if _active_tool == ActiveTool.SIGNALS:
 				if _control_overlay != null:
 					_control_overlay.handle_right_click()
+				_rebuild_visuals()
+			elif _active_tool == ActiveTool.RULES:
+				if _rules_overlay != null:
+					_rules_overlay.handle_right_click()
 				_rebuild_visuals()
 			elif _active_tool == ActiveTool.CONNECTOR:
 				if _dragging_connector:
@@ -1356,14 +1385,16 @@ func _rebuild_visuals() -> void:
 		var draw_seg: RoadSegment = seg
 		if has_live_preview and _preview_graph.segments.has(seg.id):
 			draw_seg = _preview_graph.segments.get(seg.id)
-		var is_hovered: bool = (seg.id == _hover_seg_id) and (_active_tool != ActiveTool.BUILD) and (_active_tool != ActiveTool.LANE_DRAG) and (_active_tool != ActiveTool.CONNECTOR)
+		var is_hovered: bool = (seg.id == _hover_seg_id) and (_active_tool != ActiveTool.BUILD) and (_active_tool != ActiveTool.LANE_DRAG) and (_active_tool != ActiveTool.CONNECTOR) and (_active_tool != ActiveTool.SIGNALS) and (_active_tool != ActiveTool.RULES)
 		_draw_road_segment(draw_seg, is_hovered)
+		_draw_no_lane_change_dividers(draw_seg)
 
 	if has_live_preview:
 		for esid in _preview_extra_segs:
 			var eseg: RoadSegment = _preview_graph.segments.get(esid)
 			if eseg != null:
 				_draw_road_segment(eseg, false)
+				_draw_no_lane_change_dividers(eseg)
 
 	if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
 		var dseg: RoadSegment = _graph.segments.get(_drag_seg_id)
@@ -1436,7 +1467,6 @@ func _rebuild_visuals() -> void:
 				_add_diamond(_draft_points[di + 1], 0.55, guide_col)
 			_add_line(_draft_points[_draft_points.size() - 1], cursor_guide, guide_col)
 
-		# Visual curb-flush / lane-block alignment bracket at cursor
 		if _snap_align_valid:
 			var acol := Color(0.25, 1.0, 0.65, 1.0)
 			var al: Vector3 = Vector3(_snap_align_left.x, 0.12, _snap_align_left.z)
@@ -2277,6 +2307,12 @@ func _setup_ui_trays() -> void:
 	_btn_tool_signals.pressed.connect(_set_active_tool.bind(ActiveTool.SIGNALS))
 	t_row.add_child(_btn_tool_signals)
 
+	_btn_tool_rules = Button.new()
+	_btn_tool_rules.text = "Rules (G)"
+	_btn_tool_rules.toggle_mode = true
+	_btn_tool_rules.pressed.connect(_set_active_tool.bind(ActiveTool.RULES))
+	t_row.add_child(_btn_tool_rules)
+
 	var t_min_btn := Button.new()
 	t_min_btn.text = "_"
 	t_min_btn.pressed.connect(_set_tools_tray_minimized.bind(true))
@@ -2454,7 +2490,7 @@ func _setup_ui_trays() -> void:
 	btn_traffic_clear.text = "Clear"
 	btn_traffic_clear.pressed.connect(_on_traffic_clear_pressed)
 	tr_row.add_child(btn_traffic_clear)
-	
+		
 func _rebuild_junction_polygons() -> void:
 	_poly_mesh.clear_surfaces()
 	var tri_verts: Array[Vector3] = []
@@ -2775,11 +2811,41 @@ func _notify_traffic_graph_changed() -> void:
 		_traffic_renderer.sync_from_sim(_traffic_sim)
 	if _control_overlay != null:
 		_control_overlay.on_graph_changed()
+	if _rules_overlay != null:
+		_rules_overlay.on_graph_changed()
 	_sync_traffic_ui()
 
 func _on_control_overlay_graph_modified() -> void:
 	_notify_traffic_graph_changed()
 	_rebuild_visuals()
+
+func _on_rules_overlay_graph_modified() -> void:
+	_notify_traffic_graph_changed()
+	_rebuild_visuals()
+
+func _draw_no_lane_change_dividers(seg: RoadSegment) -> void:
+	if seg == null or seg.road_type == null or seg.allow_lane_changes:
+		return
+	if seg.t_cut_end <= seg.t_cut_start + 0.001:
+		return
+	var lanes: Array[LaneDef] = seg.road_type.lanes
+	if lanes.size() < 2:
+		return
+	var solid_col := Color(0.98, 0.98, 1.0, 1.0)
+	var steps: int = 28
+	for i in range(lanes.size() - 1):
+		if lanes[i].direction != lanes[i + 1].direction:
+			continue
+		var div_off: float = 0.5 * (lanes[i].lateral_offset + lanes[i + 1].lateral_offset)
+		# Draw tight twin parallel white lines so the solid barrier reads clearly over dashed guides
+		for side in [-0.055, 0.055]:
+			var pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(
+				seg.p0, seg.p1, seg.p2, seg.p3, div_off + float(side), seg.t_cut_start, seg.t_cut_end, steps
+			)
+			for k in range(steps):
+				var a: Vector3 = Vector3(pts[k].x, 0.085, pts[k].z)
+				var b: Vector3 = Vector3(pts[k + 1].x, 0.085, pts[k + 1].z)
+				_add_line(a, b, solid_col)
 
 func _on_traffic_clear_pressed() -> void:
 	_traffic_sim.clear_vehicles()
@@ -2852,6 +2918,8 @@ func _set_active_tool(tool: ActiveTool) -> void:
 		_edit_junction_id = ""
 	if _control_overlay != null:
 		_control_overlay.set_tool_active(tool == ActiveTool.SIGNALS)
+	if _rules_overlay != null:
+		_rules_overlay.set_tool_active(tool == ActiveTool.RULES)
 	_sync_tool_buttons()
 	_sync_connector_panel()
 	print("[TOOL] Active: ", _tool_name(tool))
@@ -2869,6 +2937,8 @@ func _sync_tool_buttons() -> void:
 		_btn_tool_connector.button_pressed = (_active_tool == ActiveTool.CONNECTOR)
 	if _btn_tool_signals != null:
 		_btn_tool_signals.button_pressed = (_active_tool == ActiveTool.SIGNALS)
+	if _btn_tool_rules != null:
+		_btn_tool_rules.button_pressed = (_active_tool == ActiveTool.RULES)
 	if _tool_status_label != null:
 		match _active_tool:
 			ActiveTool.BUILD:
@@ -2897,6 +2967,9 @@ func _sync_tool_buttons() -> void:
 				_tool_status_label.text = "Active: CONNECTOR (click Cyan Entry -> click Amber Exit, or click a curve; Right-click cancels)"
 			ActiveTool.SIGNALS:
 				_tool_status_label.text = "Active: SIGNALS & SIGNS (click Junction -> click Port Badge for Sign, click curves for Phases)"
+			ActiveTool.RULES:
+				_tool_status_label.text = "Active: RULES (click Segment icon to toggle No-Lane-Change, or click Segment to select; Right-click deselects)"
+				
 
 func _tool_name(tool: ActiveTool) -> String:
 	match tool:
@@ -2914,6 +2987,8 @@ func _tool_name(tool: ActiveTool) -> String:
 			return "CONNECTOR"
 		ActiveTool.SIGNALS:
 			return "SIGNALS"
+		ActiveTool.RULES:
+			return "RULES"
 	return "UNKNOWN"
 
 func _draw_junction_debug_overlay(node: JunctionNode) -> void:

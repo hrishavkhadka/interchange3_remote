@@ -37,6 +37,7 @@ var _live_label: Label = null
 var _warn_label: Label = null
 var _btn_lights_toggle: Button = null
 var _btn_smart_placeholder: Button = null
+var _btn_enter_blocked: Button = null
 var _port_signs_row: HBoxContainer = null
 var _lights_section: VBoxContainer = null
 var _spin_offset: SpinBox = null
@@ -204,6 +205,18 @@ func _on_lights_toggled() -> void:
 	_selected_phase_idx = -1
 	_edit_always_green_mode = false
 	print("[CONTROL] ", node.id, " Lights=", node.lights_enabled, " phases=", node.signal_phases.size())
+	_sync_panel_full()
+	graph_modified.emit()
+
+func _on_enter_blocked_toggled() -> void:
+	if _is_syncing_ui:
+		return
+	var node: JunctionNode = _get_edit_node()
+	if node == null:
+		return
+	_graph.push_undo_snapshot()
+	node.allow_enter_blocked = _btn_enter_blocked.button_pressed
+	print("[CONTROL] ", node.id, " EnterBlocked=", node.allow_enter_blocked)
 	_sync_panel_full()
 	graph_modified.emit()
 
@@ -376,7 +389,7 @@ func _build_ui_tray() -> void:
 	_panel.anchor_top = 1.0
 	_panel.anchor_bottom = 1.0
 	_panel.offset_left = 12.0
-	_panel.offset_top = -355.0
+	_panel.offset_top = -365.0
 	_panel.offset_bottom = -12.0
 	_panel.custom_minimum_size = Vector2(495.0, 0.0)
 	_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
@@ -413,14 +426,22 @@ func _build_ui_tray() -> void:
 	_live_label.text = ""
 	root_vb.add_child(_live_label)
 
-	# Port signs quick-strip
+	# Port signs + Keep-Clear Override strip
 	var sign_row_wrap := HBoxContainer.new()
 	root_vb.add_child(sign_row_wrap)
 	var sign_lbl := Label.new()
 	sign_lbl.text = "Signs:"
 	sign_row_wrap.add_child(sign_lbl)
 	_port_signs_row = HBoxContainer.new()
+	_port_signs_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	sign_row_wrap.add_child(_port_signs_row)
+
+	_btn_enter_blocked = Button.new()
+	_btn_enter_blocked.toggle_mode = true
+	_btn_enter_blocked.text = "Enter Blocked: OFF"
+	_btn_enter_blocked.tooltip_text = "Keep-Clear Override: allow vehicles to enter this junction even when exit lane is backed up"
+	_btn_enter_blocked.pressed.connect(_on_enter_blocked_toggled)
+	sign_row_wrap.add_child(_btn_enter_blocked)
 
 	# Lights configuration section
 	_lights_section = VBoxContainer.new()
@@ -510,18 +531,22 @@ func _sync_panel_full() -> void:
 		_header_label.text = "Signals & Signs: Click any Junction"
 		_btn_lights_toggle.visible = false
 		_btn_smart_placeholder.visible = false
+		_btn_enter_blocked.visible = false
 		_live_label.visible = false
 		_lights_section.visible = false
 		_clear_container_children(_port_signs_row)
-		_hint_label.text = "Click any Junction or Transition to edit Signs & Traffic Lights"
+		_hint_label.text = "Click any Junction or Transition to edit Signs, Keep-Clear & Traffic Lights"
 		_is_syncing_ui = false
 		return
 
 	_header_label.text = "Control: %s (%d legs)" % [node.id, node.port_ids.size()]
 	_btn_lights_toggle.visible = true
 	_btn_smart_placeholder.visible = true
+	_btn_enter_blocked.visible = true
 	_btn_lights_toggle.set_pressed_no_signal(node.lights_enabled)
 	_btn_lights_toggle.text = "Lights: ON" if node.lights_enabled else "Lights: OFF"
+	_btn_enter_blocked.set_pressed_no_signal(node.allow_enter_blocked)
+	_btn_enter_blocked.text = "Enter Blocked: ON" if node.allow_enter_blocked else "Enter Blocked: OFF"
 	_live_label.visible = node.lights_enabled
 
 	# Rebuild port sign quick buttons (only incoming ports)
@@ -550,7 +575,6 @@ func _sync_panel_full() -> void:
 			node.always_green_conns.size()
 		]
 
-		# Rebuild phase rows wrapped in PanelContainers for glowing active-phase borders
 		_clear_container_children(_phases_vbox)
 		if _selected_phase_idx >= node.signal_phases.size():
 			_selected_phase_idx = -1

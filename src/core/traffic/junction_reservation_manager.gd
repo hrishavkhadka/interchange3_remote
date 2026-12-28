@@ -102,6 +102,15 @@ func clear_all() -> void:
 func get_node_id_for_connector(conn_key: String) -> String:
 	return str(_conn_to_node.get(conn_key, ""))
 
+func is_enter_blocked_allowed(conn_key: String) -> bool:
+	var nid: String = str(_conn_to_node.get(conn_key, ""))
+	if nid.is_empty():
+		return false
+	var node: JunctionNode = _nodes.get(nid)
+	if node == null:
+		return false
+	return node.allow_enter_blocked
+
 func get_sibling_connectors(conn_key: String) -> Array[String]:
 	return _conn_siblings.get(conn_key, [] as Array[String])
 
