@@ -34,8 +34,8 @@
 - **Centered single-layer road-leg sign badges:** Slate disc (`NONE` slot when editing), Red/White inverted triangle (`YIELD`), Red/White octagon with white bar (`STOP`), White halo on hover.
 - **Roadside 3D traffic-light posts & per-lane stop-bar strips:** Bright Green (`GREEN`), Bright Red (`RED`); split half-green/half-red when a single lane/port serves mixed-state connectors.
 - **Edited junction border (`T`):** Amber (`Lights: OFF`) or Mint Green (`Lights: ON`).
-- **Edited connector ribbons (`T`):** Bright Green (in selected phase or live `GREEN`), Amber (live `START_BUFFER` when deselected), Cyan/Teal (`Always Green`), Orange (`! N unassigned` active connector), Red/Mint hover toggle (active only when a phase or `Always Green` box is selected).
-- **Phase box borders (Control Tray):** 3px Bright Green (live active `GREEN`), 3px Amber (live active `START_BUFFER`), 2px Sky-Blue (selected for curve editing), 1px Gray (inactive).
+- **Edited connector ribbons (`T`):** Bright Green (in selected phase or live `ACTIVE_GREEN`), Cyan/Teal (`Always Green`, remaining Cyan/Teal through `START_BUFFER`), Orange (`! N unassigned` active connector), dim Red (inactive or `START_BUFFER` regular connectors in deselected live view), dim Gray (unselected regular connectors while editing a phase), Red/Mint hover toggle (active only when a phase or `Always Green` box is selected).
+- **Phase box borders (Control Tray):** 2px glowing Bright Green (live active `ACTIVE_GREEN`), 2px glowing Amber (live active `START_BUFFER`), 2px Sky-Blue (selected for curve editing), 1px Gray (inactive).
 
 ### Traffic Simulation Layer (Phase 5+)
 - **Vehicle State Colors:**
@@ -55,7 +55,7 @@
 ## Automated Headless Tests
 - `src/tests/test_phase5b_simulation.gd`: Core 1D arc-length movement, lane changing, live-edit preservation, and 120+ vehicle high-volume tick performance (must stay well under `16.6ms` avg).
 - `src/tests/test_phase5c_reservations.gd`: Two-stage junction reservations, zero cross-connector double-locks (`has_conflicting_double_lock()`), straight-over-turn priority, FIFO arbitration, early per-conflict release, spillback checks, and anti-starvation fairness.
-- `src/tests/test_phase6_signals.gd`: Yield/Stop priority + conflict-free bypass + `apply_unconflicted_always_green()`, All-Way `STOP` strict FIFO + halt dwell, 4-phase regular light cycling + `START_BUFFER` + `Always Green` + zero `STUCK` on `RED` + 24-car drain, instant-RED dilemma grace + opposing `RED` hold, snapshot round-trip + renamed phase + Undo/Redo + auto-reset on leg demolish & road upgrade.
+- `src/tests/test_phase6_signals.gd`: Yield/Stop priority + conflict-free bypass + `apply_unconflicted_always_green()`, All-Way `STOP` strict FIFO + halt dwell, 4-phase regular light cycling + `START_BUFFER` + `Always Green` + zero `STUCK` on `RED` + 24-car drain, instant-RED dilemma grace + opposing `RED` hold, unassigned-connector detection, snapshot round-trip, auto-reset on leg demolish, and Undo/Redo restoration.
 
 ## Regression Checks & Watchlist
 - **Localized world-space degree-2 joins & flush mouth borders:** Seamless `CONTINUATION` on mirrored/reversed roads; razor-straight mouths with zero miter spikes.

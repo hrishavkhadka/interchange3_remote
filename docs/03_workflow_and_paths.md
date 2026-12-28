@@ -25,3 +25,4 @@ godot --headless --import
 godot --headless --script res://src/tests/test_phase5b_simulation.gd
 godot --headless --script res://src/tests/test_phase5c_reservations.gd
 godot --headless --script res://src/tests/test_phase6_signals.gd
+```
