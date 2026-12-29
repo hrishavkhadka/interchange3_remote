@@ -75,7 +75,11 @@ func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
 		if start_port == null or end_port == null:
 			continue
 
-		var speed_lim: float = _get_road_speed_limit(seg.road_type, config)
+		var speed_lim: float = clampf(
+			seg.get_effective_speed_mps(config.default_speed_limit),
+			1.0,
+			config.max_speed
+		)
 		var seg_ids: Array[int] = []
 		for lane in seg.road_type.lanes:
 			var tid: int = tracks.size()

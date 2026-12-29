@@ -38,6 +38,7 @@ var _warn_label: Label = null
 var _btn_lights_toggle: Button = null
 var _btn_smart_placeholder: Button = null
 var _btn_enter_blocked: Button = null
+var _btn_u_turns: Button = null
 var _port_signs_row: HBoxContainer = null
 var _lights_section: VBoxContainer = null
 var _spin_offset: SpinBox = null
@@ -271,6 +272,21 @@ func _on_select_phase(idx: int) -> void:
 	_sync_panel_full()
 	sync_live_visuals()
 
+func _on_u_turns_toggled() -> void:
+	if _is_syncing_ui:
+		return
+	var node: JunctionNode = _get_edit_node()
+	if node == null:
+		return
+	_graph.push_undo_snapshot()
+	node.allow_u_turns = _btn_u_turns.button_pressed
+	JunctionSolver.solve_junction(node, _graph)
+	print("[CONTROL] ", node.id, " UTurns=", node.allow_u_turns)
+	_sync_panel_full()
+	graph_modified.emit()
+	
+
+
 func _on_phase_buffer_changed(val: float, idx: int) -> void:
 	if _is_syncing_ui:
 		return
@@ -389,7 +405,7 @@ func _build_ui_tray() -> void:
 	_panel.anchor_top = 1.0
 	_panel.anchor_bottom = 1.0
 	_panel.offset_left = 12.0
-	_panel.offset_top = -365.0
+	_panel.offset_top = -395.0
 	_panel.offset_bottom = -12.0
 	_panel.custom_minimum_size = Vector2(495.0, 0.0)
 	_panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
@@ -426,7 +442,7 @@ func _build_ui_tray() -> void:
 	_live_label.text = ""
 	root_vb.add_child(_live_label)
 
-	# Port signs + Keep-Clear Override strip
+	# Port signs strip
 	var sign_row_wrap := HBoxContainer.new()
 	root_vb.add_child(sign_row_wrap)
 	var sign_lbl := Label.new()
@@ -436,12 +452,24 @@ func _build_ui_tray() -> void:
 	_port_signs_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	sign_row_wrap.add_child(_port_signs_row)
 
+	# Junction rule toggles row
+	var opts_row := HBoxContainer.new()
+	opts_row.add_theme_constant_override("separation", 6)
+	root_vb.add_child(opts_row)
+
 	_btn_enter_blocked = Button.new()
 	_btn_enter_blocked.toggle_mode = true
 	_btn_enter_blocked.text = "Enter Blocked: OFF"
 	_btn_enter_blocked.tooltip_text = "Keep-Clear Override: allow vehicles to enter this junction even when exit lane is backed up"
 	_btn_enter_blocked.pressed.connect(_on_enter_blocked_toggled)
-	sign_row_wrap.add_child(_btn_enter_blocked)
+	opts_row.add_child(_btn_enter_blocked)
+
+	_btn_u_turns = Button.new()
+	_btn_u_turns.toggle_mode = true
+	_btn_u_turns.text = "U-Turns: OFF"
+	_btn_u_turns.tooltip_text = "Allow same-leg U-turns on two-way roads (persists if a 3rd road is demolished; not used on 1-leg dead ends)"
+	_btn_u_turns.pressed.connect(_on_u_turns_toggled)
+	opts_row.add_child(_btn_u_turns)
 
 	# Lights configuration section
 	_lights_section = VBoxContainer.new()
@@ -532,10 +560,11 @@ func _sync_panel_full() -> void:
 		_btn_lights_toggle.visible = false
 		_btn_smart_placeholder.visible = false
 		_btn_enter_blocked.visible = false
+		_btn_u_turns.visible = false
 		_live_label.visible = false
 		_lights_section.visible = false
 		_clear_container_children(_port_signs_row)
-		_hint_label.text = "Click any Junction or Transition to edit Signs, Keep-Clear & Traffic Lights"
+		_hint_label.text = "Click any Junction or Transition to edit Signs, Keep-Clear, U-Turns & Lights"
 		_is_syncing_ui = false
 		return
 
@@ -543,10 +572,13 @@ func _sync_panel_full() -> void:
 	_btn_lights_toggle.visible = true
 	_btn_smart_placeholder.visible = true
 	_btn_enter_blocked.visible = true
+	_btn_u_turns.visible = true
 	_btn_lights_toggle.set_pressed_no_signal(node.lights_enabled)
 	_btn_lights_toggle.text = "Lights: ON" if node.lights_enabled else "Lights: OFF"
 	_btn_enter_blocked.set_pressed_no_signal(node.allow_enter_blocked)
 	_btn_enter_blocked.text = "Enter Blocked: ON" if node.allow_enter_blocked else "Enter Blocked: OFF"
+	_btn_u_turns.set_pressed_no_signal(node.allow_u_turns)
+	_btn_u_turns.text = "U-Turns: ON" if node.allow_u_turns else "U-Turns: OFF"
 	_live_label.visible = node.lights_enabled
 
 	# Rebuild port sign quick buttons (only incoming ports)

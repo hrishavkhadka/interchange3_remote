@@ -586,9 +586,10 @@ static func _pick_best_gap_candidate(
 	port_out_counts: Dictionary,
 	anchor_dirs: Dictionary
 ) -> Dictionary:
-	var tier1: Array[Dictionary] = [] # Not sharp AND not explicitly disabled
-	var tier2: Array[Dictionary] = [] # Not sharp (fallback if all non-sharp were disabled)
-	var tier3: Array[Dictionary] = [] # Any remaining candidate (sharp-only fallback)
+	var tier1: Array[Dictionary] = [] # Cross-port, not sharp, not explicitly disabled
+	var tier2: Array[Dictionary] = [] # Cross-port, not sharp (explicitly disabled fallback)
+	var tier3: Array[Dictionary] = [] # Cross-port, sharp-blocked fallback
+	var tier4: Array[Dictionary] = [] # Same-port U-turn fallback (only if no cross-port exists)
 
 	for conn in node.all_lane_connections:
 		var f_pid: String = str(conn["from_port_id"])
@@ -606,17 +607,26 @@ static func _pick_best_gap_candidate(
 		if active_keys.has(ckey):
 			continue
 
+		var is_u_turn: bool = bool(conn.get("is_u_turn", false))
 		var is_sharp: bool = bool(conn.get("is_sharp_blocked", false))
 		var explicitly_off: bool = node.manual_overrides.has(ckey) and (not bool(node.manual_overrides[ckey]))
 		var rec: Dictionary = {"ckey": ckey, "conn": conn}
-		if not is_sharp and not explicitly_off:
+		if is_u_turn:
+			tier4.append(rec)
+		elif not is_sharp and not explicitly_off:
 			tier1.append(rec)
 		elif not is_sharp:
 			tier2.append(rec)
 		else:
 			tier3.append(rec)
 
-	var pool: Array[Dictionary] = tier1 if not tier1.is_empty() else (tier2 if not tier2.is_empty() else tier3)
+	var pool: Array[Dictionary] = tier1
+	if pool.is_empty():
+		pool = tier2
+	if pool.is_empty():
+		pool = tier3
+	if pool.is_empty():
+		pool = tier4
 	if pool.is_empty():
 		return {}
 

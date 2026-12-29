@@ -187,79 +187,7 @@ static func _cmp_directed_by_s_enter(a: Dictionary, b: Dictionary) -> bool:
 		return sa < sb
 	return int(a.get("conflict_id", 0)) < int(b.get("conflict_id", 0))
 
-static func _compute_priority_a_vs_b(turn_deg_a: float, turn_deg_b: float) -> int:
-	if turn_deg_a + PRIORITY_TURN_DIFF_DEG < turn_deg_b:
-		return PriorityRole.PRIORITY
-	if turn_deg_b + PRIORITY_TURN_DIFF_DEG < turn_deg_a:
-		return PriorityRole.YIELD
-	return PriorityRole.EQUAL
 
-static func _bake_connection(conn: Dictionary, idx: int) -> Dictionary:
-	var p0: Vector2 = conn["p0"]
-	var p1: Vector2 = conn["p1"]
-	var p2: Vector2 = conn["p2"]
-	var p3: Vector2 = conn["p3"]
-	var width: float = float(conn.get("width", 3.5))
-
-	var pts := PackedVector2Array()
-	var ts := PackedFloat32Array()
-	var ss := PackedFloat32Array()
-	pts.resize(CURVE_SAMPLES + 1)
-	ts.resize(CURVE_SAMPLES + 1)
-	ss.resize(CURVE_SAMPLES + 1)
-
-	var min_x: float = INF
-	var max_x: float = -INF
-	var min_y: float = INF
-	var max_y: float = -INF
-	var accum_s: float = 0.0
-
-	for k in range(CURVE_SAMPLES + 1):
-		var t: float = float(k) / float(CURVE_SAMPLES)
-		var pt: Vector2 = _eval_cubic_2d(p0, p1, p2, p3, t)
-		pts[k] = pt
-		ts[k] = t
-		if k > 0:
-			accum_s += pts[k - 1].distance_to(pt)
-		ss[k] = accum_s
-		if pt.x < min_x:
-			min_x = pt.x
-		if pt.x > max_x:
-			max_x = pt.x
-		if pt.y < min_y:
-			min_y = pt.y
-		if pt.y > max_y:
-			max_y = pt.y
-
-	var d_start: Vector2 = _eval_cubic_dir_2d(p0, p1, p2, p3, 0.0)
-	var d_end: Vector2 = _eval_cubic_dir_2d(p0, p1, p2, p3, 1.0)
-	var turn_deg: float = rad_to_deg(acos(clampf(d_start.dot(d_end), -1.0, 1.0)))
-
-	var pad: float = 0.15
-	var f_pid: String = str(conn.get("from_port_id", ""))
-	var f_lane: int = int(conn.get("from_lane", 0))
-	var t_pid: String = str(conn.get("to_port_id", ""))
-	var t_lane: int = int(conn.get("to_lane", 0))
-
-	return {
-		"idx": idx,
-		"key": LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane),
-		"from_port_id": f_pid,
-		"from_lane": f_lane,
-		"to_port_id": t_pid,
-		"to_lane": t_lane,
-		"width": width,
-		"turn_deg": turn_deg,
-		"p0": p0,
-		"p1": p1,
-		"p2": p2,
-		"p3": p3,
-		"pts": pts,
-		"ts": ts,
-		"ss": ss,
-		"total_len": accum_s,
-		"aabb": Rect2(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2.0, (max_y - min_y) + pad * 2.0)
-	}
 
 static func _build_diverge_record(ba: Dictionary, bb: Dictionary, next_id: int) -> Dictionary:
 	var tan_a: Vector2 = _eval_cubic_dir_2d(ba["p0"], ba["p1"], ba["p2"], ba["p3"], 0.15)
@@ -288,6 +216,139 @@ static func _build_diverge_record(ba: Dictionary, bb: Dictionary, next_id: int) 
 		"s_b_exit": minf(len_b, clearance),
 		"angle_deg": ang,
 		"priority_a_vs_b": PriorityRole.EQUAL
+	}
+
+
+
+
+
+static func _eval_cubic_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+	var u: float = 1.0 - t
+	return (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
+
+static func _eval_cubic_dir_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+	var u: float = 1.0 - t
+	var d: Vector2 = 3.0 * u * u * (p1 - p0) + 6.0 * u * t * (p2 - p1) + 3.0 * t * t * (p3 - p2)
+	if d.length_squared() > 0.000001:
+		return d.normalized()
+	var chord: Vector2 = p3 - p0
+	return chord.normalized() if chord.length_squared() > 0.000001 else Vector2.RIGHT
+
+static func _segment_intersect_2d(a0: Vector2, a1: Vector2, b0: Vector2, b1: Vector2) -> Dictionary:
+	var r: Vector2 = a1 - a0
+	var s: Vector2 = b1 - b0
+	var denom: float = r.cross(s)
+	if absf(denom) < 0.000001:
+		return {}
+	var qp: Vector2 = b0 - a0
+	var u: float = qp.cross(s) / denom
+	var v: float = qp.cross(r) / denom
+	if u >= -0.0001 and u <= 1.0001 and v >= -0.0001 and v <= 1.0001:
+		var cu: float = clampf(u, 0.0, 1.0)
+		var cv: float = clampf(v, 0.0, 1.0)
+		return {"u": cu, "v": cv, "point": a0 + r * cu}
+	return {}
+
+static func _min_dist_sq_to_polyline(pt: Vector2, poly: PackedVector2Array) -> float:
+	var best: float = INF
+	for i in range(poly.size() - 1):
+		var a: Vector2 = poly[i]
+		var b: Vector2 = poly[i + 1]
+		var ab: Vector2 = b - a
+		var ab_len_sq: float = ab.length_squared()
+		var proj: Vector2 = a
+		if ab_len_sq > 0.000001:
+			var t: float = clampf((pt - a).dot(ab) / ab_len_sq, 0.0, 1.0)
+			proj = a + ab * t
+		var d_sq: float = pt.distance_squared_to(proj)
+		if d_sq < best:
+			best = d_sq
+	return best
+
+static func _compute_priority_a_vs_b(
+	turn_deg_a: float,
+	turn_deg_b: float,
+	is_uturn_a: bool = false,
+	is_uturn_b: bool = false
+) -> int:
+	if is_uturn_a != is_uturn_b:
+		return PriorityRole.YIELD if is_uturn_a else PriorityRole.PRIORITY
+	if turn_deg_a + PRIORITY_TURN_DIFF_DEG < turn_deg_b:
+		return PriorityRole.PRIORITY
+	if turn_deg_b + PRIORITY_TURN_DIFF_DEG < turn_deg_a:
+		return PriorityRole.YIELD
+	return PriorityRole.EQUAL
+
+static func _bake_connection(conn: Dictionary, idx: int) -> Dictionary:
+	var p0: Vector2 = conn["p0"]
+	var p1: Vector2 = conn["p1"]
+	var p2: Vector2 = conn["p2"]
+	var p3: Vector2 = conn["p3"]
+	var width: float = float(conn.get("width", 3.5))
+	var is_u_turn: bool = bool(conn.get("is_u_turn", false))
+	var sample_count: int = 24 if is_u_turn else CURVE_SAMPLES
+
+	var pts := PackedVector2Array()
+	var ts := PackedFloat32Array()
+	var ss := PackedFloat32Array()
+	pts.resize(sample_count + 1)
+	ts.resize(sample_count + 1)
+	ss.resize(sample_count + 1)
+
+	var min_x: float = INF
+	var max_x: float = -INF
+	var min_y: float = INF
+	var max_y: float = -INF
+	var accum_s: float = 0.0
+
+	for k in range(sample_count + 1):
+		var t: float = float(k) / float(sample_count)
+		var pt: Vector2 = _eval_cubic_2d(p0, p1, p2, p3, t)
+		pts[k] = pt
+		ts[k] = t
+		if k > 0:
+			accum_s += pts[k - 1].distance_to(pt)
+		ss[k] = accum_s
+		if pt.x < min_x:
+			min_x = pt.x
+		if pt.x > max_x:
+			max_x = pt.x
+		if pt.y < min_y:
+			min_y = pt.y
+		if pt.y > max_y:
+			max_y = pt.y
+
+	var d_start: Vector2 = _eval_cubic_dir_2d(p0, p1, p2, p3, 0.0)
+	var d_end: Vector2 = _eval_cubic_dir_2d(p0, p1, p2, p3, 1.0)
+	var turn_deg: float = rad_to_deg(acos(clampf(d_start.dot(d_end), -1.0, 1.0)))
+	if is_u_turn:
+		turn_deg = maxf(turn_deg, 180.0)
+
+	var pad: float = 0.15
+	var f_pid: String = str(conn.get("from_port_id", ""))
+	var f_lane: int = int(conn.get("from_lane", 0))
+	var t_pid: String = str(conn.get("to_port_id", ""))
+	var t_lane: int = int(conn.get("to_lane", 0))
+
+	return {
+		"idx": idx,
+		"key": LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane),
+		"from_port_id": f_pid,
+		"from_lane": f_lane,
+		"to_port_id": t_pid,
+		"to_lane": t_lane,
+		"width": width,
+		"turn_deg": turn_deg,
+		"is_u_turn": is_u_turn,
+		"p0": p0,
+		"p1": p1,
+		"p2": p2,
+		"p3": p3,
+		"pts": pts,
+		"ts": ts,
+		"ss": ss,
+		"total_len": accum_s,
+		"aabb": Rect2(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2.0, (max_y - min_y) + pad * 2.0)
 	}
 
 static func _build_merge_record(ba: Dictionary, bb: Dictionary, next_id: int) -> Dictionary:
@@ -333,7 +394,12 @@ static func _build_merge_record(ba: Dictionary, bb: Dictionary, next_id: int) ->
 		"s_b_enter": s_b_enter,
 		"s_b_exit": len_b,
 		"angle_deg": ang,
-		"priority_a_vs_b": _compute_priority_a_vs_b(float(ba["turn_deg"]), float(bb["turn_deg"]))
+		"priority_a_vs_b": _compute_priority_a_vs_b(
+			float(ba["turn_deg"]),
+			float(bb["turn_deg"]),
+			bool(ba.get("is_u_turn", false)),
+			bool(bb.get("is_u_turn", false))
+		)
 	}
 
 static func _find_crossing_records(ba: Dictionary, bb: Dictionary, start_id: int) -> Array[Dictionary]:
@@ -347,7 +413,12 @@ static func _find_crossing_records(ba: Dictionary, bb: Dictionary, start_id: int
 	var len_a: float = float(ba["total_len"])
 	var len_b: float = float(bb["total_len"])
 	var clear_half: float = maxf(float(ba["width"]), float(bb["width"])) * 0.60
-	var prio_ab: int = _compute_priority_a_vs_b(float(ba["turn_deg"]), float(bb["turn_deg"]))
+	var prio_ab: int = _compute_priority_a_vs_b(
+		float(ba["turn_deg"]),
+		float(bb["turn_deg"]),
+		bool(ba.get("is_u_turn", false)),
+		bool(bb.get("is_u_turn", false))
+	)
 
 	var seg_count_a: int = pts_a.size() - 1
 	var seg_count_b: int = pts_b.size() - 1
@@ -409,46 +480,3 @@ static func _find_crossing_records(ba: Dictionary, bb: Dictionary, start_id: int
 			})
 
 	return results
-
-static func _eval_cubic_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
-	var u: float = 1.0 - t
-	return (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
-
-static func _eval_cubic_dir_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
-	var u: float = 1.0 - t
-	var d: Vector2 = 3.0 * u * u * (p1 - p0) + 6.0 * u * t * (p2 - p1) + 3.0 * t * t * (p3 - p2)
-	if d.length_squared() > 0.000001:
-		return d.normalized()
-	var chord: Vector2 = p3 - p0
-	return chord.normalized() if chord.length_squared() > 0.000001 else Vector2.RIGHT
-
-static func _segment_intersect_2d(a0: Vector2, a1: Vector2, b0: Vector2, b1: Vector2) -> Dictionary:
-	var r: Vector2 = a1 - a0
-	var s: Vector2 = b1 - b0
-	var denom: float = r.cross(s)
-	if absf(denom) < 0.000001:
-		return {}
-	var qp: Vector2 = b0 - a0
-	var u: float = qp.cross(s) / denom
-	var v: float = qp.cross(r) / denom
-	if u >= -0.0001 and u <= 1.0001 and v >= -0.0001 and v <= 1.0001:
-		var cu: float = clampf(u, 0.0, 1.0)
-		var cv: float = clampf(v, 0.0, 1.0)
-		return {"u": cu, "v": cv, "point": a0 + r * cu}
-	return {}
-
-static func _min_dist_sq_to_polyline(pt: Vector2, poly: PackedVector2Array) -> float:
-	var best: float = INF
-	for i in range(poly.size() - 1):
-		var a: Vector2 = poly[i]
-		var b: Vector2 = poly[i + 1]
-		var ab: Vector2 = b - a
-		var ab_len_sq: float = ab.length_squared()
-		var proj: Vector2 = a
-		if ab_len_sq > 0.000001:
-			var t: float = clampf((pt - a).dot(ab) / ab_len_sq, 0.0, 1.0)
-			proj = a + ab * t
-		var d_sq: float = pt.distance_squared_to(proj)
-		if d_sq < best:
-			best = d_sq
-	return best

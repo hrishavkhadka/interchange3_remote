@@ -853,6 +853,9 @@ static func _build_lane_envelope_polygons(
 	var stream_curves: Dictionary = {} # stream_id -> Dictionary[Vector2i, Dictionary]
 
 	for conn in connections:
+		# Opt-in U-turns stay inside the junction and never bloat the asphalt polygon
+		if bool(conn.get("is_u_turn", false)):
+			continue
 		var p0: Vector2 = conn["p0"]
 		var p1: Vector2 = conn["p1"]
 		var p2: Vector2 = conn["p2"]
@@ -1011,14 +1014,14 @@ static func _is_turn_allowed_default(travel_in: Vector2, travel_out: Vector2, n_
 
 static func _build_all_lane_connections(
 	leg_entries: Array[Dictionary],
-	mouth_data: Array[Dictionary]
+	mouth_data: Array[Dictionary],
+	allow_u_turns: bool = false
 ) -> Array[Dictionary]:
 	var connections: Array[Dictionary] = []
 	var n_legs: int = leg_entries.size()
 	var stream_counter: int = 0
 
-	# Build every possible cross-port lane connection (j != i) with stream-consistent Beziers.
-	# These form the complete geometric connection pool and fixed junction asphalt envelope.
+	# 1. Cross-port lane connections (j != i) form the fixed junction asphalt envelope.
 	for i in range(n_legs):
 		var port_a: ConnectionPort = leg_entries[i]["port"]
 		var mouth_a: Dictionary = mouth_data[i]
@@ -1063,11 +1066,70 @@ static func _build_all_lane_connections(
 						"p3": bez["p3"],
 						"is_default_active": false,
 						"is_active": false,
-						"is_sharp_blocked": false
+						"is_sharp_blocked": false,
+						"is_u_turn": false,
+						"is_default_u_turn": false
 					})
 
-	# Untangle interior crossings between diverging or merging curves from different streams
+	# 2. Untangle interior crossings among cross-port curves before appending U-turns
 	_untangle_shared_endpoint_curves(connections)
+
+	# 3. Opt-in same-port U-turns on two-way legs (never on 1-leg dead ends)
+	if allow_u_turns and n_legs >= 2:
+		for i in range(n_legs):
+			var port_a: ConnectionPort = leg_entries[i]["port"]
+			var mouth_a: Dictionary = mouth_data[i]
+			var in_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, true)
+			var out_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, false)
+			if in_lanes.is_empty() or out_lanes.is_empty():
+				continue
+
+			# Handedness-agnostic innermost pair: minimum distance across the centerline
+			var best_s: int = 0
+			var best_d: int = 0
+			var best_dist_sq: float = INF
+			var best_idx_sum: int = 999999
+			for s_idx in range(in_lanes.size()):
+				var p_in: Vector2 = in_lanes[s_idx]["pos"]
+				for d_idx in range(out_lanes.size()):
+					var p_out: Vector2 = out_lanes[d_idx]["pos"]
+					var d_sq: float = p_in.distance_squared_to(p_out)
+					var idx_sum: int = int(in_lanes[s_idx]["lane_index"]) + int(out_lanes[d_idx]["lane_index"])
+					if d_sq < best_dist_sq - 0.0001 or (absf(d_sq - best_dist_sq) <= 0.0001 and idx_sum < best_idx_sum):
+						best_dist_sq = d_sq
+						best_s = s_idx
+						best_d = d_idx
+						best_idx_sum = idx_sum
+
+			stream_counter += 1
+			var d0_u: Vector2 = -mouth_a["out_cut"]
+			var d3_u: Vector2 = mouth_a["out_cut"]
+			for s_idx in range(in_lanes.size()):
+				var src_l: Dictionary = in_lanes[s_idx]
+				for d_idx in range(out_lanes.size()):
+					var dst_l: Dictionary = out_lanes[d_idx]
+					var bez_u: Dictionary = _build_u_turn_bezier_2d(src_l["pos"], dst_l["pos"], d0_u, d3_u)
+					var lw_u: float = maxf(float(src_l["width"]), float(dst_l["width"]))
+					connections.append({
+						"stream_id": stream_counter,
+						"src_idx": s_idx,
+						"dst_idx": d_idx,
+						"from_port_id": port_a.id,
+						"from_lane": int(src_l["lane_index"]),
+						"to_port_id": port_a.id,
+						"to_lane": int(dst_l["lane_index"]),
+						"width": lw_u,
+						"p0": bez_u["p0"],
+						"p1": bez_u["p1"],
+						"p2": bez_u["p2"],
+						"p3": bez_u["p3"],
+						"is_default_active": false,
+						"is_active": false,
+						"is_sharp_blocked": false,
+						"is_u_turn": true,
+						"is_default_u_turn": (s_idx == best_s and d_idx == best_d)
+					})
+
 	return connections
 
 static func _enforce_lane_turn_clearance(
@@ -1286,6 +1348,19 @@ static func _build_stream_beziers_2d(
 		})
 	return results
 
+static func _build_u_turn_bezier_2d(p0: Vector2, p3: Vector2, d0: Vector2, d3: Vector2) -> Dictionary:
+	var lat_gap: float = p0.distance_to(p3)
+	if lat_gap < 0.05:
+		return {"p0": p0, "p1": p0, "p2": p3, "p3": p3}
+	# Semicircular 180-deg Bezier: h = (4/3)*R = (2/3)*lat_gap gives smooth constant-radius loop
+	var h_u: float = clampf((2.0 / 3.0) * lat_gap, 1.4, 24.0)
+	return {
+		"p0": p0,
+		"p1": p0 + d0 * h_u,
+		"p2": p3 - d3 * h_u,
+		"p3": p3
+	}
+
 static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	if node == null or graph == null:
 		return
@@ -1373,6 +1448,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		if not graph.is_preview_graph:
 			node.reset_to_default_connections()
 			node.port_signs.clear()
+			node.allow_u_turns = false
 			node.lights_enabled = false
 			node.always_green_conns.clear()
 			node.signal_phases.clear()
@@ -1386,13 +1462,14 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		if not graph.is_preview_graph:
 			node.reset_to_default_connections()
 			node.port_signs.clear()
+			node.allow_u_turns = false
 			node.lights_enabled = false
 			node.always_green_conns.clear()
 			node.signal_phases.clear()
 			node.has_custom_signal_plan = false
 		return
 
-	# Classify degree-2 nodes using localized world-space lane composition (not raw pattern string)
+	# Classify degree-2 nodes using localized world-space lane composition; keep TRANSITION if U-turns enabled
 	if n_legs == 2:
 		var e0: Dictionary = leg_entries[0]
 		var e1: Dictionary = leg_entries[1]
@@ -1405,7 +1482,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		var same_world_profile: bool = _ports_match_seamlessly_in_world(e0, e1)
 		var aligned_pos: bool = (p0_2d.distance_to(p1_2d) <= 0.05)
 		var angle_between_deg: float = rad_to_deg(acos(clampf(d0.dot(d1), -1.0, 1.0)))
-		if same_world_profile and aligned_pos and angle_between_deg >= CONTINUATION_MIN_DEG:
+		if same_world_profile and aligned_pos and angle_between_deg >= CONTINUATION_MIN_DEG and not node.allow_u_turns:
 			node.kind = JunctionNode.NodeKind.CONTINUATION
 			_apply_port_cutback(e0["port"], s0, 0.0)
 			_apply_port_cutback(e1["port"], s1, 0.0)
@@ -1462,7 +1539,8 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 				var effective_shift: float = maxf(lat_shift, half_diff)
 				var taper_weight: float = clampf((rad_to_deg(ang_ij) - 115.0) / 45.0, 0.0, 1.0)
 				if effective_shift > 0.25 or n_legs == 2:
-					var req_total: float = clampf(maxf(4.0, 1.45 * effective_shift), 4.0, 22.0) * taper_weight
+					var min_total: float = 6.0 if (n_legs == 2 and node.allow_u_turns) else 4.0
+					var req_total: float = clampf(maxf(min_total, 1.45 * effective_shift), min_total, 22.0) * taper_weight
 					var axis_raw: Vector2 = out_b - out_a
 					if axis_raw.length_squared() > 0.0001:
 						var axis: Vector2 = axis_raw.normalized()
@@ -1483,7 +1561,6 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 						cutbacks[j] = maxf(cutbacks[j], share_b)
 
 			if ang_ij <= acute_rad:
-				# Same-direction parallel/acute fork: physical gore separation only
 				var seg_a: RoadSegment = a["seg"]
 				var seg_b: RoadSegment = b["seg"]
 				var port_a: ConnectionPort = a["port"]
@@ -1565,7 +1642,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 	for i in range(n_legs):
 		cutbacks[i] = clampf(cutbacks[i], 0.0, max_cutbacks[i])
 
-	# Step 3: Iterative rebalancing (Forward-Facing Arms + Lane Turn Clearance + Parallel Sibling Alignment + Ribbon Clearance)
+	# Step 3: Iterative rebalancing
 	var mouth_data: Array[Dictionary] = _evaluate_all_mouths(leg_entries, cutbacks)
 	for _iter in range(20):
 		var adjusted: bool = false
@@ -1602,15 +1679,12 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 		if not adjusted:
 			break
 
-	# Step 4A: Generate ALL possible cross-port lane connections (fixed geometry pool)
-	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data)
+	# Step 4A: Generate cross-port lane connections + opt-in same-port U-turns
+	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)
 
-	# Compute default active connections, manual overrides, conflict tables, and control pruning
-	# ONLY on committed graphs — skipped during live cursor previews.
 	if not graph.is_preview_graph:
 		_resolve_lane_connection_states(node, leg_entries, mouth_data)
 
-	# Populate mouth-bar corner records for the J debug overlay
 	for i in range(n_legs):
 		var j: int = (i + 1) % n_legs
 		var ma: Dictionary = mouth_data[i]
@@ -1628,7 +1702,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 			"l_cut_b": mb["l_cut"]
 		})
 
-	# Step 4B: Build complete, fixed Lane-Envelope Junction Patch from ALL possible lane curves
+	# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
 	if not node.all_lane_connections.is_empty():
 		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
 			node.all_lane_connections, leg_entries, mouth_data
@@ -1643,7 +1717,7 @@ static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
 			node.is_degenerate = false
 			return
 
-	# Step 4C: Curb-based fallback (when junction has zero compatible lane flows)
+	# Step 4C: Curb-based fallback
 	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
 	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
 
@@ -1696,8 +1770,11 @@ static func _resolve_lane_connection_states(
 		var skey: String = LaneConnectorAlgo.make_stream_key(f_pid, t_pid)
 		valid_keys[ckey] = true
 
-		var is_def: bool = default_keys.has(ckey)
-		var is_sharp: bool = sharp_streams.has(skey)
+		var is_u_turn: bool = bool(conn.get("is_u_turn", false))
+		var is_def: bool = default_keys.has(ckey) or bool(conn.get("is_default_u_turn", false))
+		if is_u_turn and is_def:
+			default_keys[ckey] = true
+		var is_sharp: bool = false if is_u_turn else sharp_streams.has(skey)
 		conn["is_default_active"] = is_def
 		conn["is_sharp_blocked"] = is_sharp
 		if is_def:
@@ -1770,11 +1847,13 @@ static func _resolve_lane_connection_states(
 	node.connector_conflicts = conflict_res.get("by_connector", {})
 	node.connector_lengths = conflict_res.get("connector_lengths", {})
 
-	# 6. Prune stale signs/connectors; if roads changed on an already-solved junction, reset lights to default preset
+	# 6. Prune stale signs/connectors; exclude U-turns from topology signature so toggling them preserves custom light phases
 	var sig_parts: PackedStringArray = PackedStringArray()
 	for pid in node.port_ids:
 		sig_parts.append("P:" + pid)
 	for conn in node.all_lane_connections:
+		if bool(conn.get("is_u_turn", false)):
+			continue
 		sig_parts.append(LaneConnectorAlgo.make_connection_key(
 			str(conn["from_port_id"]), int(conn["from_lane"]),
 			str(conn["to_port_id"]), int(conn["to_lane"])
@@ -1999,8 +2078,9 @@ static func _resolve_shared_endpoint_pair(
 
 	var ca: Dictionary = connections[idx_a]
 	var cb: Dictionary = connections[idx_b]
+	if bool(ca.get("is_u_turn", false)) or bool(cb.get("is_u_turn", false)):
+		return false
 
-	# O(1) Convex Hull half-plane early reject
 	if _are_curves_opposite_sides(ca, cb, ma, is_diverge):
 		return false
 
@@ -2009,7 +2089,6 @@ static func _resolve_shared_endpoint_pair(
 	if not _polylines_cross_interior(pts_a, pts_b, is_diverge):
 		return false
 
-	# Prefer tightening the sharper-turning curve first (or the hairpin if one is a hairpin)
 	var try_order: Array[int] = []
 	if hair_a:
 		try_order = [idx_a]
@@ -2020,8 +2099,6 @@ static func _resolve_shared_endpoint_pair(
 	else:
 		try_order = [idx_b, idx_a]
 
-	# Candidate (shared_end_scale, far_end_scale) multipliers relative to current stream scale.
-	# Floor kept >= 0.42 so endpoint curvature stays smooth and parallel to the mouth tangent.
 	var candidates: Array[Vector2] = [
 		Vector2(0.86, 1.00),
 		Vector2(0.74, 1.00),

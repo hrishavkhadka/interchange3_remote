@@ -51,6 +51,7 @@ var _btn_seg: Button = null
 var _btn_angle: Button = null
 var _btn_guide: Button = null
 
+
 enum ActiveTool {
 	BUILD,
 	LANE_DRAG,
@@ -99,6 +100,7 @@ var _conn_panel: PanelContainer = null
 var _conn_info_label: Label = null
 var _btn_conn_reset: Button = null
 var _btn_conn_autofill: Button = null
+var _btn_conn_uturn: CheckButton = null
 
 # Traffic Simulation & UI references (Phase 5B)
 var _traffic_sim: TrafficSimulation = TrafficSimulation.new()
@@ -355,6 +357,41 @@ func _pick_nearest_segment(world_pos: Vector3) -> Dictionary:
 	if best_id.is_empty():
 		return {}
 	return {"seg_id": best_id, "t": best_t, "dist": best_dist}
+
+func _pick_valid_exit_lane_node(
+	node: JunctionNode,
+	pos_2d: Vector2,
+	src_port_id: String,
+	src_lane_index: int,
+	hit_radius: float = 1.15
+) -> Dictionary:
+	if node == null:
+		return {}
+	var best: Dictionary = {}
+	var best_d: float = hit_radius
+	for pid in node.port_ids:
+		var port: ConnectionPort = _graph.ports.get(pid)
+		if port == null:
+			continue
+		for a_item in port.lane_anchors:
+			var a_dict: Dictionary = a_item
+			if bool(a_dict.get("is_incoming", false)):
+				continue
+			var lidx: int = int(a_dict.get("lane_index", 0))
+			if _find_connection_record(node, src_port_id, src_lane_index, port.id, lidx).is_empty():
+				continue
+			var apos: Vector2 = a_dict.get("pos", Vector2.ZERO)
+			var d: float = pos_2d.distance_to(apos)
+			if d <= best_d:
+				best_d = d
+				best = {
+					"port_id": port.id,
+					"lane_index": lidx,
+					"is_incoming": false,
+					"pos": apos,
+					"dir": a_dict.get("dir", Vector2.RIGHT)
+				}
+	return best
 
 func _pick_nearest_edge(world_pos: Vector3, max_dist: float = 2.8) -> Dictionary:
 	var best: Dictionary = {}
@@ -1502,7 +1539,12 @@ func _validate_edit_junction() -> void:
 	if _edit_junction_id.is_empty():
 		return
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
-	if node == null or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION):
+	var is_editable: bool = node != null and (
+		node.kind == JunctionNode.NodeKind.JUNCTION
+		or node.kind == JunctionNode.NodeKind.TRANSITION
+		or (node.kind == JunctionNode.NodeKind.ENDPOINT and not node.all_lane_connections.is_empty())
+	)
+	if not is_editable:
 		_edit_junction_id = ""
 		_cancel_connector_drag()
 	_hover_lane_node.clear()
@@ -1523,6 +1565,23 @@ func _on_conn_reset_pressed() -> void:
 	print("[CONNECTOR] Reset ", node.id, " to default (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
 	_rebuild_visuals()
 
+func _on_conn_uturn_toggled(enabled: bool) -> void:
+	if _edit_junction_id.is_empty():
+		return
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+	if node == null or node.allow_u_turns == enabled:
+		return
+	_graph.push_undo_snapshot()
+	node.allow_u_turns = enabled
+	JunctionSolver.solve_junction(node, _graph)
+	_hover_connector.clear()
+	_cancel_connector_drag()
+	_sync_connector_panel()
+	_notify_traffic_graph_changed()
+	print("[CONNECTOR] ", node.id, " allow_u_turns => ", enabled,
+		" (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+	_rebuild_visuals()
+
 func _find_editable_junction_at(world_pos: Vector3) -> String:
 	var jid: String = _find_junction_containing_point(_graph, world_pos)
 	if jid.is_empty():
@@ -1530,7 +1589,9 @@ func _find_editable_junction_at(world_pos: Vector3) -> String:
 	var node: JunctionNode = _graph.nodes.get(jid)
 	if node == null:
 		return ""
-	if node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION:
+	if node.kind == JunctionNode.NodeKind.JUNCTION \
+			or node.kind == JunctionNode.NodeKind.TRANSITION \
+			or node.kind == JunctionNode.NodeKind.ENDPOINT:
 		if not node.all_lane_connections.is_empty():
 			return jid
 	return ""
@@ -1663,7 +1724,8 @@ func _update_connector_hover_or_drag(hit_pos: Vector3) -> bool:
 			return true
 		_drag_cursor_2d = cur_2d
 		var src_pid: String = str(_drag_src_node.get("port_id", ""))
-		_drag_snap_dst_node = _pick_junction_lane_node(edit_node, cur_2d, 2, src_pid, 1.15)
+		var src_lane: int = int(_drag_src_node.get("lane_index", -1))
+		_drag_snap_dst_node = _pick_valid_exit_lane_node(edit_node, cur_2d, src_pid, src_lane, 1.15)
 		return true
 
 	var prev_sig: String = _connector_hover_signature(_hover_conn_junction_id, _hover_lane_node, _hover_connector)
@@ -1687,7 +1749,8 @@ func _handle_connector_left_press(hit_pos: Vector3) -> void:
 	var cur_2d: Vector2 = Geom2D.xz(hit_pos)
 	var edit_node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
 
-	# While an Entry node is selected: click Exit to commit, same Entry to cancel, other Entry to switch
+	# While an Entry node is selected: click valid Exit (including legal U-turn) to commit,
+	# same Entry to cancel, or another Entry to switch source.
 	if _dragging_connector:
 		if edit_node == null:
 			_cancel_connector_drag()
@@ -1696,8 +1759,8 @@ func _handle_connector_left_press(hit_pos: Vector3) -> void:
 		var src_pid: String = str(_drag_src_node.get("port_id", ""))
 		var src_lane: int = int(_drag_src_node.get("lane_index", -1))
 
-		# 1. Valid Exit ring on another port -> toggle connector & finish action
-		var dst_hit: Dictionary = _pick_junction_lane_node(edit_node, cur_2d, 2, src_pid, 1.15)
+		# 1. Valid Exit ring (cross-port OR legal same-port U-turn) -> toggle connector & finish action
+		var dst_hit: Dictionary = _pick_valid_exit_lane_node(edit_node, cur_2d, src_pid, src_lane, 1.15)
 		if not dst_hit.is_empty():
 			_toggle_junction_connection(
 				edit_node,
@@ -1729,7 +1792,7 @@ func _handle_connector_left_press(hit_pos: Vector3) -> void:
 				_hover_connector.clear()
 			return
 
-		# Ignore stray clicks (empty ground, curves, same-port exits); right-click cancels
+		# Ignore stray clicks (empty ground, curves, invalid exits); right-click cancels
 		return
 
 	if edit_node != null:
@@ -1981,14 +2044,6 @@ func _append_connector_editor_tris(
 		)
 		hov_is_active = bool(_hover_connector.get("is_active", false))
 
-	# Reservation-block preview for hovered active connector:
-	# Mirrors the future vehicle AI query (node.get_connector_conflicts(ckey, true)).
-	# Future vehicle protocol (Phase 5):
-	#   1) Soft lookahead at dynamic braking distance d_approach = v^2 / (2 * a_comfort) + margin
-	#      checks reserved conflicts and applies caution slowdown on YIELD / EQUAL paths.
-	#   2) Hard reservation claimed at point of no return d_commit = clamp(v^2 / (2 * a_firm) + 2m)
-	#      (after exit-lane spillback check); ties broken by priority_role then FIFO arrival.
-	#   3) Individual conflict_ids can be released once rear bumper clears my_s_exit.
 	var blocked_by_hover: Dictionary = {} # other_conn_key -> true
 	var hover_conflict_ids: Dictionary = {} # conflict_id -> true
 	if hov_is_active:
@@ -1997,7 +2052,6 @@ func _append_connector_editor_tris(
 			blocked_by_hover[str(crec.get("other_conn_key", ""))] = true
 			hover_conflict_ids[int(crec.get("conflict_id", -1))] = true
 
-	# Count active connections per lane anchor for empty-lane warning dots
 	var in_active_counts: Dictionary = {}
 	var out_active_counts: Dictionary = {}
 
@@ -2022,16 +2076,21 @@ func _append_connector_editor_tris(
 		if iso_active:
 			matches_iso = (f_pid == iso_pid and f_lane == iso_lane) if iso_is_in else (t_pid == iso_pid and t_lane == iso_lane)
 
+		var is_u_turn: bool = bool(conn.get("is_u_turn", false))
 		var is_sharp: bool = bool(conn.get("is_sharp_blocked", false))
-		var col_inact: Color = Color(0.68, 0.42, 0.56, 0.24) if is_sharp else Color(0.62, 0.68, 0.76, 0.22)
+		var col_inact: Color = Color(0.62, 0.68, 0.76, 0.22)
+		if is_u_turn:
+			col_inact = Color(0.58, 0.45, 0.88, 0.24)
+		elif is_sharp:
+			col_inact = Color(0.68, 0.42, 0.56, 0.24)
 		if iso_active:
-			col_inact.a = 0.36 if matches_iso else 0.06
+			col_inact.a = 0.40 if matches_iso else 0.06
 		elif hov_is_active:
 			col_inact.a = 0.08
 		_append_bezier_ribbon_tris(
 			tri_verts, tri_cols,
 			conn["p0"], conn["p1"], conn["p2"], conn["p3"],
-			0.055, 0.080, col_inact, col_inact, 12, false
+			0.055, 0.080, col_inact, col_inact, 20 if is_u_turn else 12, false
 		)
 
 	# 3. Active connector ribbons + midpoint chevrons (substantial layer y = 0.095)
@@ -2048,6 +2107,7 @@ func _append_connector_editor_tris(
 		if iso_active:
 			matches_iso = (f_pid == iso_pid and f_lane == iso_lane) if iso_is_in else (t_pid == iso_pid and t_lane == iso_lane)
 
+		var is_u_turn: bool = bool(conn.get("is_u_turn", false))
 		var c0: Color = col_entry
 		var c1: Color = col_exit
 		var hw: float = 0.15
@@ -2056,7 +2116,6 @@ func _append_connector_editor_tris(
 
 		if hov_is_active:
 			if blocked_by_hover.has(ckey):
-				# Conflicting path that would yield/stop if hovered connector is reserved
 				c0 = Color(1.0, 0.24, 0.74, 0.94)
 				c1 = Color(1.0, 0.48, 0.20, 0.94)
 				hw = 0.17
@@ -2079,16 +2138,17 @@ func _append_connector_editor_tris(
 		_append_bezier_ribbon_tris(
 			tri_verts, tri_cols,
 			conn["p0"], conn["p1"], conn["p2"], conn["p3"],
-			hw, y_rib, c0, c1, 16, draw_chev
+			hw, y_rib, c0, c1, 22 if is_u_turn else 16, draw_chev
 		)
 
 	# 4. Hovered connector ribbon (y = 0.105)
 	if not hov_conn_key.is_empty():
 		var h_col: Color = Color(1.0, 0.34, 0.34, 0.96) if hov_is_active else Color(0.24, 0.96, 0.64, 0.96)
+		var hov_steps: int = 24 if bool(_hover_connector.get("is_u_turn", false)) else 18
 		_append_bezier_ribbon_tris(
 			tri_verts, tri_cols,
 			_hover_connector["p0"], _hover_connector["p1"], _hover_connector["p2"], _hover_connector["p3"],
-			0.21, 0.105, h_col, h_col, 18, true
+			0.21, 0.105, h_col, h_col, hov_steps, true
 		)
 
 	# 5. Entry solid circles & Exit hollow rings (y = 0.115)
@@ -2124,7 +2184,7 @@ func _append_connector_editor_tris(
 				if int(in_active_counts.get(lkey, 0)) == 0:
 					_append_disc_tris(tri_verts, tri_cols, apos, 0.24, 0.119, Color(1.0, 0.26, 0.22, 0.95), 12)
 			else:
-				var is_blocked_same_port: bool = (_dragging_connector and port.id == drag_s_pid)
+				var is_blocked_target: bool = _dragging_connector and _find_connection_record(node, drag_s_pid, drag_s_idx, port.id, lidx).is_empty()
 				var is_snap: bool = (_dragging_connector and port.id == snap_d_pid and lidx == snap_d_idx)
 				var is_hov: bool = (not _dragging_connector and not _hover_lane_node.is_empty() and not hov_l_in and port.id == hov_l_pid and lidx == hov_l_idx)
 				var r_out: float = 0.88 if (is_snap or is_hov) else 0.76
@@ -2132,7 +2192,7 @@ func _append_connector_editor_tris(
 				if is_snap or is_hov:
 					_append_ring_tris(tri_verts, tri_cols, apos, r_in - 0.06, r_out + 0.11, 0.114, Color(1.0, 1.0, 1.0, 0.95), 20)
 				var rcol: Color = col_exit
-				if is_blocked_same_port:
+				if is_blocked_target:
 					rcol = Color(0.5, 0.5, 0.55, 0.30)
 				_append_ring_tris(tri_verts, tri_cols, apos, r_in, r_out, 0.116, rcol, 20)
 				if int(out_active_counts.get(lkey, 0)) == 0:
@@ -2174,10 +2234,11 @@ func _append_connector_editor_tris(
 			if not rec.is_empty():
 				var will_deactivate: bool = bool(rec.get("is_active", false))
 				var pcol: Color = Color(1.0, 0.34, 0.34, 0.98) if will_deactivate else Color(0.24, 0.96, 0.64, 0.98)
+				var prev_steps: int = 24 if bool(rec.get("is_u_turn", false)) else 18
 				_append_bezier_ribbon_tris(
 					tri_verts, tri_cols,
 					rec["p0"], rec["p1"], rec["p2"], rec["p3"],
-					0.19, 0.125, pcol, pcol, 18, true
+					0.19, 0.125, pcol, pcol, prev_steps, true
 				)
 				return
 
@@ -2408,6 +2469,12 @@ func _setup_ui_trays() -> void:
 	var c_btn_row := HBoxContainer.new()
 	c_vbox.add_child(c_btn_row)
 
+	_btn_conn_uturn = CheckButton.new()
+	_btn_conn_uturn.text = "Allow U-Turns"
+	_btn_conn_uturn.disabled = true
+	_btn_conn_uturn.toggled.connect(_on_conn_uturn_toggled)
+	c_btn_row.add_child(_btn_conn_uturn)
+
 	_btn_conn_autofill = Button.new()
 	_btn_conn_autofill.text = "Auto-Fill Gaps"
 	_btn_conn_autofill.disabled = true
@@ -2490,7 +2557,7 @@ func _setup_ui_trays() -> void:
 	btn_traffic_clear.text = "Clear"
 	btn_traffic_clear.pressed.connect(_on_traffic_clear_pressed)
 	tr_row.add_child(btn_traffic_clear)
-		
+
 func _rebuild_junction_polygons() -> void:
 	_poly_mesh.clear_surfaces()
 	var tri_verts: Array[Vector3] = []
@@ -2596,17 +2663,24 @@ func _sync_connector_panel() -> void:
 		_btn_conn_reset.disabled = true
 		if _btn_conn_autofill != null:
 			_btn_conn_autofill.disabled = true
+		if _btn_conn_uturn != null:
+			_btn_conn_uturn.set_pressed_no_signal(false)
+			_btn_conn_uturn.disabled = true
 		return
 
 	var active_cnt: int = node.active_lane_connections.size()
 	var total_cnt: int = node.all_lane_connections.size()
 	var sharp_cnt: int = 0
+	var uturn_cnt: int = 0
 	for c in node.all_lane_connections:
 		if bool(c.get("is_sharp_blocked", false)):
 			sharp_cnt += 1
+		if bool(c.get("is_u_turn", false)):
+			uturn_cnt += 1
 	var mode_tag: String = "CUSTOM (%d)" % node.manual_overrides.size() if node.has_manual_overrides else "DEFAULT"
 	var orphan_cnt: int = node.orphan_entry_count + node.orphan_exit_count
 	var orphan_tag: String = " | ORPHAN LANES: %d" % orphan_cnt if orphan_cnt > 0 else ""
+	var uturn_tag: String = ", U-Turn: %d" % uturn_cnt if uturn_cnt > 0 else ""
 
 	var c_stats: Dictionary = node.count_conflicts_by_type()
 	var conflict_tag: String = " | Conflicts: %d Cross, %d Merge, %d Div" % [
@@ -2615,13 +2689,15 @@ func _sync_connector_panel() -> void:
 		int(c_stats.get("diverge", 0))
 	]
 
-	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d)%s%s" % [
-		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, conflict_tag, orphan_tag
+	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d%s)%s%s" % [
+		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, uturn_tag, conflict_tag, orphan_tag
 	]
 	_btn_conn_reset.disabled = not node.has_manual_overrides
 	if _btn_conn_autofill != null:
 		_btn_conn_autofill.disabled = (orphan_cnt == 0 or node.all_lane_connections.is_empty())
-		
+	if _btn_conn_uturn != null:
+		_btn_conn_uturn.set_pressed_no_signal(node.allow_u_turns)
+		_btn_conn_uturn.disabled = (node.port_ids.size() < 2)
 
 func _on_conn_autofill_pressed() -> void:
 	if _edit_junction_id.is_empty():
@@ -3021,9 +3097,10 @@ func _draw_junction_debug_overlay(node: JunctionNode) -> void:
 			var p1: Vector2 = conn["p1"]
 			var p2: Vector2 = conn["p2"]
 			var p3: Vector2 = conn["p3"]
+			var is_u_turn: bool = bool(conn.get("is_u_turn", false))
 			var sid: int = int(conn.get("stream_id", 1))
-			var ccol: Color = stream_palette[(sid - 1) % stream_palette.size()]
-			var steps: int = 16
+			var ccol: Color = Color(0.72, 0.45, 1.0, 1.0) if is_u_turn else stream_palette[posmod(sid - 1, stream_palette.size())]
+			var steps: int = 22 if is_u_turn else 16
 			var prev_v3: Vector3 = Geom2D.to_v3(p0, y_dbg + 0.025)
 			for k in range(1, steps + 1):
 				var t: float = float(k) / float(steps)

@@ -23,21 +23,23 @@ func compute_drive_command(
 	leader_speed: float,
 	stop_distance: float,
 	junction_speed_cap: float,
-	config: TrafficConfig
+	config: TrafficConfig,
+	speed_lookahead_cap: float = INF
 ) -> Dictionary:
 	var v_des: float = minf(track_speed_limit, config.max_speed)
+	if speed_lookahead_cap < v_des:
+		v_des = maxf(speed_lookahead_cap, 0.0)
 	if junction_speed_cap < v_des:
 		v_des = maxf(junction_speed_cap, 0.0)
 	var cur_v: float = maxf(v.speed, 0.0)
 
-	# 1. Free-road acceleration toward desired speed (or smooth slowdown for tight bends)
+	# 1. Free-road acceleration toward desired speed (or smooth slowdown for tight bends / lower limits)
 	var a_free: float = 0.0
 	if cur_v <= v_des:
 		var ratio: float = cur_v / maxf(v_des, 0.5)
 		var r4: float = ratio * ratio * ratio * ratio
 		a_free = config.max_accel * (1.0 - minf(r4, 1.0))
 	else:
-		# Smoothly shed excess speed for curves or speed-limit drops
 		var excess: float = cur_v - v_des
 		a_free = -minf(config.comfort_decel, excess * 3.0 + 0.5)
 
@@ -55,7 +57,6 @@ func compute_drive_command(
 		var gap_ratio: float = desired_gap / eff_gap
 		var a_follow: float = a_free - config.max_accel * (gap_ratio * gap_ratio)
 
-		# Hard safety clamp if bumpers get very close (prevents any clipping on sudden stops)
 		if leader_gap < config.min_bumper_gap * 0.65 and cur_v > leader_speed:
 			a_follow = minf(a_follow, -config.max_decel)
 		elif leader_gap < 0.35:

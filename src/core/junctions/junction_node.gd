@@ -33,6 +33,7 @@ var manual_overrides: Dictionary = {} # conn_key ("from_port|from_lane|to_port|t
 # Persistent Phase 6 junction control fields (serialized; skipped by live runtime clocks)
 var port_signs: Dictionary = {}           # port_id (String) -> SignType (int); absent == NONE
 var allow_enter_blocked: bool = false
+var allow_u_turns: bool = false
 var lights_enabled: bool = false
 var signal_is_smart: bool = false         # Placeholder for future Smart Traffic Lights tier
 var signal_cycle_offset: float = 0.0
@@ -463,6 +464,7 @@ static func from_dict(d: Dictionary) -> JunctionNode:
 			n.port_signs[str(s_item)] = clampi(st, SignType.NONE, SignType.STOP)
 
 	n.allow_enter_blocked = bool(d.get("allow_enter_blocked", false))
+	n.allow_u_turns = bool(d.get("allow_u_turns", false))
 	n.lights_enabled = bool(d.get("lights_enabled", false))
 	n.signal_is_smart = bool(d.get("signal_is_smart", false))
 	n.signal_cycle_offset = maxf(0.0, float(d.get("signal_cycle_offset", 0.0)))
@@ -526,6 +528,7 @@ func to_dict() -> Dictionary:
 		"manual_overrides": overrides_copy,
 		"port_signs": signs_copy,
 		"allow_enter_blocked": allow_enter_blocked,
+		"allow_u_turns": allow_u_turns,
 		"lights_enabled": lights_enabled,
 		"signal_is_smart": signal_is_smart,
 		"signal_cycle_offset": signal_cycle_offset,

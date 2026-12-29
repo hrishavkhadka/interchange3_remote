@@ -600,8 +600,10 @@ func _advance_vehicle(v: VehicleAgent, move_dist: float) -> bool:
 			return false
 
 		# Leaving a junction connector -> release all remaining reservation locks cleanly
+		# and clear stopped_at_node_id so a later U-turn return still obeys STOP signs
 		if cur_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
 			reservations.release_vehicle(v)
+			v.stopped_at_node_id = ""
 
 		rem_move -= rem_track
 		v.step_idx += 1
@@ -611,7 +613,7 @@ func _advance_vehicle(v: VehicleAgent, move_dist: float) -> bool:
 		v.s = 0.0
 
 	return false
-
+	
 # =============================================================================
 # Milestone 5C: Two-Stage Dynamic Junction Reservations & Spillback Protection
 # =============================================================================
@@ -840,10 +842,14 @@ func _try_switch_to_open_exit_connector(v: VehicleAgent, cur_conn_key: String) -
 	if siblings.is_empty():
 		return false
 
+	var cur_is_uturn: bool = RoutePathfinder.is_uturn_conn_key(cur_conn_key)
 	var cur_requires_stop: bool = reservations.connector_requires_stop_sign(cur_conn_key)
 	var cur_nid: String = reservations.get_node_id_for_connector(cur_conn_key)
 
 	for alt_ckey in siblings:
+		# Never divert a normal movement onto a U-turn connector for spillback avoidance
+		if RoutePathfinder.is_uturn_conn_key(alt_ckey) and not cur_is_uturn:
+			continue
 		# Never divert onto a sibling connector whose signal is RED
 		if signals.get_signal_state(alt_ckey) == TrafficSignalController.SignalState.RED:
 			continue

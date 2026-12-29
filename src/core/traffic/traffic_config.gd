@@ -2,7 +2,7 @@ class_name TrafficConfig
 extends RefCounted
 
 # =============================================================================
-# Central tunable settings for Phase 5 routing, driving, lane changes & junctions.
+# Central tunable settings for Phase 5/6 routing, driving, lane changes & junctions.
 # All distances are in meters, speeds in m/s, accelerations in m/s^2, times in seconds.
 # =============================================================================
 
@@ -10,12 +10,19 @@ extends RefCounted
 var vehicle_length: float = 4.2            # Bumper-to-bumper car length
 var vehicle_width: float = 1.8             # Visual width
 var default_speed_limit: float = 14.0      # Default road speed limit (~50 km/h)
-var max_speed: float = 14.0                # Global ceiling for A* heuristic & cars
+var max_speed: float = 36.5                # Global ceiling (~131 km/h) for A* heuristic & cars
 var max_accel: float = 7.0                 # Snappy acceleration
 var comfort_decel: float = 4.5             # Smooth braking for curves / approaching junctions
 var max_decel: float = 7.5                 # Firm braking for sudden stops / short gaps
 var max_lateral_accel: float = 4.2         # Controls how much cars slow down on tight bends
 var min_curve_speed: float = 4.5           # Floor so sharp turns never stall cars
+var u_turn_max_speed: float = 4.2          # Speed cap (~15 km/h) on same-port U-turn loops
+
+# --- Variable Speed Limit Settings (Phase 6D) ---
+var speed_limit_presets_kmh: Array[int] = [30, 50, 70, 90, 110, 130]
+var min_speed_limit_kmh: int = 10
+var max_speed_limit_kmh: int = 130
+var speed_limit_step_kmh: int = 10
 
 # --- Car Following (Independent Per-Vehicle) ---
 var min_bumper_gap: float = 1.8            # Minimum standstill gap between bumpers
@@ -51,6 +58,7 @@ var connector_track_samples: int = 24      # Pre-sampled points per junction tur
 var continuation_match_radius: float = 1.2 # Max XZ distance to bridge seamless CONTINUATION lanes
 var continuation_min_dir_dot: float = 0.5  # Min heading alignment (~60 deg) for CONTINUATION bridge
 var route_lane_change_penalty_sec: float = 1.8 # Extra time cost in A* to avoid pointless lane weaving
+var route_u_turn_penalty_sec: float = 6.0      # Anti-looping penalty for U-turn connectors in A*
 var route_junction_shift_tiebreak: float = 0.05 # Tiny tiebreak for smoother lane selection
 var pathfinder_max_iterations: int = 10000 # Safety ceiling against pathological graphs
 

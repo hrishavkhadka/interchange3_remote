@@ -23,6 +23,7 @@ var to_node_id: String = ""
 # For JUNCTION_CONNECTOR:
 var junction_node_id: String = ""
 var conn_key: String = ""
+var is_u_turn: bool = false
 var detector_length: float = 0.0
 var s_scale: float = 1.0 # Converts ConflictDetector 16-sample s -> this track's s
 
@@ -134,12 +135,14 @@ static func build_from_connector(
 	tr.kind = TrackKind.JUNCTION_CONNECTOR
 	tr.junction_node_id = node.id
 	tr.conn_key = conn_key_str
+	tr.is_u_turn = bool(conn.get("is_u_turn", false))
 	tr.from_port_id = str(conn.get("from_port_id", from_track.to_port_id))
 	tr.to_port_id = str(conn.get("to_port_id", to_track.from_port_id))
 	tr.from_node_id = node.id
 	tr.to_node_id = node.id
 	tr.lane_width = minf(from_track.lane_width, to_track.lane_width)
-	tr.base_speed_limit = maxf(speed_limit, 1.0)
+	var eff_limit: float = minf(speed_limit, config.u_turn_max_speed) if tr.is_u_turn else speed_limit
+	tr.base_speed_limit = maxf(eff_limit, 1.0)
 
 	var p0: Vector3 = _extract_xz_v3(conn.get("p0", null), from_track.end_pos)
 	var p3: Vector3 = _extract_xz_v3(conn.get("p3", null), to_track.start_pos)
@@ -148,7 +151,8 @@ static func build_from_connector(
 	var p1: Vector3 = _extract_xz_v3(conn.get("p1", null), p0 + from_track.end_dir * fallback_handle)
 	var p2: Vector3 = _extract_xz_v3(conn.get("p2", null), p3 - to_track.start_dir * fallback_handle)
 
-	var steps: int = clampi(int(ceil(maxf(chord, 2.0) / 0.75)), 8, config.connector_track_samples)
+	var sample_span: float = maxf(chord * 1.65, 4.0) if tr.is_u_turn else maxf(chord, 2.0)
+	var steps: int = clampi(int(ceil(sample_span / 0.75)), 8, config.connector_track_samples)
 	var raw_pts: PackedVector3Array = PackedVector3Array()
 	raw_pts.resize(steps + 1)
 	for i in range(steps + 1):

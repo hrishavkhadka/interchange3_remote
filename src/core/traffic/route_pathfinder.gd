@@ -9,6 +9,20 @@ extends RefCounted
 #   - Consecutive tracks on DIFFERENT segments = driving forward (via CONTINUATION or JUNCTION_CONNECTOR).
 #   - Consecutive tracks on the SAME segment = planned mandatory lane change before the next junction.
 
+const UTURN_COST_PENALTY_SEC: float = 4.0
+
+static func is_uturn_conn_key(conn_key: String) -> bool:
+	var p1: int = conn_key.find("|")
+	if p1 <= 0:
+		return false
+	var p2: int = conn_key.find("|", p1 + 1)
+	if p2 < 0:
+		return false
+	var p3: int = conn_key.find("|", p2 + 1)
+	if p3 < 0:
+		return false
+	return (p3 - p2 - 1) == p1 and conn_key.substr(0, p1) == conn_key.substr(p2 + 1, p1)
+
 static func find_route(
 	rgraph: RouteGraph,
 	start_track_id: int,
@@ -94,6 +108,8 @@ static func find_route(
 				continue
 			var next_tr: LaneTrack = rgraph.tracks[next_id]
 			var step_cost: float = _track_travel_time(next_tr)
+			if next_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR and is_uturn_conn_key(next_tr.conn_key):
+				step_cost += UTURN_COST_PENALTY_SEC
 			# Tiny tiebreaker favoring matching lane indices across seamless/junction exits
 			if cur_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE \
 					and next_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE \
