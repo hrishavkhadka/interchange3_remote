@@ -2,7 +2,7 @@
 
 > **Purpose:** Fast context restoration for an AI assistant entering or resuming a long development thread. This document is a navigation map and architectural briefing, not a replacement for reading current source code before editing it.
 >
-> **Inspected source:** Uploaded archive `interchange3_remote-main.zip`, root folder `interchange3_remote-main/`, archive snapshot dated **2026-12-28**. The archive contains **39 GDScript files**, **4 scenes**, **8 Markdown documents**, `project.godot`, and generated `.uid` sidecars. Function line references below refer to this snapshot; re-find symbols by name after source changes.
+> **Last updated:** **2026-12-29** (reflects Phase 6C controls + Phase 6D Part 1 opt-in U-turns wired in `JunctionNode`, `JunctionSolver`, `JunctionControlOverlay`, and `snap_placement_sandbox.gd`). Function line references in later sections remain approximate navigation hints; re-find symbols by name before editing.
 
 ---
 
@@ -10,12 +10,12 @@
 
 ### Project identity and intent
 
-`interchange3` is a Godot 4.8 / GDScript project for an offline 3D road, junction and interchange puzzle/editor game. Its design combines road-network construction, Cities: Skylines-style lane-level junction manipulation, and a traffic simulation. It is currently **2D-first in its engineering model**: road geometry is evaluated in the horizontal XZ plane, with the ground at approximately `Y = 0.05`. Full elevation, bridges, 3D road extrusion, Move-It-style object manipulation, and puzzle-level progression are future work rather than established functionality in this archive.
+`interchange3` is a Godot 4.8 / GDScript project for an offline 3D road, junction and interchange puzzle/editor game. Its design combines road-network construction, Cities: Skylines-style lane-level junction manipulation, and a traffic simulation. It is currently **2D-first in its engineering model**: road geometry is evaluated in the horizontal XZ plane, with the ground at approximately `Y = 0.05`. Full elevation, bridges, 3D road extrusion, Move-It-style object manipulation, and puzzle-level progression are future work.
 
 ### Architectural split
 
 - `RoadGraph` is the **canonical editable road network**: junction nodes, connection ports, road segments, graph edits, serialization and Undo/Redo.
-- `JunctionSolver` derives junction classification, port frames/lane anchors, cutbacks, lane-connection geometry, asphalt envelope polygons, default/custom routing state, and conflict tables.
+- `JunctionSolver` derives junction classification, port frames/lane anchors, cutbacks, lane-connection geometry (including opt-in same-port U-turns), asphalt envelope polygons, default/custom routing state, and conflict tables.
 - `RouteGraph` is a **derived traffic-network compilation** of `RoadGraph`. It converts each directed road lane and active junction connector into a 1D `LaneTrack`.
 - `RoutePathfinder` finds lane-level routes across `RouteGraph`.
 - `TrafficSimulation` owns runtime vehicles and orchestrates movement, lane changes, spawning, junction reservations, signals and deadlock recovery. Runtime traffic is intentionally **not stored in `RoadGraph` snapshots**.
@@ -32,26 +32,25 @@
 7. Conflict data is precomputed by `ConflictDetector` into `JunctionNode.lane_conflicts`, `connector_conflicts`, and `connector_lengths`. Runtime reservation code consumes those tables rather than redoing curve intersections every tick.
 8. `RouteGraph` uses dense integer track IDs. Never assume a track ID survives `RouteGraph.rebuild()`; vehicle recovery uses semantic locations (`segment_id + lane_index` or `conn_key`) to remap vehicles.
 9. `TrafficSimulation` runtime state (vehicles, occupancy, reservation locks, signal clocks, spawn caches) is decoupled from graph snapshots. Rebuild the simulation after graph mutation/Undo/Redo using `rebuild_from_graph()`.
-10. Keep the pure/core logic vs scene/UI split in mind, but note the folder-layout exception below: several `Node3D` presentation overlays currently live under `src/core/traffic/`.
+10. Keep the pure/core logic vs scene/UI split in mind, noting the folder-layout exception: `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are `Node3D` presentation overlays currently living under `src/core/traffic/`.
 
-### Current implementation status inferred from actual code
+### Current implementation status
 
-- **Implemented:** road graph and edits; cubic Bezier placement; local snapping; mid-segment split; lane-envelope junction solving; default lane routing; manual connector overrides; conflict detection; lane-level RouteGraph/A*; traffic spawning and simulation; smooth lane changes; junction reservations; yield/stop signs; regular traffic lights; segment no-lane-change toggle; junction keep-clear override.
-- **Present in code/tests:** Phase 6C (`JunctionNode.allow_enter_blocked`, `RoadSegment.allow_lane_changes`, `SegmentRulesOverlay`, `test_phase6c_controls.gd`).
-- **Not implemented in this snapshot:** variable per-road speed limits (`RoadSegment.speed_limit_mps` is absent); U-turn connector support (`is_uturn` is absent); light/heavy vehicle classes; Smart Traffic Light behavior (only a placeholder flag/button is present); Phase 7 level system and save/load/puzzle goals.
+- **Implemented:** road graph and edits; cubic Bezier placement; local snapping; mid-segment split; lane-envelope junction solving; default lane routing; manual connector overrides; conflict detection; lane-level RouteGraph/A*; traffic spawning and simulation; smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); **opt-in U-turns (`JunctionNode.allow_u_turns`, solver generation, mirrored UI toggles in `T` and `C`, verified distinct-OD traffic traversal — 6D Part 1)**.
+- **Not yet implemented:** variable per-road speed limits (`RoadSegment.speed_limit_mps` + multi-track high-speed lookaheads — 6D Part 2); light/heavy vehicle classes (6E); Smart Traffic Light behavior (placeholder flag/button only); Phase 7+ level system, save/load, roundabout tool, congestion routing, elevation/bridges.
 
 ### Main files to open first when resuming work
 
 | Task | Open these first |
 |---|---|
-| Road geometry / junction footprint | `src/core/junctions/junction_solver.gd`, `junction_node.gd`, `connection_port.gd`, `road_graph.gd` |
+| Road geometry / junction footprint / U-turns | `src/core/junctions/junction_solver.gd`, `junction_node.gd`, `connection_port.gd`, `road_graph.gd` |
 | Lane connector defaults / manual routing | `src/core/routing/lane_connector_algo.gd`, `junction_solver.gd`, `junction_node.gd` |
 | Conflict / reservation bug | `src/core/routing/conflict_detector.gd`, `src/core/traffic/junction_reservation_manager.gd`, `traffic_simulation.gd` |
 | Vehicle pathfinding | `route_graph.gd`, `route_pathfinder.gd`, `lane_track.gd` |
-| Vehicle movement / lane changes | `traffic_simulation.gd`, `vehicle_agent.gd`, `vehicle_driver.gd`, `traffic_config.gd` |
-| Signals / signs / keep-clear | `junction_node.gd`, `traffic_signal_controller.gd`, `junction_reservation_manager.gd`, `junction_control_overlay.gd`, `test_phase6_signals.gd`, `test_phase6c_controls.gd` |
-| No-lane-change rule | `road_segment.gd`, `route_graph.gd`, `segment_rules_overlay.gd`, `test_phase6c_controls.gd` |
-| Editor input / snapping / preview | `snap_placement_sandbox.gd`, `snap_resolver.gd`, `snap_config.gd`, `snap_result.gd` |
+| Vehicle movement / lane changes / speed limits | `traffic_simulation.gd`, `vehicle_agent.gd`, `vehicle_driver.gd`, `traffic_config.gd`, `lane_track.gd` |
+| Signals / signs / keep-clear / U-turn toggle | `junction_node.gd`, `traffic_signal_controller.gd`, `junction_reservation_manager.gd`, `junction_control_overlay.gd`, `test_phase6_signals.gd`, `test_phase6c_controls.gd` |
+| No-lane-change / segment rules | `road_segment.gd`, `route_graph.gd`, `segment_rules_overlay.gd`, `test_phase6c_controls.gd` |
+| Editor input / snapping / connector panel | `snap_placement_sandbox.gd`, `snap_resolver.gd`, `snap_config.gd`, `snap_result.gd` |
 
 ---
 
@@ -329,7 +328,7 @@ RoadGraph
 - `lane_anchors`: per-lane dictionaries with lane index, XZ position, direction, incoming/outgoing state and width.
 - `to_dict()`, static `from_dict(d)`: persistence.
 
-### 4.2 `junction_node.gd` — `class_name JunctionNode` (550 lines)
+### 4.2 `junction_node.gd` — `class_name JunctionNode`
 **Purpose:** Persistent junction identity/configuration plus regenerated geometry/routing/conflict outputs.
 
 - `NodeKind`: `ORPHAN`, `ENDPOINT`, `CONTINUATION`, `TRANSITION`, `JUNCTION`.
@@ -337,11 +336,11 @@ RoadGraph
 - Signals: `SignalPreset { CYCLE_ENTRIES, CYCLE_EXITS }`, `DEFAULT_PHASE_START_BUFFER=0`, `DEFAULT_PHASE_DURATION=7`.
 - Identity: `id`, `anchor_pos`, `port_ids`.
 - Manual lane routing: `has_manual_overrides`, `manual_overrides` (`conn_key -> bool` diff from default).
-- Static controls: `port_signs`, `allow_enter_blocked`, `lights_enabled`, `signal_is_smart` (placeholder), `signal_cycle_offset`, `has_custom_signal_plan`, `always_green_conns`, `signal_phases` (`name`, `active_conns`, `start_buffer`, `phase_duration`).
+- Static controls: `port_signs`, `allow_enter_blocked`, `allow_u_turns`, `lights_enabled`, `signal_is_smart` (placeholder), `signal_cycle_offset`, `has_custom_signal_plan`, `always_green_conns`, `signal_phases` (`name`, `active_conns`, `start_buffer`, `phase_duration`). All serialized in `to_dict()` / `from_dict()`.
 - Derived geometry: `kind`, `boundary_poly`, `boundary_polys`, `corner_records`, `is_degenerate`.
 - Derived routing: `all_lane_connections`, `default_lane_connections`, `active_lane_connections`, `orphan_entry_count`, `orphan_exit_count`.
 - Derived conflict tables: `lane_conflicts`, `connector_conflicts`, `connector_lengths`.
-- Runtime topology signature: `control_topology_sig` is used to detect meaningful road/connector topology changes and reset custom signal configuration; it is not serialized in snapshots.
+- Runtime topology signature: `control_topology_sig` detects meaningful road/core-connector topology changes and resets custom signal configuration (excludes `is_u_turn` connectors so toggling U-turns preserves custom light plans; unserialized so Undo/Redo restores custom plans).
 - Classification and diagnostics: `kind_label()`, static `sign_label()`, `has_orphan_lanes()`, `count_conflicts_by_type()`.
 - Conflict access: `get_connector_conflicts()`, `get_first_blocked_conflict()`.
 - Manual routing: `set_connection_override()`, `toggle_manual_lane_connection()`, `reset_to_default_connections()`, `get_active_conn_keys()`, `_build_active_conn_set()`.
@@ -349,21 +348,23 @@ RoadGraph
 - Signal plan functions: `count_active_entry_ports()`, `count_active_exit_ports()`, `set_lights_enabled()`, `apply_default_signal_preset()`, `apply_signal_preset()`, `add_signal_phase()`, `remove_signal_phase()`, `move_signal_phase()`, `toggle_conn_in_phase()`, `toggle_conn_always_green()`, `apply_unconflicted_always_green()`, `get_unassigned_signal_conns()`, `get_total_signal_cycle_sec()`.
 - Cleanup/persistence: `prune_control_config()`, static `from_dict()`, `to_dict()`, `reset_signals_to_default_preset()`.
 
-### 4.3 `junction_solver.gd` — `class_name JunctionSolver` (2,167 lines)
+### 4.3 `junction_solver.gd` — `class_name JunctionSolver`
 **Purpose:** Central junction geometry and routing derivation pipeline. Most complex geometry script; inspect locally before changing cutbacks/curves/polygons.
 
 Important constants include `MAX_CUTBACK_METERS=44`, `MAX_SHARED_SEGMENT_CUT_RATIO=0.48`, `MIN_REMAINING_SEGMENT_BODY=3`, `PARALLEL_GORE_DEG=4`, `ACUTE_GORE_DEG=24`, collinearity thresholds around 162–198 degrees, `CONTINUATION_MIN_DEG=170`, and `MAX_COMPATIBLE_TURN_DEG=150`.
 
-`solve_junction(node, graph)` pipeline (starts around line 1289):
+`solve_junction(node, graph)` pipeline:
 
 1. Clear prior derived boundary, corner, lane-connection, conflict and orphan outputs.
 2. Collect valid attached ports, their segment endpoint tangents, lane flow metadata and widths; regenerate each port's outward frame and lane anchors.
-3. Classify no-leg as `ORPHAN`, one-leg as `ENDPOINT`; classify degree-2 nodes as `CONTINUATION` only when road profiles match in world space, ports coincide and outward directions are sufficiently opposed. Otherwise degree-2 becomes `TRANSITION`; degree 3+ becomes `JUNCTION`.
+3. Classify no-leg as `ORPHAN`, one-leg as `ENDPOINT` (coercing `node.allow_u_turns = false`); classify degree-2 nodes as `CONTINUATION` only when road profiles match in world space, ports coincide, outward directions are sufficiently opposed, and `node.allow_u_turns == false`. Otherwise degree-2 becomes `TRANSITION` (so mid-block U-turn splits persist while `allow_u_turns == true`); degree 3+ becomes `JUNCTION`.
 4. Sort legs clockwise, calculate angular gaps and safe cutback budgets; account for opposite taper, compatible lane intersections, acute/parallel gore clearance and far-end remaining segment length.
 5. Iterate up to 20 geometry rebalancing passes for forward-facing corners, lane-turn clearance, parallel sibling mouth alignment and mouth/ribbon collision avoidance.
-6. Build all possible lane-connection Beziers (`_build_all_lane_connections`).
-7. For committed graphs (not `is_preview_graph`), compute default routing, reapply `manual_overrides`, count orphan lanes, compute conflicts and connector lengths, prune stale controls, and reset signal defaults if topology changed.
+6. Build all possible lane-connection Beziers via `_build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)`: when `allow_u_turns and n_legs >= 2`, emits same-port `is_u_turn` curves on two-way legs (defaulting innermost lane pairs active via `is_default_u_turn = true`, with outer multi-lane pairs inactive/optional).
+7. For committed graphs (not `is_preview_graph`), compute default routing, reapply `manual_overrides`, count orphan lanes, compute conflicts and connector lengths, prune stale controls (including removed U-turn keys when toggled off), and reset signal defaults only when non-U-turn topology changed.
 8. Build a fixed lane-envelope polygon union from all possible lane connections; use curb/convex-hull fallback and mark degenerate polygons when necessary.
+
+Do not change only the visible polygon builder when diagnosing a lane-curve problem: lane anchors, stream Beziers, mouth cutbacks and the envelope union are coupled.
 
 Function map (line refs from this archive):
 
@@ -733,28 +734,23 @@ godot --headless --script res://src/tests/test_phase6c_controls.gd
 8. **Conflict units:** detector uses sampled connector distances; `LaneTrack.detector_s_to_track_s()` applies `s_scale` to map into runtime track distance.
 9. **Snapshot boundary:** graph and persisted control configuration are snapshotted; active traffic and reservation runtime are not. Always refresh `TrafficSimulation` after graph replacement/edit/Undo/Redo.
 10. **No-lane-change behavior:** `RoadSegment.allow_lane_changes=false` prevents lane-change-neighbor links in `RouteGraph`, and the sandbox draws a solid white divider. `TrafficConfig.enable_lane_changes` is a separate simulation-wide switch.
-11. **Keep-clear behavior:** `JunctionNode.allow_enter_blocked` affects whether blocked exit-lane spillback prevents entering; code still tries an available valid sibling connector first.
-12. **Legal waiting:** RED-held (`is_signal_held`) and STOP-dwelling (`is_stop_dwelling`) vehicles should not become STUCK or trigger anti-deadlock recovery.
-13. **Reservations are physical locks:** Signals/signs affect permission/priority but do not revoke an already committed vehicle; keep conflict-point lock safety in place.
-14. **Performance:** avoid O(N²) global scans inside per-tick code. Preserve occupancy caches and route caches; retain the `max_substep=0.05s` anti-tunnelling behavior.
-15. **Regression tests:** after changing routing, simulation, reservation or controls, run the affected headless suites, ideally all five included tests.
+11. **Keep-clear behavior:** `JunctionNode.allow_enter_blocked` affects whether blocked exit-lane spillback prevents entering; code still tries an available valid sibling connector first, and Case 3 deadlock recovery guards against leader-gap telescoping.
+12. **Opt-in U-turns:** `JunctionNode.allow_u_turns` defaults `false` and is mirrored in both `JunctionControlOverlay` (`T`) and `_conn_panel` (`C`); toggling must call `JunctionSolver.solve_junction()` before rebuilding traffic/visuals. `ENDPOINT` nodes force `allow_u_turns = false`; 2-leg matching nodes persist as `TRANSITION` while `allow_u_turns == true`; `control_topology_sig` excludes `is_u_turn` so custom signal plans survive (new U-turn curves on custom plans start unassigned/RED until added to a phase or Always Green). Spawner intentionally excludes `origin == destination` loops; vehicles take U-turns to reach a different endpoint.
+13. **Legal waiting:** RED-held (`is_signal_held`) and STOP-dwelling (`is_stop_dwelling`) vehicles must not become STUCK or trigger anti-deadlock recovery.
+14. **Reservations are physical locks:** Signals/signs affect permission/priority but do not revoke an already committed vehicle; keep conflict-point lock safety in place.
+15. **Performance:** avoid O(N²) global scans inside per-tick code. Preserve occupancy caches and route caches; retain the `max_substep=0.05s` anti-tunnelling behavior.
+16. **Regression tests:** after changing routing, simulation, reservation or controls, run all five headless test suites.
 
 ---
 
-## 9. Documentation drift / repository caveats
+## 9. Remaining repository caveats
+
+- **Main scene vs documented primary testbed:** `project.godot` points to `road_placement_test.tscn`; `snap_placement_sandbox.tscn` is the primary active testbed.
+- **Folder placement exception:** `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are under `src/core/traffic/` even though they extend `Node3D` and own rendering/UI work.
+- **Historical milestone docs:** `PHASE3_COMPLETION.md`, `PHASE4_COMPLETION.md`, and `PHASE5_COMPLETION.md` are point-in-time milestone logs; use `docs/01`–`05`, `Quick_Context_2.md`, and current `.gd` source as the authoritative baseline.
+- **Unimplemented planned modules:** `RoadSegment.speed_limit_mps` & multi-track high-speed braking lookaheads (6D Part 2), `LIGHT`/`HEAVY` vehicle classes (6E), Smart Traffic Lights, `src/core/levels/`, and `src/engine/` 3D road mesh builders.
 
 These are verified by comparing the included Markdown files with the actual GDScript files in this archive:
-
-- **`docs/02_architecture_and_api.md` is truncated.** It stops midway through a `RouteGraph` API sentence (`get_valid_o...`). Use source files and this handoff for the missing module map.
-- **Phase 6C roadmap is stale.** `docs/01_specs_and_structure.md`, `docs/04_debug_playbook.md`, and `docs/05_decisions_and_algorithms.md` still describe 6C as planned. Actual source contains `JunctionNode.allow_enter_blocked`, `RoadSegment.allow_lane_changes`, `SegmentRulesOverlay`, and `test_phase6c_controls.gd`; tests explicitly check the behavior and persistence.
-- **Phase 6 sign/signal status is stale in older completion docs.** `PHASE5_COMPLETION.md` says the project is ready for Phase 6, but `traffic_signal_controller.gd`, `junction_control_overlay.gd`, and `test_phase6_signals.gd` show Phase 6A/6B implemented in this archive.
-- **RoadSegment API docs are stale.** `docs/02_architecture_and_api.md` calls `allow_lane_changes` planned, but it exists and is serialized in `road_segment.gd`; `speed_limit_mps` is still absent.
-- **JunctionNode API docs are stale.** `docs/02_architecture_and_api.md` calls `allow_enter_blocked` planned, but it exists, is serialized in `junction_node.gd`, appears in the control overlay and is consumed by reservation/simulation logic.
-- **Phase 6C is not listed in `docs/04_debug_playbook.md` test table.** The actual `test_phase6c_controls.gd` should be run.
-- **Main scene vs documented primary testbed:** `project.godot` points to UID `uid://h00v6pbrq6cu`, which resolves to `road_placement_test.tscn`; the richer `snap_placement_sandbox.tscn` is described in docs as the primary active testbed but is not configured as the project main scene.
-- **Folder placement exception:** `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are under `src/core/traffic/` but extend `Node3D` and perform rendering/UI work. The architecture text's claim that core contains only pure `RefCounted` logic is therefore not literally true in this snapshot. `src/engine/` only contains `debug/` here.
-- **Missing planned modules:** no `src/core/levels/`, no engine-level road mesh builder/tool/editor folders, no variable speed-limit field, no U-turn connector marker, and no light/heavy vehicle-class implementation in this archive.
-- **Old Phase 3 algorithm prose:** `PHASE3_COMPLETION.md` documents an earlier lane-envelope union approach. For current behavior prefer `junction_solver.gd`, later Phase 4 notes, and `docs/02`'s solver summary (not the historical implementation details when they conflict).
 
 Treat actual source + relevant tests as current implementation evidence. Treat docs as important design intent/history, but do not assume every roadmap/status sentence remains current.
 

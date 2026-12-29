@@ -21,8 +21,8 @@
 ### `roads/lane_def.gd`, `road_type.gd`, `road_segment.gd`, `road_graph.gd` & `road_edit_ops.gd`
 - `LaneDef`: `enum Direction { FORWARD, BACKWARD }`, `index`, `direction`, `width` (`3.5m`), `lateral_offset` (`-` left, `+` right looking `p0->p3`).
 - `RoadType`: `from_pattern(pattern_str, lane_width)`, `from_lanes(custom_id, custom_lanes)`.
-- `RoadSegment`: `p0..p3`, `t_cut_start`, `t_cut_end`, `start_port_id`, `end_port_id`, `road_type`, `lut`, `get_length()`, `to_dict()`, `from_dict()`. *(Planned 6C/6D: `allow_lane_changes`, `speed_limit_mps`.)*
-- `RoadGraph`: Holds `nodes`, `ports`, `segments`, `is_preview_graph: bool`; provides `add_segment_between_nodes()`, `split_segment_at_t()`, `remove_segment()`, `solve_dirty_junctions()`, `solve_all_junctions()`, `push_undo_snapshot()`, `undo()`, `redo()`, `to_snapshot()`, `from_snapshot(snap, as_preview = false)`, `get_snap_nodes()`, and `get_snap_segments()`.
+- `RoadSegment`: `p0..p3`, `t_cut_start`, `t_cut_end`, `start_port_id`, `end_port_id`, `road_type`, `lut`, `allow_lane_changes: bool = true`, `get_length()`, `to_dict()`, `from_dict()`. *(Planned 6D Part 2: `speed_limit_mps`.)*
+- `RoadGraph`: Holds `nodes`, `ports`, `segments`, `is_preview_graph: bool`; provides `add_segment_between_nodes()`, `split_segment_at_t()` (preserves `allow_lane_changes` on both halves), `remove_segment()`, `solve_dirty_junctions()`, `solve_all_junctions()`, `push_undo_snapshot()`, `undo()`, `redo()`, `to_snapshot()`, `from_snapshot(snap, as_preview = false)`, `get_snap_nodes()`, and `get_snap_segments()`.
 - `RoadEditOps`: `drag_edge_lanes()` with opposite-edge lock, plus upgrade, flip, and demolish edits.
 
 ### `snapping/snap_result.gd`, `snap_config.gd` & `snap_resolver.gd`
@@ -38,7 +38,7 @@
   - `enum SignType { NONE, YIELD, STOP }`
   - `enum SignalPreset { CYCLE_ENTRIES, CYCLE_EXITS }`
   - `DEFAULT_PHASE_START_BUFFER`, `DEFAULT_PHASE_DURATION`
-- **Persistent Graph Fields:** `id`, `anchor_pos`, `port_ids`, `has_manual_overrides: bool`, `manual_overrides: Dictionary` (`conn_key -> bool`), plus Phase 6 control fields: `port_signs: Dictionary`, `lights_enabled: bool`, `signal_cycle_offset: float`, `always_green_conns: Array[String]`, `signal_phases: Array[Dictionary]` (`{name, active_conns, start_buffer, phase_duration}`), `has_custom_signal_plan: bool`. Serialized via `to_dict()` / `from_dict()`. *(Planned 6C: `allow_enter_blocked: bool = false`.)*
+- **Persistent Graph Fields:** `id`, `anchor_pos`, `port_ids`, `has_manual_overrides: bool`, `manual_overrides: Dictionary` (`conn_key -> bool`), plus Phase 6 control fields: `port_signs: Dictionary`, `allow_enter_blocked: bool = false`, `allow_u_turns: bool = false`, `lights_enabled: bool`, `signal_is_smart: bool` (placeholder), `signal_cycle_offset: float`, `always_green_conns: Array[String]`, `signal_phases: Array[Dictionary]` (`{name, active_conns, start_buffer, phase_duration}`), `has_custom_signal_plan: bool`. Serialized via `to_dict()` / `from_dict()`.
 - **Computed Geometry & Routing Fields:** `kind` (`ORPHAN`, `ENDPOINT`, `CONTINUATION`, `TRANSITION`, `JUNCTION`), `boundary_poly`, `boundary_polys`, `corner_records`, `is_degenerate`, `all_lane_connections`, `default_lane_connections`, `active_lane_connections`, `orphan_entry_count`, `orphan_exit_count`, and runtime `control_topology_sig: String` (unserialized so Undo/Redo snapshot restores bypass topology-change reset).
 - **Computed Conflict & Reservation Fields:**
   - `lane_conflicts: Array[Dictionary]`: Canonical unique conflict records with stable integer `id`.
@@ -49,14 +49,18 @@
 
 ### `junctions/junction_solver.gd` (`class_name JunctionSolver`)
 - `MAX_COMPATIBLE_TURN_DEG = 150.0`, `MAX_CUTBACK_METERS = 44.0`, `MIN_REMAINING_SEGMENT_BODY = 3.0`.
-- `solve_junction(node, graph)` pipeline: clears control config on `ORPHAN`/`ENDPOINT`/`CONTINUATION` (non-preview graphs) -> world-space degree-2 check -> CW perimeter sort & cutbacks -> up to 20 rebalancing passes (`min_arc_arm`, arm-balance, sibling mouth alignment, collision avoidance) -> `_build_all_lane_connections()` (4-regime short-arm circular-arc Beziers + `_untangle_shared_endpoint_curves()`) -> `_resolve_lane_connection_states()` (skipped when `graph.is_preview_graph == true`) -> `_build_lane_envelope_polygons()` (fixed pool `JOIN_ROUND` + flush mouth clipping).
-- `_resolve_lane_connection_states()` Step 6 builds `control_topology_sig` from sorted `port_ids` and `all_lane_connections` keys, calls `node.prune_control_config()`, and if topology/roads changed on an already-solved signalized junction, calls `node.reset_signals_to_default_preset()` (clearing `always_green_conns` & `has_custom_signal_plan` and recalculating the default preset).
+- `solve_junction(node, graph)` pipeline:
+  - Resets `allow_u_turns = false` on 1-leg `ENDPOINT` nodes; clears control config on `ORPHAN`/`ENDPOINT`/`CONTINUATION` (non-preview graphs).
+  - World-space degree-2 check keeps matching collinear 2-leg nodes as `TRANSITION` when `node.allow_u_turns == true` (so mid-block U-turn splits persist).
+  - CW perimeter sort & cutbacks -> up to 20 rebalancing passes (`min_arc_arm`, arm-balance, sibling mouth alignment, collision avoidance) -> `_build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)` (4-regime short-arm circular-arc Beziers, optional same-port `is_u_turn` connectors with `is_default_u_turn` on innermost pairs of two-way legs, plus `_untangle_shared_endpoint_curves()`) -> `_resolve_lane_connection_states()` (skipped when `graph.is_preview_graph == true`) -> `_build_lane_envelope_polygons()` (fixed pool `JOIN_ROUND` + flush mouth clipping).
+- `_resolve_lane_connection_states()` builds `control_topology_sig` from sorted `port_ids` and non-U-turn `all_lane_connections` keys (excluding `is_u_turn` so toggling U-turns preserves custom signal plans), calls `node.prune_control_config()` (which prunes removed U-turn keys when turned off), and resets signal defaults if core road/connector topology changed on an already-solved signalized junction.
 
 ### `routing/lane_connector_algo.gd` (`class_name LaneConnectorAlgo`)
 - `make_connection_key(from_port_id, from_lane, to_port_id, to_lane) -> String` (`"portA|laneA|portB|laneB"`).
 - `make_stream_key(from_port_id, to_port_id) -> String`.
 - `get_sorted_port_lanes(port, mouth, want_incoming) -> Array[Dictionary]` (left-to-right from driver perspective).
 - `compute_default_connections(leg_entries, mouth_data) -> Dictionary`.
+- `compute_auto_fill_gap_keys(node, graph) -> Array[String]`.
 
 ### `routing/conflict_detector.gd` (`class_name ConflictDetector`)
 - `enum ConflictType { CROSSING, MERGE, DIVERGE }`
@@ -65,15 +69,45 @@
 
 ---
 
-### `traffic/` (`src/core/traffic/` — Phases 5 & 6A/6B)
+### `traffic/` (`src/core/traffic/` — Phases 5 & 6A–6D-UTurns)
 
 #### `traffic/traffic_config.gd` (`class_name TrafficConfig`)
-- Centralized tuning resource/object: `max_vehicles`, `vehicle_length`, `vehicle_width`, `max_speed`, `comfort_decel`, `max_decel`, `min_bumper_gap`, `follow_lookahead_steps`, `spawn_clear_distance`, `enable_lane_changes`, `lc_min_merge_length`, `lc_merge_time`, `lc_front_gap_time`, `lc_front_gap_min`, `lc_rear_gap_time`, `lc_rear_gap_min`, `lc_avoid_return_time`, `stuck_speed_threshold`. *(Planned 6D/6E: higher `max_speed` ceiling, `VehicleClass { LIGHT, HEAVY }` specs.)*
+- Centralized tuning object: `max_vehicles`, `vehicle_length`, `vehicle_width`, `default_speed_limit`, `max_speed`, `max_accel`, `comfort_decel`, `max_decel`, `max_lateral_accel`, `min_curve_speed`, `min_bumper_gap`, `time_headway`, `follow_lookahead_steps`, `spawn_clear_distance`, `enable_lane_changes`, `min_segment_len_for_lane_change`, `lc_min_merge_length`, `lc_merge_time`, `lc_front_gap_time`, `lc_front_gap_min`, `lc_rear_gap_time`, `lc_rear_gap_min`, `lc_avoid_return_time`, `stuck_speed_threshold`. *(Planned 6D/6E: higher `max_speed` ceiling, `VehicleClass { LIGHT, HEAVY }` specs.)*
 
 #### `traffic/lane_track.gd` (`class_name LaneTrack`)
 - `enum TrackKind { SEGMENT_LANE, JUNCTION_CONNECTOR }`
-- Uniform 1D arc-length track representation for both segment lanes and junction connectors: `id`, `kind`, `segment_id`, `lane_index`, `conn_key`, `length`, `lane_change_neighbor_ids`.
-- Geometry queries: `sample_pos(s)`, `sample_dir(s)`, `sample_speed_limit(s)`, `project_point_xz(world_pos)`.
+- Uniform 1D arc-length track for segment lanes and active junction connectors (including U-turn connectors): `id`, `kind`, `segment_id`, `lane_index`, `conn_key`, `length`, `detector_length`, `s_scale`, `lane_change_neighbor_ids`, `next_track_ids`, `prev_track_ids`, `speed_profile`.
+- Queries: `sample_pos(s)`, `sample_dir(s)`, `sample_speed_limit(s)`, `project_point_xz(world_pos)`, `detector_s_to_track_s(det_s)`.
 
 #### `traffic/route_graph.gd` (`class_name RouteGraph`) & `traffic/route_pathfinder.gd` (`class_name RoutePathfinder`)
-- `RouteGraph`: Compiles `RoadGraph` into indexed `LaneTrack`s (`tracks`, `node_departing_tracks`, `connector_by_key`, `segment_tracks`), bridging `CONTINUATION` nodes in world space and wiring `JUNCTION_CONNECTOR` transitions. Exposes `rebuild(graph, config)`, `get_track(tid)`, `can_reach_node(tid, dst_
+- `RouteGraph`: Compiles `RoadGraph` into dense indexed `LaneTrack`s (`tracks`, `segment_tracks`, `node_departing_tracks`, `node_arriving_tracks`, `connector_by_key`), bridging `CONTINUATION` nodes in world space, linking `JUNCTION_CONNECTOR` transitions (including same-port U-turns), and suppressing lateral `lane_change_neighbor_ids` when `RoadSegment.allow_lane_changes == false`. Exposes `rebuild(graph, config)`, `get_track(tid)`, `can_reach_node(tid, target_node_id, allow_lane_changes)`, `get_valid_od_pairs(allow_lane_changes)`, `get_alternate_connectors(...)`.
+- `RoutePathfinder`: Lane-level A* (`find_route(...)`, `find_best_route_from_node(...)`) with lane-change cost penalties and reachability pruning.
+
+#### `traffic/vehicle_agent.gd` (`class_name VehicleAgent`) & `traffic/vehicle_driver.gd` (`class_name VehicleDriver`)
+- `VehicleAgent`: Pure runtime vehicle state (`DriveState`, route/kinematics, smooth cubic-Bezier lane-change trajectory & progress, reservation/ticket/wait state, `is_signal_held`, `is_stop_dwelling`, `stuck_timer`).
+- `VehicleDriver`: Swappable per-vehicle longitudinal policy (`compute_drive_command(...)`, `should_attempt_overtake(...)`).
+
+#### `traffic/traffic_spawner.gd` (`class_name TrafficSpawner`)
+- Rate-controlled deterministic spawner (`spawn_rate_per_sec`, `max_total_spawns`, `valid_od_pairs`, optional fixed `_demand_plan`). Only spawns between distinct reachable origin/destination endpoints (`origin != destination`); defers cleanly when direct entry lanes are full.
+
+#### `traffic/junction_reservation_manager.gd` (`class_name JunctionReservationManager`)
+- Runtime per-conflict locking over `ConflictDetector` tables (`PRIORITY_ETA_WINDOW = 2.2`, `REAR_CLEAR_MARGIN = 0.35`, `MAX_PLATOON_SIZE = 7`).
+- Exposes `rebuild(graph)`, `clear_all()`, `is_enter_blocked_allowed(conn_key)`, `get_effective_sign(conn_key)`, `connector_requires_stop_sign(conn_key)`, `begin_tick_approaches()`, `register_approach(...)`, `query_soft_lookahead(...)`, `try_claim_reservation(...)`, `release_cleared_conflicts(v, cur_s)`, `release_vehicle(v)`, and `has_conflicting_double_lock()`.
+
+#### `traffic/traffic_signal_controller.gd` (`class_name TrafficSignalController`)
+- Runtime phase clocks and O(1) `conn_key -> SignalState` (`NONE`, `GREEN`, `RED`; no `YELLOW` state; `PhaseSubstate`: `INACTIVE`, `START_BUFFER`, `ACTIVE_GREEN`). Preserves elapsed phase clocks across unrelated graph rebuilds.
+
+#### `traffic/traffic_simulation.gd` (`class_name TrafficSimulation`)
+- Pure `RefCounted` simulation orchestrator owning `config`, `route_graph`, `driver`, `spawner`, `reservations`, `signals`, `vehicles`, and O(1) caches (`_track_occ`, `_active_mergers`, `_committed_exit_len`, `_od_spawn_cache`).
+- Key lifecycle & control methods: `rebuild_from_graph(graph)`, `step(dt)` (`max_substep = 0.05s`), `try_spawn_between(...)`, `_prepare_junction_approaches()`, `_evaluate_junction_reservation(...)` (signal RED + dilemma grace, STOP dwell, keep-clear override after sibling-exit check, soft lookahead, hard commit), `_try_mandatory_lane_change()`, `_try_overtake_lane_change()`, `_is_swept_corridor_safe()`, `_try_deadlock_recovery()` (guarded against legal waits and Case 3 leader-gap telescoping).
+
+#### Scene-Facing Overlays Currently Under `src/core/traffic/` (`Node3D`)
+- `traffic_renderer.gd` (`class_name TrafficRenderer`): `MultiMeshInstance3D` vehicle rendering + optional reservation/traffic debug lines.
+- `junction_control_overlay.gd` (`class_name JunctionControlOverlay`): `SIGNALS` (`T`) tool UI tray & 3D overlays—road-leg sign badges, roadside signal posts, per-lane stop bars, phase editor, `Enter Blocked: ON/OFF`, and `U-Turns: ON/OFF` (`_on_u_turns_toggled()` calls `JunctionSolver.solve_junction()` and emits `graph_modified`).
+- `segment_rules_overlay.gd` (`class_name SegmentRulesOverlay`): `RULES` (`G`) tool UI panel & 3D overlays for toggling `RoadSegment.allow_lane_changes` (emits `graph_modified`).
+
+---
+
+## Scene & Debug Integration (`src/engine/debug/`)
+- `snap_placement_sandbox.gd` / `.tscn`: Primary interactive editor & traffic testbed hosting `OrbitCamera`, minimizable HUD trays, snapping/preview/splitting, `ActiveTool` (`BUILD`, `LANE_DRAG`, `UPGRADE`, `FLIP`, `DEMOLISH`, `CONNECTOR`, `SIGNALS`, `RULES`), Connector Editor (`_conn_panel` with mirrored `Allow U-Turns` `CheckButton`, `Auto-Fill Gaps`, `Reset to Default`), solid white no-lane-change divider rendering, Traffic HUD controls, and `_notify_traffic_graph_changed()` wiring to `TrafficSimulation` + overlays.
+- `orbit_camera.gd`, `debug_sandbox.gd`, `road_placement_test.gd`: Camera and early Phase 0/1 visual test scenes.

@@ -3,7 +3,7 @@
 ## Active Debug Scenes
 - `src/engine/debug/debug_sandbox.tscn`: Phase 0 Bezier curve, `P0..P3` handles, and tangent ticks.
 - `src/engine/debug/road_placement_test.tscn`: Phase 1 lane offsets across `STRAIGHT`, `CURVE`, `S_CURVE`.
-- `src/engine/debug/snap_placement_sandbox.tscn` *(Primary Active Testbed)*: `OrbitCamera`, minimizable `Roads`/`Snaps` HUD trays, local snapping, snap-free mid-segment splitting, progressive multi-click placement, `LANE_DRAG`/`UPGRADE`/`FLIP`/`DEMOLISH`, `CONNECTOR` (`C`) live lane-connector & conflict editor, `SIGNALS` (`T`) signs & regular traffic-light editor + Junction Control Tray, `J` debug overlay, live preview cutbacks & splits, parity-aware lane-block brackets, global Undo/Redo, and **Traffic Simulation** controls (Play/Pause, Reset, Clear, Speed Multiplier, Spawn Rate/Limit, Debug, live vehicle/reservation stats).
+- `src/engine/debug/snap_placement_sandbox.tscn` *(Primary Active Testbed)*: `OrbitCamera`, minimizable `Roads`/`Snaps` HUD trays, local snapping, snap-free mid-segment splitting, progressive multi-click placement, `LANE_DRAG` (`L`)/`UPGRADE` (`U`)/`FLIP` (`V`)/`DEMOLISH` (`X`), `CONNECTOR` (`C`) live lane-connector, U-turn & conflict editor, `SIGNALS` (`T`) signs, keep-clear, U-turns & regular traffic-light editor + Junction Control Tray, `RULES` (`G`) segment rules overlay (No-Lane-Change), `J` debug overlay, live preview cutbacks & splits, parity-aware lane-block brackets, global Undo/Redo, and **Traffic Simulation** controls (Play/Pause, Reset, Clear, Speed Multiplier, Spawn Rate/Limit, Debug, live vehicle/reservation stats).
 
 ## Visual Color Legend (`snap_placement_sandbox`)
 
@@ -11,6 +11,7 @@
 - **Yellow line:** Road centerline (`0.0m`) and cutback mouth bars (`J` overlay)
 - **Cyan line / arrow:** Forward (`F`) lane centerline; incoming lane anchors (`J` overlay)
 - **Orange-Red line / arrow:** Backward (`B`) lane centerline; outgoing lane anchors (`J` overlay)
+- **Solid white lane dividers:** Rendered on multi-lane segments where `RoadSegment.allow_lane_changes == false` (`RULES` / `G` tool)
 - **Blue / Orange / Mint fill:** Solved `JUNCTION` (blue), `TRANSITION` (orange), and live preview (mint) lane-envelope polygons
 - **Mint Green curve / outline:** Live draft preview, hovered junction patch outline, and ghost junction boundary
 - **Mint/Emerald bracket with edge ticks:** Parity-aware `LANE_FLUSH_L` / `LANE_FLUSH_R` / `LANE_ALIGN` alignment at cursor
@@ -19,23 +20,28 @@
 
 ### Connector Editor (`C`) & Conflict/Reservation Layer
 - **Junction border:** Cyan = `DEFAULT` routing; Gold = `CUSTOM` (has `manual_overrides`)
+- **Bottom-left Connector Panel:** Shows `Active / Total`, `Sharp -2`, `U-Turn: N` (when U-turns exist), conflict counts, orphan lane warnings, plus `Allow U-Turns` toggle (disabled on `< 2` legs), `Auto-Fill Gaps`, and `Reset to Default`.
 - **Solid Sky-Cyan circle:** Incoming Entry lane anchor (white halo on hover/select)
-- **Hollow Warm-Amber ring:** Outgoing Exit lane anchor (white halo on hover/snap; dimmed gray if on same port during drag)
+- **Hollow Warm-Amber ring:** Outgoing Exit lane anchor (white halo on hover/snap; dimmed gray if on same port when U-turns are disabled)
 - **Small Red dot inside circle/ring:** Orphan lane (0 active connections)
 - **Warning badge on non-edited junctions:** Indicates `node.has_orphan_lanes() == true`
-- **Cyan-to-Amber gradient ribbon with chevron:** Active lane connector (`active_lane_connections`)
-- **Faint Gray / Violet ribbon:** Inactive lane connector (Violet = `is_sharp_blocked`)
+- **Cyan-to-Amber gradient ribbon with chevron:** Active lane connector (`active_lane_connections`, including active U-turns)
+- **Faint Gray / Violet ribbon:** Inactive lane connector (Violet = `is_sharp_blocked` or inactive optional outer-lane U-turn)
 - **Bright Red / Emerald hover ribbon:** Hovered connector (`Red` = click will deactivate; `Emerald` = click will activate)
 - **Magenta-to-Orange highlighted ribbons:** Reservation-block preview—every active connector that would be blocked/forced to yield (`blocks_reservation == true`) if a vehicle reserved the currently hovered active connector
 - **Red diamond:** `CROSSING` conflict point (enlarged with white rim when part of hovered connector's conflicts)
 - **Amber diamond:** `MERGE` conflict point at shared Exit anchor (enlarged with white rim when hovered; `DIVERGE` is counted in the panel but omitted on-map)
 
-### Junction Control & Signal Layer (`T` — Phase 6A/6B)
+### Junction Control & Signal Layer (`T` — Phase 6A/6B/6C/6D-UTurns)
+- **Control Tray toggles:** `Lights: ON/OFF`, `Smart (Soon)` placeholder, `Enter Blocked: ON/OFF` (`allow_enter_blocked`), `U-Turns: ON/OFF` (`allow_u_turns`, synced with Connector Editor).
 - **Centered single-layer road-leg sign badges:** Slate disc (`NONE` slot when editing), Red/White inverted triangle (`YIELD`), Red/White octagon with white bar (`STOP`), White halo on hover.
 - **Roadside 3D traffic-light posts & per-lane stop-bar strips:** Bright Green (`GREEN`), Bright Red (`RED`); split half-green/half-red when a single lane/port serves mixed-state connectors.
 - **Edited junction border (`T`):** Amber (`Lights: OFF`) or Mint Green (`Lights: ON`).
-- **Edited connector ribbons (`T`):** Bright Green (in selected phase or live `ACTIVE_GREEN`), Cyan/Teal (`Always Green`, remaining Cyan/Teal through `START_BUFFER`), Orange (`! N unassigned` active connector), dim Red (inactive or `START_BUFFER` regular connectors in deselected live view), dim Gray (unselected regular connectors while editing a phase), Red/Mint hover toggle (active only when a phase or `Always Green` box is selected).
+- **Edited connector ribbons (`T`):** Bright Green (in selected phase or live `ACTIVE_GREEN`), Cyan/Teal (`Always Green`, remaining Cyan/Teal through `START_BUFFER`), Orange (`! N unassigned` active connector—check this after enabling U-turns on a junction with a custom light plan), dim Red (inactive or `START_BUFFER` regular connectors in deselected live view), dim Gray (unselected regular connectors while editing a phase), Red/Mint hover toggle (active only when a phase or `Always Green` box is selected).
 - **Phase box borders (Control Tray):** 2px glowing Bright Green (live active `ACTIVE_GREEN`), 2px glowing Amber (live active `START_BUFFER`), 2px Sky-Blue (selected for curve editing), 1px Gray (inactive).
+
+### Segment Rules Layer (`G` — Phase 6C)
+- **3D No-Lane-Change icon & segment outline (`SegmentRulesOverlay`):** Click road segments or toggle the panel button to flip `RoadSegment.allow_lane_changes`, switching lane dividers to solid white lines and removing lateral `RouteGraph` transitions on that segment.
 
 ### Traffic Simulation Layer (Phase 5+)
 - **Vehicle State Colors:**
@@ -47,15 +53,17 @@
 
 ## Console Log Prefixes
 - `[MODE]`, `[SNAP]`, `[SNAP CONFIG]`, `[GUIDE1]`, `[ATTACH]`, `[BUILD]`, `[BUILD CLICK]`, `[BUILD COMMIT]`, `[PREVIEW]`
-- `[LANE DRAG]`, `[UNDO]`, `[REDO]`, `[GRAPH]`, `[CONNECTOR]`, `[CONTROL]`, `[DEBUG]`, `[WARN]`
+- `[LANE DRAG]`, `[UNDO]`, `[REDO]`, `[GRAPH]`, `[CONNECTOR]`, `[CONTROL]`, `[RULES]`, `[DEBUG]`, `[WARN]`
 - `[TRAFFIC]`, `[TRAFFIC GRAPH]` RouteGraph rebuild summary (`ValidOD`, `Kept`, `Dropped` vehicles on live edits)
 - `[DEADLOCK RECOVERY]` Targeted queue-head fallback triggers (`mid-merge force-crawl`, `stalled-merge recovery`, `in-junction nudge`, `stalled-junction nudge`, `queue-head nudge`, plus strike count)
-- `[TEST 6]` Phase 6 headless sign/signal test output
+- `[TEST 6]` Phase 6 headless sign/signal/control test output
 
 ## Automated Headless Tests
-- `src/tests/test_phase5b_simulation.gd`: Core 1D arc-length movement, lane changing, live-edit preservation, and 120+ vehicle high-volume tick performance (must stay well under `16.6ms` avg).
-- `src/tests/test_phase5c_reservations.gd`: Two-stage junction reservations, zero cross-connector double-locks (`has_conflicting_double_lock()`), straight-over-turn priority, FIFO arbitration, early per-conflict release, spillback checks, and anti-starvation fairness.
+- `src/tests/test_phase5a_routing.gd`: Base A* routing, mirrored/reversed continuation mapping, mandatory lane-change routing, shortest-path optimality, and manual override rerouting/dead-ends.
+- `src/tests/test_phase5b_simulation.gd`: Core 1D arc-length movement, lane changing, live-edit preservation, zipper merges/spawn cap, and 120+ vehicle high-volume tick performance (must stay well under `16.6ms` avg).
+- `src/tests/test_phase5c_reservations.gd`: Two-stage junction reservations, zero cross-connector double-locks (`has_conflicting_double_lock()`), straight-over-turn priority, FIFO arbitration, early per-conflict release, spillback checks, and live-edit safety.
 - `src/tests/test_phase6_signals.gd`: Yield/Stop priority + conflict-free bypass + `apply_unconflicted_always_green()`, All-Way `STOP` strict FIFO + halt dwell, 4-phase regular light cycling + `START_BUFFER` + `Always Green` + zero `STUCK` on `RED` + 24-car drain, instant-RED dilemma grace + opposing `RED` hold, unassigned-connector detection, snapshot round-trip, auto-reset on leg demolish, and Undo/Redo restoration.
+- `src/tests/test_phase6c_controls.gd`: Keep-Clear override + Case 3 leader-gap no-telescoping guard, open sibling-exit preference when Keep-Clear is ON, No-Lane-Change enforcement, and persistence across segment split, snapshot, and Undo/Redo.
 
 ## Regression Checks & Watchlist
 - **Localized world-space degree-2 joins & flush mouth borders:** Seamless `CONTINUATION` on mirrored/reversed roads; razor-straight mouths with zero miter spikes.
@@ -63,9 +71,9 @@
 - **No lane-change corner-clipping:** Swept-corridor check (`start_s` + predicted `end_s`), midpoint zipper clearance, and `85%` departed-lane dual occupancy prevent rear/front bumper overlaps during merges.
 - **Mixed-destination queue discharge:** Queued followers roll smoothly behind committed leaders even when exiting onto different (non-conflicting) junction connectors.
 - **Signal legal-wait safety (Verified in `test_phase6_signals.gd`):** Vehicles legally stopped on `RED` (`is_signal_held`) or dwelling at `STOP` (`is_stop_dwelling`) must stay free of `stuck_timer`, `STUCK` display, and deadlock recovery.
-- **Performance budget:** High-volume Test 5B must remain well below `16.6ms`/tick across all Phase 6C–6E additions.
-- **Phase 6C–6E Watchlist:**
-  - *6C Keep-Clear Override:* Guard `_try_deadlock_recovery()` Case 3 with `has_leader` / `leader_gap` so queued vehicles inside a junction never telescope.
-  - *6D Variable Speed Limits:* Scale braking, reservation, and signal lookaheads by $v^2 / (2 a_{\text{comfort}})$ across multiple tracks so 100 kph cars stop smoothly for slower ramps and instant-RED flips.
-  - *6D Opt-in U-Turns:* Exclude inactive `is_uturn` connectors from `_build_lane_envelope_polygons()` and `_enforce_lane_turn_clearance()` so 2-way junctions never grow asphalt bulbs.
-  - *6E Heavy Vehicles:* Scale merge lengths (~1.8×) and spawn clearance (`v.length + 3.5m`), and confirm 9.5m trucks never deadlock at short exit ramps.
+- **Keep-Clear & No-Lane-Change (Verified in `test_phase6c_controls.gd`):** Queued vehicles inside a Keep-Clear junction never telescope; No-Lane-Change persists across mid-segment splits and Undo/Redo.
+- **Opt-In U-Turns (Verified in Sandbox):** Vehicles take U-turns when needed to reach a distinct destination endpoint (`S1 != S2`); same-endpoint loops (`A -> U-turn -> A`) intentionally do not spawn. When enabling U-turns on a junction with an existing custom signal plan, verify the new U-turn curve is assigned to a phase or `Always Green` (otherwise it stays `RED` / unassigned).
+- **Performance budget:** High-volume Test 5B must remain well below `16.6ms`/tick across all Phase 6D–6E additions.
+- **Upcoming Phase 6D–6E Watchlist:**
+  - *6D Part 2 — Variable Speed Limits:* Scale braking, reservation, and signal lookaheads by $v^2 / (2 a_{\text{comfort}})$ across multiple tracks so 100+ kph cars stop smoothly for slower ramps and instant-RED flips.
+  - *6E — Heavy Vehicles:* Scale merge lengths (~1.8×) and spawn clearance (`v.length + 3.5m`), and confirm 9.5m trucks never deadlock at short exit ramps.

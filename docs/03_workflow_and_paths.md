@@ -18,11 +18,12 @@
 7. **Verify File Paths & Read Current Code First:** Before modifying an existing script, confirm exact subfolder names under `src/core/` (`roads/`, `junctions/`, `routing/`, `traffic/`) and ask the user for the current file if not in context.
 
 ## Headless Verification Commands (PowerShell)
-Run `godot --headless --import` whenever new `class_name` scripts are added (e.g., `TrafficSignalController`, `JunctionControlOverlay`), then run the test suites after core traffic, routing, or junction control changes:
+Run `godot --headless --import` whenever new `class_name` scripts are added, then run the test suites after core traffic, routing, or junction control changes:
 ```powershell
 Set-Location -Path "D:\interchange_versions\interchange3"
 godot --headless --import
+godot --headless --script res://src/tests/test_phase5a_routing.gd
 godot --headless --script res://src/tests/test_phase5b_simulation.gd
 godot --headless --script res://src/tests/test_phase5c_reservations.gd
 godot --headless --script res://src/tests/test_phase6_signals.gd
-```
+godot --headless --script res://src/tests/test_phase6c_controls.gd
