@@ -620,9 +620,27 @@ func _advance_vehicle(v: VehicleAgent, move_dist: float) -> bool:
 
 func _compute_approach_distances(speed: float) -> Dictionary:
 	var v_cur: float = maxf(speed, 0.0)
-	var d_approach: float = clampf((v_cur * v_cur) / (2.0 * config.comfort_decel) + 8.0, 12.0, 38.0)
-	var d_commit: float = clampf((v_cur * v_cur) / (2.0 * (config.comfort_decel * 1.35)) + 2.8, 5.0, 16.0)
-	return {"approach": d_approach, "commit": d_commit}
+	var safe_decel: float = maxf(config.comfort_decel, 0.5)
+	var comfort_brake_dist: float = (v_cur * v_cur) / (2.0 * safe_decel)
+
+	# Decoupled lookaheads:
+	# - stop_sight: full comfortable braking horizon for RED lights, STOP signs & Stage 1 soft caution
+	# - approach: priority/ETA registration horizon (~2.5s at highway speed, preserving 50 km/h baseline)
+	# - commit: compact hard-lock window so fast traffic doesn't lock unsignalized conflicts 100m early
+	var d_stop_sight: float = clampf(comfort_brake_dist + 10.0, 14.0, 185.0)
+	var d_approach_max: float = maxf(config.approach_lookahead_max, v_cur * 2.5 + 8.0)
+	var d_approach: float = clampf(comfort_brake_dist + 8.0, 12.0, d_approach_max)
+	var d_commit_max: float = maxf(config.commit_max_dist, 16.0)
+	var d_commit: float = clampf(
+		(v_cur * v_cur) / (2.0 * (safe_decel * 1.35)) + 2.8,
+		maxf(config.commit_min_dist, 5.0),
+		d_commit_max
+	)
+	return {
+		"stop_sight": d_stop_sight,
+		"approach": d_approach,
+		"commit": d_commit
+	}
 
 func _can_participate_in_junction_claim(v: VehicleAgent, cur_tr: LaneTrack, _next_conn_key: String) -> bool:
 	var ahead: Dictionary = _find_next_on_track(cur_tr.id, v.s, v)
@@ -645,42 +663,58 @@ func _prepare_junction_approaches() -> void:
 		if v.is_changing_lanes:
 			continue
 		var cur_tr: LaneTrack = route_graph.get_track(v.current_track_id())
-		var nxt_tr: LaneTrack = route_graph.get_track(v.next_track_id())
-		if cur_tr == null or nxt_tr == null:
-			continue
-		if cur_tr.kind != LaneTrack.TrackKind.SEGMENT_LANE or nxt_tr.kind != LaneTrack.TrackKind.JUNCTION_CONNECTOR:
+		if cur_tr == null or cur_tr.kind != LaneTrack.TrackKind.SEGMENT_LANE:
 			continue
 
-		approaching_tids[cur_tr.id] = true
-
-		var dist_to_entry: float = maxf(cur_tr.length - v.s, 0.0)
 		var dists: Dictionary = _compute_approach_distances(v.speed)
+		var d_stop_sight: float = float(dists["stop_sight"])
 		var d_approach: float = float(dists["approach"])
 		var d_commit: float = float(dists["commit"])
 
-		if dist_to_entry <= d_approach:
-			var sig_state: int = signals.get_signal_state(nxt_tr.conn_key)
-			var can_stop: bool = (v.speed < 1.0) or (dist_to_entry >= (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6)
-			# RED-held vehicles do NOT register as competing reservation waiters
-			if sig_state == TrafficSignalController.SignalState.RED and can_stop:
-				v.is_signal_held = true
-				v.junction_wait_time = 0.0
-				continue
-			# Un-dwelled STOP-sign vehicles do NOT claim arrival tickets before completing their halt
-			var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
-			if sig_state != TrafficSignalController.SignalState.RED \
-					and reservations.connector_requires_stop_sign(nxt_tr.conn_key) \
-					and v.stopped_at_node_id != nid:
-				v.junction_wait_time = 0.0
-				continue
-
-		if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
+		var junc_info: Dictionary = _find_upcoming_junction_connector(v, cur_tr, d_stop_sight)
+		if not bool(junc_info.get("found", false)):
 			continue
 
-		if dist_to_entry <= d_approach:
-			var est_v: float = maxf(v.speed, 3.0)
-			var eta: float = dist_to_entry / est_v
-			reservations.register_approach(v, nxt_tr.conn_key, dist_to_entry, eta, d_commit)
+		var nxt_tr: LaneTrack = junc_info["track"]
+		var dist_to_entry: float = float(junc_info["dist"])
+		var is_immediate: bool = bool(junc_info["is_immediate"])
+		var intermediate_clear: bool = bool(junc_info["intermediate_clear"])
+
+		if is_immediate:
+			approaching_tids[cur_tr.id] = true
+
+		var sig_state: int = signals.get_signal_state(nxt_tr.conn_key)
+		var can_stop: bool = (v.speed < 1.0) or (dist_to_entry >= (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6)
+		# RED-held vehicles do NOT register as competing reservation waiters
+		if sig_state == TrafficSignalController.SignalState.RED and can_stop:
+			if not v.is_next_step_same_segment(route_graph) and (dist_to_entry <= d_approach or v.speed < 2.5):
+				v.is_signal_held = true
+				v.junction_wait_time = 0.0
+			continue
+
+		# Un-dwelled STOP-sign vehicles do NOT claim arrival tickets before completing their halt
+		var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
+		if sig_state != TrafficSignalController.SignalState.RED \
+				and reservations.connector_requires_stop_sign(nxt_tr.conn_key) \
+				and v.stopped_at_node_id != nid:
+			v.junction_wait_time = 0.0
+			continue
+
+		if dist_to_entry > d_approach:
+			continue
+
+		if is_immediate:
+			if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
+				continue
+		else:
+			if v.is_next_step_same_segment(route_graph) or not intermediate_clear:
+				continue
+			if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
+				continue
+
+		var est_v: float = maxf(v.speed, 3.0)
+		var eta: float = dist_to_entry / est_v
+		reservations.register_approach(v, nxt_tr.conn_key, dist_to_entry, eta, d_commit)
 
 	# Propagate `is_signal_held` backwards to followers queued directly behind a RED-held leader
 	# (handles shared lanes with split phases cleanly, e.g., Straight GREEN stuck behind Left RED).
@@ -726,19 +760,21 @@ func _record_committed_exit(v: VehicleAgent) -> void:
 		_committed_exit_len[exit_tid] = float(_committed_exit_len.get(exit_tid, 0.0)) + v.length + config.min_bumper_gap
 
 func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: float) -> Dictionary:
-	var nxt_tr: LaneTrack = route_graph.get_track(v.next_track_id())
-	if nxt_tr == null or nxt_tr.kind != LaneTrack.TrackKind.JUNCTION_CONNECTOR:
-		return {"stop_dist": INF, "speed_cap": INF}
-
-	if v.is_committed_to_junction and v.reserved_conn_key == nxt_tr.conn_key:
-		return {"stop_dist": INF, "speed_cap": INF}
-
-	var dist_to_entry: float = maxf(cur_tr.length - v.s, 0.0)
 	var dists: Dictionary = _compute_approach_distances(v.speed)
+	var d_stop_sight: float = float(dists["stop_sight"])
 	var d_approach: float = float(dists["approach"])
 	var d_commit: float = float(dists["commit"])
 
-	if dist_to_entry > d_approach:
+	var junc_info: Dictionary = _find_upcoming_junction_connector(v, cur_tr, d_stop_sight)
+	if not bool(junc_info.get("found", false)):
+		return {"stop_dist": INF, "speed_cap": INF}
+
+	var nxt_tr: LaneTrack = junc_info["track"]
+	var conn_step_idx: int = int(junc_info["step_idx"])
+	var dist_to_entry: float = float(junc_info["dist"])
+	var is_immediate: bool = bool(junc_info["is_immediate"])
+
+	if v.is_committed_to_junction and v.reserved_conn_key == nxt_tr.conn_key:
 		return {"stop_dist": INF, "speed_cap": INF}
 
 	# Check traffic signal first (never revoke already-committed reservations;
@@ -746,9 +782,25 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 	var sig_state: int = signals.get_signal_state(nxt_tr.conn_key)
 	var can_stop: bool = (v.speed < 1.0) or (dist_to_entry >= (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6)
 	if sig_state == TrafficSignalController.SignalState.RED and can_stop:
-		v.is_signal_held = true
-		v.junction_wait_time = 0.0
+		if not v.is_next_step_same_segment(route_graph) and (dist_to_entry <= d_approach or v.speed < 2.5):
+			v.is_signal_held = true
+			v.junction_wait_time = 0.0
 		return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}
+
+	# Multi-track upstream pre-braking (before reaching the immediate approach track)
+	if not is_immediate:
+		if sig_state != TrafficSignalController.SignalState.RED:
+			var up_nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
+			if reservations.connector_requires_stop_sign(nxt_tr.conn_key) and v.stopped_at_node_id != up_nid:
+				return {"stop_dist": maxf(dist_to_entry - 0.5, 0.0), "speed_cap": INF}
+
+		var up_allow_blocked: bool = reservations.is_enter_blocked_allowed(nxt_tr.conn_key)
+		var up_exit_clear: bool = _is_connector_exit_clear(v, conn_step_idx + 1)
+		var up_soft: Dictionary = reservations.query_soft_lookahead(v, nxt_tr.conn_key)
+		if bool(up_soft.get("blocked", false)) or (not up_exit_clear and not up_allow_blocked):
+			var up_caution_v: float = sqrt(2.0 * config.comfort_decel * maxf(dist_to_entry - 1.5, 0.5))
+			return {"stop_dist": INF, "speed_cap": maxf(up_caution_v, 3.5)}
+		return {"stop_dist": INF, "speed_cap": INF}
 
 	if not _can_participate_in_junction_claim(v, cur_tr, nxt_tr.conn_key):
 		return {"stop_dist": INF, "speed_cap": INF}
@@ -772,12 +824,12 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 
 	var allow_blocked: bool = reservations.is_enter_blocked_allowed(nxt_tr.conn_key)
 
-	# Stage 1: Soft Lookahead (between d_commit and d_approach)
+	# Stage 1: Soft Lookahead (between d_commit and d_stop_sight)
 	if dist_to_entry > d_commit:
-		var exit_clear_soft: bool = _is_connector_exit_clear(v, v.step_idx + 2)
-		if not exit_clear_soft and _try_switch_to_open_exit_connector(v, nxt_tr.conn_key):
+		var exit_clear_soft: bool = _is_connector_exit_clear(v, conn_step_idx + 1)
+		if not exit_clear_soft and dist_to_entry <= d_approach and _try_switch_to_open_exit_connector(v, nxt_tr.conn_key):
 			nxt_tr = route_graph.get_track(v.next_track_id())
-			exit_clear_soft = _is_connector_exit_clear(v, v.step_idx + 2)
+			exit_clear_soft = _is_connector_exit_clear(v, conn_step_idx + 1)
 		var soft: Dictionary = reservations.query_soft_lookahead(v, nxt_tr.conn_key)
 		if bool(soft.get("blocked", false)) or (not exit_clear_soft and not allow_blocked):
 			var caution_v: float = sqrt(2.0 * config.comfort_decel * maxf(dist_to_entry - 1.5, 0.5))
@@ -785,7 +837,7 @@ func _evaluate_junction_reservation(v: VehicleAgent, cur_tr: LaneTrack, dt: floa
 		return {"stop_dist": INF, "speed_cap": INF}
 
 	# Stage 2: Hard Commit Zone (dist_to_entry <= d_commit)
-	if not _is_connector_exit_clear(v, v.step_idx + 2):
+	if not _is_connector_exit_clear(v, conn_step_idx + 1):
 		if _try_switch_to_open_exit_connector(v, nxt_tr.conn_key):
 			nxt_tr = route_graph.get_track(v.next_track_id())
 		elif not allow_blocked:
@@ -1023,6 +1075,65 @@ func _find_next_on_track(track_id: int, from_s: float, self_v: VehicleAgent) -> 
 		var d: float = float(rec["s"])
 		var gap: float = maxf(0.0, (d - from_s) - 0.5 * (self_v.length + other.length))
 		return {"found": true, "gap": gap, "speed": other.speed, "s": d, "v": other}
+	return {"found": false}
+
+func _find_upcoming_junction_connector(v: VehicleAgent, cur_tr: LaneTrack, max_dist: float) -> Dictionary:
+	if v.is_changing_lanes:
+		var imm_tr: LaneTrack = route_graph.get_track(v.next_track_id())
+		if imm_tr != null and imm_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
+			var imm_dist: float = maxf(cur_tr.length - v.s, 0.0)
+			if imm_dist <= max_dist:
+				return {
+					"found": true,
+					"track": imm_tr,
+					"step_idx": v.step_idx + 1,
+					"dist": imm_dist,
+					"is_immediate": true,
+					"intermediate_clear": true
+				}
+		return {"found": false}
+
+	var accum_dist: float = maxf(cur_tr.length - v.s, 0.0)
+	var prev_tr: LaneTrack = cur_tr
+	var steps_checked: int = 0
+	var idx: int = v.step_idx + 1
+	var intermediate_clear: bool = true
+
+	while accum_dist <= max_dist and idx < v.route_track_ids.size() and steps_checked < 8:
+		var nxt_tr: LaneTrack = route_graph.get_track(v.route_track_ids[idx])
+		if nxt_tr == null:
+			break
+
+		if nxt_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
+			return {
+				"found": true,
+				"track": nxt_tr,
+				"step_idx": idx,
+				"dist": accum_dist,
+				"is_immediate": (idx == v.step_idx + 1),
+				"intermediate_clear": intermediate_clear
+			}
+
+		# Same-segment lane-change step overlaps current track rather than adding distance ahead.
+		if (
+			nxt_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE
+			and prev_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE
+			and nxt_tr.segment_id == prev_tr.segment_id
+		):
+			prev_tr = nxt_tr
+			idx += 1
+			continue
+
+		if nxt_tr.id >= 0 and nxt_tr.id < _track_occ.size():
+			var occ_arr: Array = _track_occ[nxt_tr.id]
+			if not occ_arr.is_empty():
+				intermediate_clear = false
+
+		accum_dist += nxt_tr.length
+		prev_tr = nxt_tr
+		idx += 1
+		steps_checked += 1
+
 	return {"found": false}
 
 func _find_first_on_track(track_id: int, self_v: VehicleAgent, dist_to_track_start: float) -> Dictionary:
