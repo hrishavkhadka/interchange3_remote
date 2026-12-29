@@ -1141,7 +1141,13 @@ func _unhandled_input(event: InputEvent) -> void:
 				KEY_TAB:
 					_log_snap_status()
 				KEY_SPACE:
+					var fo: Control = get_viewport().gui_get_focus_owner()
+					if fo is LineEdit or fo is TextEdit:
+						return
+					if fo is BaseButton:
+						fo.release_focus()
 					_on_traffic_play_toggled()
+					get_viewport().set_input_as_handled()
 					return
 
 	if event is InputEventMouseMotion:
@@ -2513,22 +2519,26 @@ func _setup_ui_trays() -> void:
 
 	_btn_traffic_play = Button.new()
 	_btn_traffic_play.toggle_mode = true
+	_btn_traffic_play.focus_mode = Control.FOCUS_NONE
 	_btn_traffic_play.text = "Play (Space)"
 	_btn_traffic_play.pressed.connect(_on_traffic_play_toggled)
 	tr_row.add_child(_btn_traffic_play)
 
 	_btn_traffic_speed = Button.new()
+	_btn_traffic_speed.focus_mode = Control.FOCUS_NONE
 	_btn_traffic_speed.text = "Speed: 1x"
 	_btn_traffic_speed.pressed.connect(_on_traffic_cycle_speed)
 	tr_row.add_child(_btn_traffic_speed)
 
 	_btn_traffic_rate = Button.new()
+	_btn_traffic_rate.focus_mode = Control.FOCUS_NONE
 	_btn_traffic_rate.text = "Spawn: 2.0/s"
 	_btn_traffic_rate.pressed.connect(_on_traffic_cycle_rate)
 	tr_row.add_child(_btn_traffic_rate)
 
 	_btn_traffic_debug = Button.new()
 	_btn_traffic_debug.toggle_mode = true
+	_btn_traffic_debug.focus_mode = Control.FOCUS_NONE
 	_btn_traffic_debug.text = "Debug: OFF"
 	_btn_traffic_debug.pressed.connect(_on_traffic_debug_toggled)
 	tr_row.add_child(_btn_traffic_debug)
@@ -2548,16 +2558,18 @@ func _setup_ui_trays() -> void:
 	tr_row.add_child(_spin_traffic_limit)
 
 	var btn_traffic_reset := Button.new()
+	btn_traffic_reset.focus_mode = Control.FOCUS_NONE
 	btn_traffic_reset.text = "Reset"
 	btn_traffic_reset.tooltip_text = "Clear vehicles, reset spawn counter, and restart traffic wave"
 	btn_traffic_reset.pressed.connect(_on_traffic_reset_pressed)
 	tr_row.add_child(btn_traffic_reset)
 
 	var btn_traffic_clear := Button.new()
+	btn_traffic_clear.focus_mode = Control.FOCUS_NONE
 	btn_traffic_clear.text = "Clear"
 	btn_traffic_clear.pressed.connect(_on_traffic_clear_pressed)
 	tr_row.add_child(btn_traffic_clear)
-
+	
 func _rebuild_junction_polygons() -> void:
 	_poly_mesh.clear_surfaces()
 	var tri_verts: Array[Vector3] = []
