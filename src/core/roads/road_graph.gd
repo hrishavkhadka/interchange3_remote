@@ -245,6 +245,7 @@ func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5)
 	left_seg.start_port_id = old_start_port.id
 	left_seg.end_port_id = mid_left_pid
 	left_seg.allow_lane_changes = seg.allow_lane_changes
+	left_seg.speed_limit_kmh = seg.speed_limit_kmh
 	left_seg.rebuild_lut()
 
 	var right_seg := RoadSegment.new()
@@ -257,6 +258,7 @@ func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5)
 	right_seg.start_port_id = mid_right_pid
 	right_seg.end_port_id = old_end_port.id
 	right_seg.allow_lane_changes = seg.allow_lane_changes
+	right_seg.speed_limit_kmh = seg.speed_limit_kmh
 	right_seg.rebuild_lut()
 
 	segments.erase(seg_id)

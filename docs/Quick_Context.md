@@ -36,8 +36,9 @@
 
 ### Current implementation status
 
-- **Implemented:** road graph and edits; cubic Bezier placement; local snapping; mid-segment split; lane-envelope junction solving; default lane routing; manual connector overrides; conflict detection; lane-level RouteGraph/A*; traffic spawning and simulation; smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); **opt-in U-turns (`JunctionNode.allow_u_turns`, solver generation, mirrored UI toggles in `T` and `C`, verified distinct-OD traffic traversal — 6D Part 1)**.
-- **Not yet implemented:** variable per-road speed limits (`RoadSegment.speed_limit_mps` + multi-track high-speed lookaheads — 6D Part 2); light/heavy vehicle classes (6E); Smart Traffic Light behavior (placeholder flag/button only); Phase 7+ level system, save/load, roundabout tool, congestion routing, elevation/bridges.
+- **Implemented:** road graph and edits; cubic Bezier placement; local snapping; mid-segment split; lane-envelope junction solving; default lane routing; manual connector overrides; conflict detection; lane-level RouteGraph/A*; traffic spawning and simulation; smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); opt-in U-turns (`JunctionNode.allow_u_turns`, `u_turn_max_speed = 4.2`, `route_u_turn_penalty_sec = 6.0`, mirrored UI toggles in `T` and `C`) and variable per-road speed limits (`RoadSegment.speed_limit_kmh`, presets `30..130 km/h`, `TrafficConfig.max_speed = 36.5`, split persistence fix, multi-track `_sample_effective_speed_limit()` pre-braking — 6D).
+- **Remaining Phase 6 polish:** decouple high-speed `RED`/`STOP` braking lookahead from reservation `d_commit` in `_compute_approach_distances()` (which currently hardcodes `38.0m` / `16.0m` clamps) and add `test_phase6d_*.gd`; implement light/heavy vehicle classes (6E).
+- **Not yet implemented (Phase 7+):** Smart Traffic Light behavior (placeholder flag/button only), level system, save/load, roundabout tool, congestion routing, elevation/bridges.
 
 ### Main files to open first when resuming work
 
@@ -747,12 +748,9 @@ godot --headless --script res://src/tests/test_phase6c_controls.gd
 
 - **Main scene vs documented primary testbed:** `project.godot` points to `road_placement_test.tscn`; `snap_placement_sandbox.tscn` is the primary active testbed.
 - **Folder placement exception:** `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are under `src/core/traffic/` even though they extend `Node3D` and own rendering/UI work.
+- **Unused stub & hardcoded clamps:** `RouteGraph._get_road_speed_limit()` is an unused legacy stub (`route_graph.gd:79` reads `seg.get_effective_speed_mps()`). `_compute_approach_distances()` in `traffic_simulation.gd` hardcodes `38.0m`/`16.0m` clamps instead of `TrafficConfig.approach_lookahead_max` / `commit_max_dist`.
 - **Historical milestone docs:** `PHASE3_COMPLETION.md`, `PHASE4_COMPLETION.md`, and `PHASE5_COMPLETION.md` are point-in-time milestone logs; use `docs/01`–`05`, `Quick_Context_2.md`, and current `.gd` source as the authoritative baseline.
-- **Unimplemented planned modules:** `RoadSegment.speed_limit_mps` & multi-track high-speed braking lookaheads (6D Part 2), `LIGHT`/`HEAVY` vehicle classes (6E), Smart Traffic Lights, `src/core/levels/`, and `src/engine/` 3D road mesh builders.
-
-These are verified by comparing the included Markdown files with the actual GDScript files in this archive:
-
-Treat actual source + relevant tests as current implementation evidence. Treat docs as important design intent/history, but do not assume every roadmap/status sentence remains current.
+- **Unimplemented planned modules:** `test_phase6d_*.gd`, `LIGHT`/`HEAVY` vehicle classes (6E), Smart Traffic Lights, `src/core/levels/`, and `src/engine/` 3D road mesh builders.
 
 ---
 

@@ -1067,14 +1067,39 @@ func _sample_effective_speed_limit(v: VehicleAgent, cur_tr: LaneTrack) -> float:
 			lim = minf(lim, tgt_tr.sample_speed_limit(v.lc_projected_target_s()))
 		return lim
 
-	var rem: float = maxf(cur_tr.length - v.s, 0.0)
-	if rem < 28.0 and not v.is_next_step_same_segment(route_graph):
-		var nxt_tr: LaneTrack = route_graph.get_track(v.next_track_id())
-		if nxt_tr != null:
-			var nxt_entry_v: float = nxt_tr.sample_speed_limit(0.0)
-			var pre_brake_v: float = sqrt(nxt_entry_v * nxt_entry_v + 2.0 * config.comfort_decel * rem)
-			if pre_brake_v < lim:
-				lim = pre_brake_v
+	var check_v: float = maxf(v.speed, lim)
+	var safe_decel: float = maxf(config.comfort_decel, 0.5)
+	var max_lookahead: float = maxf((check_v * check_v) / (2.0 * safe_decel) + 8.0, 28.0)
+
+	var accum_dist: float = maxf(cur_tr.length - v.s, 0.0)
+	var prev_tr: LaneTrack = cur_tr
+	var steps_checked: int = 0
+	var idx: int = v.step_idx + 1
+
+	while accum_dist < max_lookahead and idx < v.route_track_ids.size() and steps_checked < 12:
+		var nxt_tr: LaneTrack = route_graph.get_track(v.route_track_ids[idx])
+		idx += 1
+		if nxt_tr == null:
+			break
+
+		# Same-segment lane-change step overlaps current track rather than adding distance ahead.
+		if (
+			nxt_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE
+			and prev_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE
+			and nxt_tr.segment_id == prev_tr.segment_id
+		):
+			prev_tr = nxt_tr
+			continue
+
+		var nxt_entry_v: float = nxt_tr.sample_speed_limit(0.0)
+		var pre_brake_v: float = sqrt(nxt_entry_v * nxt_entry_v + 2.0 * safe_decel * accum_dist)
+		if pre_brake_v < lim:
+			lim = pre_brake_v
+
+		accum_dist += nxt_tr.length
+		prev_tr = nxt_tr
+		steps_checked += 1
+
 	return lim
 
 # =============================================================================

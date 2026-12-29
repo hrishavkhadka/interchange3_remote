@@ -21,8 +21,8 @@
 ### `roads/lane_def.gd`, `road_type.gd`, `road_segment.gd`, `road_graph.gd` & `road_edit_ops.gd`
 - `LaneDef`: `enum Direction { FORWARD, BACKWARD }`, `index`, `direction`, `width` (`3.5m`), `lateral_offset` (`-` left, `+` right looking `p0->p3`).
 - `RoadType`: `from_pattern(pattern_str, lane_width)`, `from_lanes(custom_id, custom_lanes)`.
-- `RoadSegment`: `p0..p3`, `t_cut_start`, `t_cut_end`, `start_port_id`, `end_port_id`, `road_type`, `lut`, `allow_lane_changes: bool = true`, `get_length()`, `to_dict()`, `from_dict()`. *(Planned 6D Part 2: `speed_limit_mps`.)*
-- `RoadGraph`: Holds `nodes`, `ports`, `segments`, `is_preview_graph: bool`; provides `add_segment_between_nodes()`, `split_segment_at_t()` (preserves `allow_lane_changes` on both halves), `remove_segment()`, `solve_dirty_junctions()`, `solve_all_junctions()`, `push_undo_snapshot()`, `undo()`, `redo()`, `to_snapshot()`, `from_snapshot(snap, as_preview = false)`, `get_snap_nodes()`, and `get_snap_segments()`.
+- `RoadSegment`: `p0..p3`, `t_cut_start`, `t_cut_end`, `start_port_id`, `end_port_id`, `road_type`, `lut`, `allow_lane_changes: bool = true`, `speed_limit_kmh: int = 0` (`0` = default from `TrafficConfig`), `get_effective_speed_mps(default_mps)`, `get_length()`, `to_dict()`, `from_dict()`.
+- `RoadGraph`: Holds `nodes`, `ports`, `segments`, `is_preview_graph: bool`; provides `add_segment_between_nodes()`, `split_segment_at_t()` (preserves both `allow_lane_changes` and `speed_limit_kmh` on both halves), `remove_segment()`, `solve_dirty_junctions()`, `solve_all_junctions()`, `push_undo_snapshot()`, `undo()`, `redo()`, `to_snapshot()`, `from_snapshot(snap, as_preview = false)`, `get_snap_nodes()`, and `get_snap_segments()`.
 - `RoadEditOps`: `drag_edge_lanes()` with opposite-edge lock, plus upgrade, flip, and demolish edits.
 
 ### `snapping/snap_result.gd`, `snap_config.gd` & `snap_resolver.gd`
@@ -72,16 +72,16 @@
 ### `traffic/` (`src/core/traffic/` — Phases 5 & 6A–6D-UTurns)
 
 #### `traffic/traffic_config.gd` (`class_name TrafficConfig`)
-- Centralized tuning object: `max_vehicles`, `vehicle_length`, `vehicle_width`, `default_speed_limit`, `max_speed`, `max_accel`, `comfort_decel`, `max_decel`, `max_lateral_accel`, `min_curve_speed`, `min_bumper_gap`, `time_headway`, `follow_lookahead_steps`, `spawn_clear_distance`, `enable_lane_changes`, `min_segment_len_for_lane_change`, `lc_min_merge_length`, `lc_merge_time`, `lc_front_gap_time`, `lc_front_gap_min`, `lc_rear_gap_time`, `lc_rear_gap_min`, `lc_avoid_return_time`, `stuck_speed_threshold`. *(Planned 6D/6E: higher `max_speed` ceiling, `VehicleClass { LIGHT, HEAVY }` specs.)*
+- Centralized tuning object: `vehicle_length = 4.2`, `vehicle_width = 1.8`, `default_speed_limit = 14.0` (~50 km/h), `max_speed = 36.5` (~131 km/h), `max_accel = 7.0`, `comfort_decel = 4.5`, `max_decel = 7.5`, `max_lateral_accel = 4.2`, `min_curve_speed = 4.5`, `u_turn_max_speed = 4.2` (~15 km/h), `speed_limit_presets_kmh = [30, 50, 70, 90, 110, 130]` (`min = 10`, `max = 130`, `step = 10`), `min_bumper_gap`, `time_headway`, `follow_lookahead_steps`, `enable_lane_changes`, `lc_*` merge/gap/cooldown fields, `approach_lookahead_max = 45.0`, `approach_margin = 3.0`, `commit_min_dist = 2.5`, `commit_max_dist = 14.0`, `commit_margin = 2.0`, `route_lane_change_penalty_sec = 1.8`, `route_u_turn_penalty_sec = 6.0`, `spawn_clear_distance = 9.0`, `max_vehicles = 250`, and stuck timers. *(Note: `_compute_approach_distances()` currently uses hardcoded clamps instead of `approach_lookahead_max` / `commit_max_dist`. Planned 6E: `VehicleClass { LIGHT, HEAVY }` specs.)*
 
 #### `traffic/lane_track.gd` (`class_name LaneTrack`)
 - `enum TrackKind { SEGMENT_LANE, JUNCTION_CONNECTOR }`
-- Uniform 1D arc-length track for segment lanes and active junction connectors (including U-turn connectors): `id`, `kind`, `segment_id`, `lane_index`, `conn_key`, `length`, `detector_length`, `s_scale`, `lane_change_neighbor_ids`, `next_track_ids`, `prev_track_ids`, `speed_profile`.
+- Uniform 1D arc-length track for segment lanes and active junction connectors (including U-turn connectors capped by `minf(speed_limit, config.u_turn_max_speed)`): `id`, `kind`, `segment_id`, `lane_index`, `conn_key`, `is_u_turn`, `base_speed_limit`, `avg_speed_limit`, `length`, `detector_length`, `s_scale`, `lane_change_neighbor_ids`, `next_track_ids`, `prev_track_ids`, `speed_profile`.
 - Queries: `sample_pos(s)`, `sample_dir(s)`, `sample_speed_limit(s)`, `project_point_xz(world_pos)`, `detector_s_to_track_s(det_s)`.
 
 #### `traffic/route_graph.gd` (`class_name RouteGraph`) & `traffic/route_pathfinder.gd` (`class_name RoutePathfinder`)
-- `RouteGraph`: Compiles `RoadGraph` into dense indexed `LaneTrack`s (`tracks`, `segment_tracks`, `node_departing_tracks`, `node_arriving_tracks`, `connector_by_key`), bridging `CONTINUATION` nodes in world space, linking `JUNCTION_CONNECTOR` transitions (including same-port U-turns), and suppressing lateral `lane_change_neighbor_ids` when `RoadSegment.allow_lane_changes == false`. Exposes `rebuild(graph, config)`, `get_track(tid)`, `can_reach_node(tid, target_node_id, allow_lane_changes)`, `get_valid_od_pairs(allow_lane_changes)`, `get_alternate_connectors(...)`.
-- `RoutePathfinder`: Lane-level A* (`find_route(...)`, `find_best_route_from_node(...)`) with lane-change cost penalties and reachability pruning.
+- `RouteGraph`: Compiles `RoadGraph` into dense indexed `LaneTrack`s using `seg.get_effective_speed_mps(config.default_speed_limit)` for segment tracks and `minf(from_tr.base_speed_limit, to_tr.base_speed_limit)` for junction connectors (including same-port U-turns). Bridges `CONTINUATION` nodes in world space and suppresses lateral `lane_change_neighbor_ids` when `RoadSegment.allow_lane_changes == false`. *(Legacy `_get_road_speed_limit()` static method is unused.)*
+- `RoutePathfinder`: Lane-level A* (`find_route(...)`, `find_best_route_from_node(...)`) with lane-change cost penalties, `route_u_turn_penalty_sec` anti-looping penalty, and reachability pruning.
 
 #### `traffic/vehicle_agent.gd` (`class_name VehicleAgent`) & `traffic/vehicle_driver.gd` (`class_name VehicleDriver`)
 - `VehicleAgent`: Pure runtime vehicle state (`DriveState`, route/kinematics, smooth cubic-Bezier lane-change trajectory & progress, reservation/ticket/wait state, `is_signal_held`, `is_stop_dwelling`, `stuck_timer`).
@@ -99,12 +99,12 @@
 
 #### `traffic/traffic_simulation.gd` (`class_name TrafficSimulation`)
 - Pure `RefCounted` simulation orchestrator owning `config`, `route_graph`, `driver`, `spawner`, `reservations`, `signals`, `vehicles`, and O(1) caches (`_track_occ`, `_active_mergers`, `_committed_exit_len`, `_od_spawn_cache`).
-- Key lifecycle & control methods: `rebuild_from_graph(graph)`, `step(dt)` (`max_substep = 0.05s`), `try_spawn_between(...)`, `_prepare_junction_approaches()`, `_evaluate_junction_reservation(...)` (signal RED + dilemma grace, STOP dwell, keep-clear override after sibling-exit check, soft lookahead, hard commit), `_try_mandatory_lane_change()`, `_try_overtake_lane_change()`, `_is_swept_corridor_safe()`, `_try_deadlock_recovery()` (guarded against legal waits and Case 3 leader-gap telescoping).
+- Key lifecycle & control methods: `rebuild_from_graph(graph)`, `step(dt)` (`max_substep = 0.05s`), `try_spawn_between(...)`, `_sample_effective_speed_limit()` (dynamic multi-track speed-drop pre-braking across up to 12 tracks, skipping overlapping same-segment lane-change steps), `_compute_approach_distances()` *(clamps currently hardcoded at `d_approach = 38.0m`, `d_commit = 16.0m` — polish pending for high-speed `RED`/`STOP` braking)*, `_prepare_junction_approaches()`, `_evaluate_junction_reservation(...)`, `_try_mandatory_lane_change()`, `_try_overtake_lane_change()`, `_is_swept_corridor_safe()`, and `_try_deadlock_recovery()`.
 
 #### Scene-Facing Overlays Currently Under `src/core/traffic/` (`Node3D`)
 - `traffic_renderer.gd` (`class_name TrafficRenderer`): `MultiMeshInstance3D` vehicle rendering + optional reservation/traffic debug lines.
 - `junction_control_overlay.gd` (`class_name JunctionControlOverlay`): `SIGNALS` (`T`) tool UI tray & 3D overlays—road-leg sign badges, roadside signal posts, per-lane stop bars, phase editor, `Enter Blocked: ON/OFF`, and `U-Turns: ON/OFF` (`_on_u_turns_toggled()` calls `JunctionSolver.solve_junction()` and emits `graph_modified`).
-- `segment_rules_overlay.gd` (`class_name SegmentRulesOverlay`): `RULES` (`G`) tool UI panel & 3D overlays for toggling `RoadSegment.allow_lane_changes` (emits `graph_modified`).
+- `segment_rules_overlay.gd` (`class_name SegmentRulesOverlay`): `RULES` (`G`) tool UI panel & 3D overlays for toggling `RoadSegment.allow_lane_changes` and setting `RoadSegment.speed_limit_kmh` (`SPEED_PRESETS_KMH = [30, 50, 70, 90, 110, 130]`, Default button, and 3D speed badges; emits `graph_modified`).
 
 ---
 

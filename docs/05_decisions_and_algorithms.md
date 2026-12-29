@@ -41,12 +41,15 @@
 	  - 2-leg matching collinear nodes remain `TRANSITION` while `allow_u_turns == true` (so a mid-block split persists even if individual U-turn curves are manually disabled).
 	  - `control_topology_sig` excludes `is_u_turn` connections so flipping `allow_u_turns` preserves custom traffic-light plans while `prune_control_config()` cleans up removed U-turn keys when turned off.
 	  - Spawner intentionally requires distinct origin and destination endpoints (`origin != destination`) to fit puzzle-game flow; vehicles take U-turns whenever needed to reach another destination.
+16. **Variable Per-Road Speed Limits (Phase 6D Part 2 — Implemented, High-Speed Signal Lookahead Polish Pending):**
+	- `RoadSegment.speed_limit_kmh: int = 0` (`0` = `TrafficConfig.default_speed_limit`, `14.0 m/s` / ~50 km/h), exposed via `get_effective_speed_mps()`, serialized in `to_dict()` / `from_dict()`, preserved across `split_segment_at_t()`, and edited in `SegmentRulesOverlay` (`30, 50, 70, 90, 110, 130 km/h` presets + Default + 3D badges).
+	- `TrafficConfig.max_speed = 36.5 m/s` (~131 km/h) clears the `130 km/h` preset; `RouteGraph` feeds `seg.get_effective_speed_mps(...)` to segment tracks and `minf(from_tr.base_speed_limit, to_tr.base_speed_limit)` to junction connectors (`LaneTrack` caps `is_u_turn` tracks by `u_turn_max_speed = 4.2`). `_get_road_speed_limit()` is an unused stub.
+	- `_sample_effective_speed_limit()` performs dynamic multi-track pre-braking across up to 12 tracks (skipping overlapping same-segment lane-change steps) using `v² / (2 × comfort_decel) + 8.0` (`comfort_decel = 4.5 m/s²`).
 
 ## Active Roadmap: Remaining Phase 6 Subphases (Before Phase 7)
-1. **Phase 6D Part 2 — Variable Speed Limits:**
-   - Add `RoadSegment.speed_limit_mps` (30–110 kph presets, serialized in `to_dict()`/`from_dict()`, preserved across `split_segment_at_t()`, exposed in `SegmentRulesOverlay`).
-   - Raise `TrafficConfig.max_speed` ceiling (e.g., `36.0 m/s`), clamp `LaneTrack` speed profiles to `min(seg.speed_limit_mps, curvature_limit)` via `RouteGraph._get_road_speed_limit()`.
-   - Scale **all** lookaheads dynamically with $v^2 / (2 a_{\text{comfort}})$ across multiple consecutive tracks (speed-drop pre-braking, `d_approach`/`d_commit`, and instant-RED signal braking distance) so 100+ kph vehicles decelerate smoothly for slower ramps and sudden `RED` flips.
+1. **Phase 6D Polish & Automated Test:**
+   - Decouple high-speed `RED`/`STOP` braking lookahead (scaling cleanly to `~155m` at `130 km/h`, multi-track) from unsignalized reservation `d_commit` (to avoid locking 4-ways 3+ seconds early), and wire `TrafficConfig.approach_lookahead_max` / `commit_max_dist` instead of hardcoded clamps in `_compute_approach_distances()`.
+   - Add `test_phase6d_*.gd` covering `speed_limit_kmh` clamping, split/snapshot/Undo persistence, high-speed ramp/signal braking, and U-turn persistence/routing.
 2. **Phase 6E — Light vs. Heavy Vehicle Classes:**
    - Constant specs for `LIGHT` (`4.5m × 2.0m`, `max_accel = 2.8`, `comfort_decel = 3.0`, `max_decel = 6.5`, `min_gap = 1.8m`, `speed_factor = 1.0`, `can_overtake = true`) and `HEAVY` (`9.5m × 2.45m`, `max_accel = 1.2`, `comfort_decel = 1.8`, `max_decel = 4.5`, `min_gap = 2.6m`, `speed_factor = 0.80`, `can_overtake = false`), stamped deterministically at spawn.
    - Scale merge lengths (~1.8×) and spawn clearance (`v.length + 3.5m`), read per-vehicle stats in `VehicleDriver` and `JunctionReservationManager`, guard short exit ramps (<10m) against permanent truck deadlock, and render two `MultiMeshInstance3D` batches.

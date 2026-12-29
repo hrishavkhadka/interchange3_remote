@@ -40,8 +40,8 @@
 - **Edited connector ribbons (`T`):** Bright Green (in selected phase or live `ACTIVE_GREEN`), Cyan/Teal (`Always Green`, remaining Cyan/Teal through `START_BUFFER`), Orange (`! N unassigned` active connector—check this after enabling U-turns on a junction with a custom light plan), dim Red (inactive or `START_BUFFER` regular connectors in deselected live view), dim Gray (unselected regular connectors while editing a phase), Red/Mint hover toggle (active only when a phase or `Always Green` box is selected).
 - **Phase box borders (Control Tray):** 2px glowing Bright Green (live active `ACTIVE_GREEN`), 2px glowing Amber (live active `START_BUFFER`), 2px Sky-Blue (selected for curve editing), 1px Gray (inactive).
 
-### Segment Rules Layer (`G` — Phase 6C)
-- **3D No-Lane-Change icon & segment outline (`SegmentRulesOverlay`):** Click road segments or toggle the panel button to flip `RoadSegment.allow_lane_changes`, switching lane dividers to solid white lines and removing lateral `RouteGraph` transitions on that segment.
+### Segment Rules Layer (`G` — Phase 6C & 6D)
+- **3D No-Lane-Change icon, speed-limit badge & segment outline (`SegmentRulesOverlay`):** Click road segments or use the panel controls to toggle `RoadSegment.allow_lane_changes` (solid white dividers, lateral `RouteGraph` links removed) and set `RoadSegment.speed_limit_kmh` (`Default` = `14.0 m/s` / ~50 km/h, or `30 / 50 / 70 / 90 / 110 / 130 km/h`).
 
 ### Traffic Simulation Layer (Phase 5+)
 - **Vehicle State Colors:**
@@ -72,8 +72,9 @@
 - **Mixed-destination queue discharge:** Queued followers roll smoothly behind committed leaders even when exiting onto different (non-conflicting) junction connectors.
 - **Signal legal-wait safety (Verified in `test_phase6_signals.gd`):** Vehicles legally stopped on `RED` (`is_signal_held`) or dwelling at `STOP` (`is_stop_dwelling`) must stay free of `stuck_timer`, `STUCK` display, and deadlock recovery.
 - **Keep-Clear & No-Lane-Change (Verified in `test_phase6c_controls.gd`):** Queued vehicles inside a Keep-Clear junction never telescope; No-Lane-Change persists across mid-segment splits and Undo/Redo.
-- **Opt-In U-Turns (Verified in Sandbox):** Vehicles take U-turns when needed to reach a distinct destination endpoint (`S1 != S2`); same-endpoint loops (`A -> U-turn -> A`) intentionally do not spawn. When enabling U-turns on a junction with an existing custom signal plan, verify the new U-turn curve is assigned to a phase or `Always Green` (otherwise it stays `RED` / unassigned).
-- **Performance budget:** High-volume Test 5B must remain well below `16.6ms`/tick across all Phase 6D–6E additions.
-- **Upcoming Phase 6D–6E Watchlist:**
-  - *6D Part 2 — Variable Speed Limits:* Scale braking, reservation, and signal lookaheads by $v^2 / (2 a_{\text{comfort}})$ across multiple tracks so 100+ kph cars stop smoothly for slower ramps and instant-RED flips.
-  - *6E — Heavy Vehicles:* Scale merge lengths (~1.8×) and spawn clearance (`v.length + 3.5m`), and confirm 9.5m trucks never deadlock at short exit ramps.
+- **Opt-In U-Turns & Variable Speed Limits (Phase 6D):**
+  - Vehicles take U-turns (`u_turn_max_speed = 4.2`, `route_u_turn_penalty_sec = 6.0`) when needed to reach a distinct destination endpoint (`S1 != S2`); `origin == destination` loops intentionally do not spawn. Verify newly enabled U-turns on custom signal plans are assigned to a phase or `Always Green`.
+  - Confirm `split_segment_at_t()` carries `speed_limit_kmh` onto both split halves and `_sample_effective_speed_limit()` decelerates smoothly from `130 km/h` into `30 km/h` ramps and U-turns.
+  - **Open 6D Watchlist:** `_compute_approach_distances()` still caps `d_approach = 38.0m` (~59 km/h) and `d_commit = 16.0m` (~46 km/h). Verify `130 km/h` -> steady `RED` / `STOP` braking and add `test_phase6d_*.gd` before closing Phase 6D completely.
+- **Performance budget:** High-volume Test 5B must remain well below `16.6ms`/tick across all Phase 6E additions.
+- **Phase 6E Watchlist:** Scale merge lengths (~1.8×) and spawn clearance (`v.length + 3.5m`), and confirm 9.5m trucks never deadlock at short exit ramps.
