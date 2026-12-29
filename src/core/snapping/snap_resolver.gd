@@ -8,13 +8,66 @@ extends RefCounted
 #     "p0": Vector3, "p1": Vector3, "p2": Vector3, "p3": Vector3,
 #     "lanes": Array of {"index": int, "lateral_offset": float}
 #   }
-# Input dictionaries expected for candidates:
-# - nodes: Array of {"id": String, "pos": Vector3}
-# - segments: Array of {
-#     "id": String,
-#     "p0": Vector3, "p1": Vector3, "p2": Vector3, "p3": Vector3,
-#     "lanes": Array of {"index": int, "lateral_offset": float}
-#   }
+
+static func _estimate_curve_samples(
+	p0: Vector3,
+	p1: Vector3,
+	p2: Vector3,
+	p3: Vector3,
+	min_samples: int = 24,
+	max_samples: int = 96,
+	step_m: float = 6.0
+) -> int:
+	var approx_len: float = (
+		Vector2(p1.x - p0.x, p1.z - p0.z).length()
+		+ Vector2(p2.x - p1.x, p2.z - p1.z).length()
+		+ Vector2(p3.x - p2.x, p3.z - p2.z).length()
+	)
+	return clampi(int(ceil(approx_len / maxf(step_m, 1.0))), min_samples, max_samples)
+
+static func _sample_bezier_polyline(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, samples: int) -> PackedVector3Array:
+	var pts := PackedVector3Array()
+	pts.resize(samples + 1)
+	var inv_n: float = 1.0 / float(maxi(samples, 1))
+	for i in range(samples + 1):
+		pts[i] = Bezier4.eval_point(p0, p1, p2, p3, float(i) * inv_n)
+	return pts
+
+static func _closest_point_on_polyline_xz(raw_2d: Vector2, pts: PackedVector3Array) -> Dictionary:
+	var n: int = pts.size()
+	if n == 0:
+		return {"found": false}
+	if n == 1:
+		var p0: Vector2 = Vector2(pts[0].x, pts[0].z)
+		return {"found": true, "dist": raw_2d.distance_to(p0), "pt": p0, "t": 0.0}
+
+	var best_d_sq: float = INF
+	var best_pt: Vector2 = Vector2.ZERO
+	var best_t: float = 0.0
+	var seg_count: float = float(n - 1)
+
+	for i in range(n - 1):
+		var a: Vector2 = Vector2(pts[i].x, pts[i].z)
+		var b: Vector2 = Vector2(pts[i + 1].x, pts[i + 1].z)
+		var ab: Vector2 = b - a
+		var ab_sq: float = ab.length_squared()
+		var frac: float = 0.0
+		if ab_sq > 0.000001:
+			frac = clampf((raw_2d - a).dot(ab) / ab_sq, 0.0, 1.0)
+		var proj: Vector2 = a + ab * frac
+		var d_sq: float = raw_2d.distance_squared_to(proj)
+		if d_sq < best_d_sq:
+			best_d_sq = d_sq
+			best_pt = proj
+			best_t = (float(i) + frac) / seg_count
+
+	return {
+		"found": true,
+		"dist": sqrt(best_d_sq),
+		"pt": best_pt,
+		"t": clampf(best_t, 0.0, 1.0)
+	}
+
 static func resolve(
 	raw_pos: Vector3,
 	config: SnapConfig,
@@ -53,7 +106,7 @@ static func resolve(
 			r.label = "NODE:%s" % r.target_id
 			return r
 
-	# 2. LANE & 3. SEGMENT (sampled curve lookup)
+	# 2. LANE & 3. SEGMENT (continuous polyline projection with length-adaptive sampling)
 	var check_lane: bool = config.is_active(SnapResult.SnapType.LANE)
 	var check_seg: bool = config.is_active(SnapResult.SnapType.SEGMENT)
 	if check_lane or check_seg:
@@ -69,22 +122,24 @@ static func resolve(
 			var p1: Vector3 = seg.get("p1", Vector3.ZERO)
 			var p2: Vector3 = seg.get("p2", Vector3.ZERO)
 			var p3: Vector3 = seg.get("p3", Vector3.ZERO)
-			var samples: int = 32
+			var samples: int = _estimate_curve_samples(p0, p1, p2, p3, 24, 96, 6.0)
 
 			if check_seg:
-				for i in range(samples + 1):
-					var t: float = float(i) / float(samples)
-					var pt: Vector3 = Bezier4.eval_point(p0, p1, p2, p3, t)
-					var d: float = Vector2(flat_raw.x - pt.x, flat_raw.z - pt.z).length()
+				var center_pts: PackedVector3Array = _sample_bezier_polyline(p0, p1, p2, p3, samples)
+				var hit_s: Dictionary = _closest_point_on_polyline_xz(raw_2d, center_pts)
+				if bool(hit_s.get("found", false)):
+					var d: float = float(hit_s["dist"])
 					if d <= best_seg_dist:
 						best_seg_dist = d
+						var t_hit: float = float(hit_s["t"])
+						var exact_pt: Vector3 = Bezier4.eval_point(p0, p1, p2, p3, t_hit)
 						var sr := SnapResult.new()
 						sr.snapped = true
 						sr.snap_type = SnapResult.SnapType.SEGMENT
-						sr.position = Vector3(pt.x, flat_raw.y, pt.z)
+						sr.position = Vector3(exact_pt.x, flat_raw.y, exact_pt.z)
 						sr.target_id = str(seg.get("id", ""))
-						sr.curve_t = t
-						sr.label = "SEG:%s(t=%.2f)" % [sr.target_id, t]
+						sr.curve_t = t_hit
+						sr.label = "SEG:%s(t=%.2f)" % [sr.target_id, t_hit]
 						best_seg_res = sr
 
 			if check_lane:
@@ -94,18 +149,19 @@ static func resolve(
 					var l_idx: int = int(l_info.get("index", -1))
 					var lat_off: float = float(l_info.get("lateral_offset", 0.0))
 					var lane_pts: PackedVector3Array = BezierPlacement.offset_curve_points(p0, p1, p2, p3, lat_off, samples)
-					for i in range(lane_pts.size()):
-						var lpt: Vector3 = lane_pts[i]
-						var d: float = Vector2(flat_raw.x - lpt.x, flat_raw.z - lpt.z).length()
-						if d <= best_lane_dist:
-							best_lane_dist = d
+					var hit_l: Dictionary = _closest_point_on_polyline_xz(raw_2d, lane_pts)
+					if bool(hit_l.get("found", false)):
+						var d_l: float = float(hit_l["dist"])
+						if d_l <= best_lane_dist:
+							best_lane_dist = d_l
+							var pt_l: Vector2 = hit_l["pt"]
 							var lr := SnapResult.new()
 							lr.snapped = true
 							lr.snap_type = SnapResult.SnapType.LANE
-							lr.position = Vector3(lpt.x, flat_raw.y, lpt.z)
+							lr.position = Vector3(pt_l.x, flat_raw.y, pt_l.y)
 							lr.target_id = str(seg.get("id", ""))
 							lr.lane_index = l_idx
-							lr.curve_t = float(i) / float(samples)
+							lr.curve_t = float(hit_l["t"])
 							lr.label = "LANE:%s[L%d]" % [lr.target_id, l_idx]
 							best_lane_res = lr
 
@@ -138,12 +194,13 @@ static func resolve(
 				var sp1: Vector3 = seg.get("p1", Vector3.ZERO)
 				var sp2: Vector3 = seg.get("p2", Vector3.ZERO)
 				var sp3: Vector3 = seg.get("p3", Vector3.ZERO)
-				for sample_i in range(17):
-					var st: float = float(sample_i) / 16.0
-					var spt: Vector3 = Bezier4.eval_point(sp0, sp1, sp2, sp3, st)
-					var d_ref: float = Vector2(ref_pt.x - spt.x, ref_pt.z - spt.z).length()
+				var ref_samples: int = _estimate_curve_samples(sp0, sp1, sp2, sp3, 16, 64, 10.0)
+				var ref_pts: PackedVector3Array = _sample_bezier_polyline(sp0, sp1, sp2, sp3, ref_samples)
+				var hit_ref: Dictionary = _closest_point_on_polyline_xz(ref_2d, ref_pts)
+				if bool(hit_ref.get("found", false)):
+					var d_ref: float = float(hit_ref["dist"])
 					if d_ref <= best_ref_dist:
-						var tan3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, st)
+						var tan3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, float(hit_ref["t"]))
 						var tan2: Vector2 = Vector2(tan3.x, tan3.z)
 						if tan2.length_squared() > 0.0001:
 							best_ref_dist = d_ref
@@ -230,25 +287,20 @@ static func resolve(
 					rays.append({"origin": p3_2d, "dir": perp1, "max_len": 24.0, "label": "NODE_PERP_GUIDE", "is_anchor": false})
 					rays.append({"origin": p3_2d, "dir": -perp1, "max_len": 24.0, "label": "NODE_PERP_GUIDE", "is_anchor": false})
 
-			var best_mid_d: float = 20.0
-			var best_mid_pt: Vector2 = Vector2.ZERO
-			var best_mid_tan: Vector2 = Vector2.ZERO
-			for i in range(1, 16):
-				var st: float = float(i) / 16.0
-				var spt: Vector3 = Bezier4.eval_point(sp0, sp1, sp2, sp3, st)
-				var s2: Vector2 = Vector2(spt.x, spt.z)
-				var d_mid: float = raw_2d.distance_to(s2)
-				if d_mid <= best_mid_d:
-					var mt3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, st)
+			var mid_samples: int = _estimate_curve_samples(sp0, sp1, sp2, sp3, 16, 64, 10.0)
+			var mid_pts: PackedVector3Array = _sample_bezier_polyline(sp0, sp1, sp2, sp3, mid_samples)
+			var hit_mid: Dictionary = _closest_point_on_polyline_xz(raw_2d, mid_pts)
+			if bool(hit_mid.get("found", false)) and float(hit_mid["dist"]) <= 20.0:
+				var mt: float = float(hit_mid["t"])
+				if mt > 0.02 and mt < 0.98:
+					var mt3: Vector3 = Bezier4.eval_unit_tangent(sp0, sp1, sp2, sp3, mt)
 					var mt2: Vector2 = Vector2(mt3.x, mt3.z)
 					if mt2.length_squared() > 0.0001:
-						best_mid_d = d_mid
-						best_mid_pt = s2
-						best_mid_tan = mt2.normalized()
-			if best_mid_tan != Vector2.ZERO:
-				var m_perp: Vector2 = Vector2(-best_mid_tan.y, best_mid_tan.x)
-				rays.append({"origin": best_mid_pt, "dir": m_perp, "max_len": 20.0, "label": "SEG_PERP_GUIDE", "is_anchor": false})
-				rays.append({"origin": best_mid_pt, "dir": -m_perp, "max_len": 20.0, "label": "SEG_PERP_GUIDE", "is_anchor": false})
+						var best_mid_tan: Vector2 = mt2.normalized()
+						var best_mid_pt: Vector2 = hit_mid["pt"]
+						var m_perp: Vector2 = Vector2(-best_mid_tan.y, best_mid_tan.x)
+						rays.append({"origin": best_mid_pt, "dir": m_perp, "max_len": 20.0, "label": "SEG_PERP_GUIDE", "is_anchor": false})
+						rays.append({"origin": best_mid_pt, "dir": -m_perp, "max_len": 20.0, "label": "SEG_PERP_GUIDE", "is_anchor": false})
 
 		# 5c. If angle snap matched, try intersecting angle ray with non-anchor guideline rays
 		if angle_res != null:

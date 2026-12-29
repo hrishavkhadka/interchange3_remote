@@ -168,6 +168,8 @@ func has_approaching_priority_conflict(v: VehicleAgent, conn_key: String) -> boo
 		var other_v: VehicleAgent = w["v"]
 		if other_v == v:
 			continue
+		if other_v.speed < 0.5 and other_v.stuck_timer >= 5.0:
+			continue
 		var ok: String = str(w["conn_key"])
 		if not other_role_map.has(ok):
 			continue

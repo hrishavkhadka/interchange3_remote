@@ -90,6 +90,8 @@ static func compute_default_connections(
 		var port: ConnectionPort = leg_entries[leg_i]["port"]
 		var mouth: Dictionary = mouth_data[leg_i]
 		var out_cut: Vector2 = mouth["out_cut"]
+		var out_port_raw: Vector2 = leg_entries[leg_i].get("out_dir", port.out_dir)
+		var out_port: Vector2 = out_port_raw.normalized() if out_port_raw.length_squared() > 0.000001 else out_cut
 
 		var in_lanes: Array[Dictionary] = get_sorted_port_lanes(port, mouth, true)
 		if not in_lanes.is_empty():
@@ -100,6 +102,7 @@ static func compute_default_connections(
 				"leg_idx": leg_i,
 				"port_id": port.id,
 				"out_cut": out_cut,
+				"out_port": out_port,
 				"lanes": in_lanes,
 				"num_lanes": in_lanes.size(),
 				"commits": 0
@@ -114,6 +117,7 @@ static func compute_default_connections(
 				"leg_idx": leg_i,
 				"port_id": port.id,
 				"out_cut": out_cut,
+				"out_port": out_port,
 				"lanes": out_lanes,
 				"num_lanes": out_lanes.size(),
 				"commits": 0
@@ -140,7 +144,8 @@ static func compute_default_connections(
 	for e_i in range(n_e):
 		var e_rec: Dictionary = entries[e_i]
 		var e_leg: int = int(e_rec["leg_idx"])
-		var out_e: Vector2 = e_rec["out_cut"]
+		var out_e_cut: Vector2 = e_rec["out_cut"]
+		var out_e_port: Vector2 = e_rec["out_port"]
 		var e_pid: String = str(e_rec["port_id"])
 
 		for x_i in range(n_x):
@@ -151,8 +156,11 @@ static func compute_default_connections(
 				continue
 
 			if n_legs >= 3:
-				var out_x: Vector2 = x_rec["out_cut"]
-				var arm_deg: float = rad_to_deg(acos(clampf(out_e.dot(out_x), -1.0, 1.0)))
+				var out_x_cut: Vector2 = x_rec["out_cut"]
+				var out_x_port: Vector2 = x_rec["out_port"]
+				var cut_deg: float = rad_to_deg(acos(clampf(out_e_cut.dot(out_x_cut), -1.0, 1.0)))
+				var port_deg: float = rad_to_deg(acos(clampf(out_e_port.dot(out_x_port), -1.0, 1.0)))
+				var arm_deg: float = minf(cut_deg, port_deg)
 				if arm_deg < sharp_arm_angle_deg:
 					matrix[e_i][x_i] = -2
 					sharp_blocked_streams[make_stream_key(e_pid, str(x_rec["port_id"]))] = true
@@ -161,16 +169,18 @@ static func compute_default_connections(
 	for e_i in range(n_e):
 		var has_allowed: bool = false
 		var best_x: int = -1
-		var best_dot: float = 2.0 # lower out_e.dot(out_x) = wider arm angle
-		var out_e: Vector2 = entries[e_i]["out_cut"]
+		var best_dot: float = 2.0 # lower dot = wider arm angle
+		var out_e_cut: Vector2 = entries[e_i]["out_cut"]
+		var out_e_port: Vector2 = entries[e_i]["out_port"]
 		for x_i in range(n_x):
 			var cell: int = matrix[e_i][x_i]
 			if cell == 0:
 				has_allowed = true
 				break
 			elif cell == -2:
-				var out_x: Vector2 = exits[x_i]["out_cut"]
-				var d: float = out_e.dot(out_x)
+				var out_x_cut: Vector2 = exits[x_i]["out_cut"]
+				var out_x_port: Vector2 = exits[x_i]["out_port"]
+				var d: float = maxf(out_e_cut.dot(out_x_cut), out_e_port.dot(out_x_port))
 				if d < best_dot:
 					best_dot = d
 					best_x = x_i
@@ -183,15 +193,17 @@ static func compute_default_connections(
 		var has_allowed: bool = false
 		var best_e: int = -1
 		var best_dot: float = 2.0
-		var out_x: Vector2 = exits[x_i]["out_cut"]
+		var out_x_cut: Vector2 = exits[x_i]["out_cut"]
+		var out_x_port: Vector2 = exits[x_i]["out_port"]
 		for e_i in range(n_e):
 			var cell: int = matrix[e_i][x_i]
 			if cell == 0:
 				has_allowed = true
 				break
 			elif cell == -2:
-				var out_e: Vector2 = entries[e_i]["out_cut"]
-				var d: float = out_e.dot(out_x)
+				var out_e_cut: Vector2 = entries[e_i]["out_cut"]
+				var out_e_port: Vector2 = entries[e_i]["out_port"]
+				var d: float = maxf(out_e_cut.dot(out_x_cut), out_e_port.dot(out_x_port))
 				if d < best_dot:
 					best_dot = d
 					best_e = e_i

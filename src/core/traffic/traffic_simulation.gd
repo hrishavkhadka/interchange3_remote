@@ -376,7 +376,14 @@ func _step_single(dt: float) -> void:
 			var j_res: Dictionary = _evaluate_junction_reservation(v, cur_tr, dt)
 			stop_dist = minf(stop_dist, float(j_res["stop_dist"]))
 			junction_speed_cap = minf(junction_speed_cap, float(j_res["speed_cap"]))
-
+			
+		# Multi-junction & mid-merge RED/STOP lookahead (sees past upstream exit ramps,
+		# split segments, and active lane changes so 130 km/h traffic brakes smoothly)
+		var sight_dists: Dictionary = _compute_approach_distances(v.speed)
+		var far_stop: float = _find_upcoming_red_or_stop_dist(v, cur_tr, float(sight_dists["stop_sight"]))
+		if far_stop < stop_dist:
+			stop_dist = far_stop
+			
 		# Independent per-vehicle driving decision
 		var cmd: Dictionary = driver.compute_drive_command(
 			v, track_limit, has_leader, leader_gap, leader_speed, stop_dist, junction_speed_cap, config
@@ -460,8 +467,8 @@ func _try_deadlock_recovery(
 			print("[DEADLOCK RECOVERY] id=%d mid-merge force-crawl (strike=%d)" % [v.id, v.deadlock_recoveries])
 		return
 
-	# Case 2: True prolonged deadlock at mandatory lane-change stop line
-	if mandatory_lc and stop_dist <= 2.5:
+	# Case 2: True prolonged deadlock at mandatory lane-change stop line (or overshot to segment end)
+	if mandatory_lc and (stop_dist <= 2.5 or cur_tr.length - v.s <= 3.0):
 		if v.stuck_timer < wait_thresh:
 			return
 		var tgt_tr: LaneTrack = route_graph.get_track(v.next_track_id())
@@ -472,11 +479,13 @@ func _try_deadlock_recovery(
 		var min_len: float = mandatory_min_smooth_len if tgt_tr.length >= 16.0 \
 			else minf(mandatory_min_smooth_len, maxf(4.5, tgt_tr.length * 0.42))
 
+		var hard_override: bool = v.stuck_timer >= wait_thresh + 3.0
+
 		var fol: Dictionary = _find_prev_on_track(tgt_tr.id, start_s, v)
-		if bool(fol.get("found", false)) and float(fol["speed"]) > 2.0 and float(fol["gap"]) < 12.0:
+		if not hard_override and bool(fol.get("found", false)) and float(fol["speed"]) > 2.0 and float(fol["gap"]) < 12.0:
 			return
 		var lead_t: Dictionary = _find_next_on_track(tgt_tr.id, start_s - 2.0, v)
-		if bool(lead_t.get("found", false)):
+		if not hard_override and bool(lead_t.get("found", false)):
 			var other_v: VehicleAgent = lead_t["v"]
 			var os: float = float(lead_t["s"])
 			if other_v.speed > 1.2 or other_v.is_changing_lanes:
@@ -495,6 +504,31 @@ func _try_deadlock_recovery(
 			total_lane_changes += 1
 			_register_merge_occupancy(v, tgt_tr.id)
 			print("[DEADLOCK RECOVERY] id=%d stalled-merge recovery (strike=%d)" % [v.id, v.deadlock_recoveries])
+		else:
+			# Overshoot fallback: vehicle slid past mandatory deadline toward segment mouth.
+			var rem_tgt: float = tgt_tr.length - 0.25 - start_s
+			if rem_tgt >= 2.2:
+				var short_end: float = minf(tgt_tr.length - 0.25, start_s + minf(rem_tgt, min_len))
+				v.begin_smooth_lane_change(cur_tr.id, tgt_tr, start_s, short_end, true, config)
+				v.lc_force_crawl = true
+				v.speed = maxf(v.speed, deadlock_crawl_speed)
+				v.accel = 0.0
+				v.deadlock_recoveries += 1
+				total_deadlock_recoveries += 1
+				total_lane_changes += 1
+				_register_merge_occupancy(v, tgt_tr.id)
+				print("[DEADLOCK RECOVERY] id=%d short-overshoot merge recovery (strike=%d)" % [v.id, v.deadlock_recoveries])
+			else:
+				v.step_idx += 1
+				v.s = clampf(start_s, 0.0, maxf(tgt_tr.length - 0.35, 0.0))
+				v.speed = maxf(v.speed, deadlock_crawl_speed * 0.5)
+				v.accel = 0.0
+				v.stuck_timer = 0.0
+				v.deadlock_recoveries += 1
+				total_deadlock_recoveries += 1
+				total_lane_changes += 1
+				v.sync_world_pose(route_graph)
+				print("[DEADLOCK RECOVERY] id=%d mouth-overshoot lane step (strike=%d)" % [v.id, v.deadlock_recoveries])
 		return
 
 	# Case 3: Vehicle stalled inside a junction connector -> gentle quarter-length nudge ONLY if no close leader ahead
@@ -1188,7 +1222,8 @@ func _sample_effective_speed_limit(v: VehicleAgent, cur_tr: LaneTrack) -> float:
 	var idx: int = v.step_idx + 1
 
 	while accum_dist < max_lookahead and idx < v.route_track_ids.size() and steps_checked < 12:
-		var nxt_tr: LaneTrack = route_graph.get_track(v.route_track_ids[idx])
+		var cur_idx: int = idx
+		var nxt_tr: LaneTrack = route_graph.get_track(v.route_track_ids[cur_idx])
 		idx += 1
 		if nxt_tr == null:
 			break
@@ -1207,11 +1242,74 @@ func _sample_effective_speed_limit(v: VehicleAgent, cur_tr: LaneTrack) -> float:
 		if pre_brake_v < lim:
 			lim = pre_brake_v
 
+		# Pre-brake for an upcoming mandatory lane-change deadline on a downstream segment
+		# so 130 km/h traffic never overshoots into a short post-ramp segment's stop line.
+		if nxt_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE and idx < v.route_track_ids.size():
+			var after_tr: LaneTrack = route_graph.get_track(v.route_track_ids[idx])
+			if after_tr != null and after_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE and after_tr.segment_id == nxt_tr.segment_id:
+				var down_lcs: int = _count_consecutive_mandatory_lcs_from(v, cur_idx)
+				var down_dl: float = _compute_mandatory_deadline(nxt_tr, down_lcs)
+				var dist_to_dl: float = accum_dist + down_dl
+				if dist_to_dl < max_lookahead:
+					var dl_brake_v: float = sqrt(2.0 * safe_decel * maxf(dist_to_dl - 1.5, 0.0))
+					if dl_brake_v < lim:
+						lim = dl_brake_v
+
 		accum_dist += nxt_tr.length
 		prev_tr = nxt_tr
 		steps_checked += 1
 
 	return lim
+
+func _find_upcoming_red_or_stop_dist(v: VehicleAgent, cur_tr: LaneTrack, max_dist: float) -> float:
+	var accum_dist: float = 0.0
+	var prev_tr: LaneTrack = cur_tr
+	var idx: int = v.step_idx + 1
+
+	if v.is_changing_lanes:
+		var tgt_tr: LaneTrack = route_graph.get_track(v.lc_target_track_id)
+		if tgt_tr == null:
+			return INF
+		accum_dist = maxf(tgt_tr.length - v.lc_projected_target_s(), 0.0)
+		prev_tr = tgt_tr
+		if idx < v.route_track_ids.size() and v.route_track_ids[idx] == tgt_tr.id:
+			idx += 1
+	else:
+		accum_dist = maxf(cur_tr.length - v.s, 0.0)
+
+	var steps_checked: int = 0
+	var emerg_stop_dist: float = (v.speed * v.speed) / (2.0 * config.max_decel) + 0.6
+
+	while accum_dist <= max_dist and idx < v.route_track_ids.size() and steps_checked < 12:
+		var nxt_tr: LaneTrack = route_graph.get_track(v.route_track_ids[idx])
+		idx += 1
+		if nxt_tr == null:
+			break
+
+		if (
+			nxt_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE
+			and prev_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE
+			and nxt_tr.segment_id == prev_tr.segment_id
+		):
+			prev_tr = nxt_tr
+			continue
+
+		if nxt_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR:
+			if not (v.is_committed_to_junction and v.reserved_conn_key == nxt_tr.conn_key):
+				var can_stop: bool = (v.speed < 1.0) or (accum_dist >= emerg_stop_dist)
+				if can_stop:
+					var sig_state: int = signals.get_signal_state(nxt_tr.conn_key)
+					if sig_state == TrafficSignalController.SignalState.RED:
+						return maxf(accum_dist - 0.5, 0.0)
+					var nid: String = reservations.get_node_id_for_connector(nxt_tr.conn_key)
+					if reservations.connector_requires_stop_sign(nxt_tr.conn_key) and v.stopped_at_node_id != nid:
+						return maxf(accum_dist - 0.5, 0.0)
+
+		accum_dist += nxt_tr.length
+		prev_tr = nxt_tr
+		steps_checked += 1
+
+	return INF
 
 # =============================================================================
 # Lane Changing (Rigorous Swept-Corridor Entry + Early Seek + Eligible Overtake)
