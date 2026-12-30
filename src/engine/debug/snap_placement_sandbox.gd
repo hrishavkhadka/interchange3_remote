@@ -122,10 +122,45 @@ var _btn_tool_signals: Button = null
 var _rules_overlay: SegmentRulesOverlay = null
 var _btn_tool_rules: Button = null
 
+# Map Save / Load Tray UI
+var _saves_panel: PanelContainer = null
+var _saves_tray_btn: Button = null
+var _save_name_edit: LineEdit = null
+var _saves_option: OptionButton = null
+var _saves_status_label: Label = null
+var _saves_items: Array[Dictionary] = []
+
+# Connector Tool Junction Presets UI & live Rotate/Flip session
+var _cp_box: VBoxContainer = null
+var _cp_name_edit: LineEdit = null
+var _cp_option: OptionButton = null
+var _cp_scope_option: OptionButton = null
+var _cp_btn_apply: Button = null
+var _cp_btn_rotate: Button = null
+var _cp_btn_flip: Button = null
+var _cp_btn_delete: Button = null
+var _cp_status_label: Label = null
+
+var _cp_items: Array[Dictionary] = []
+var _cp_valid_orients: Array[Dictionary] = []
+var _cp_orient_idx: int = 0
+var _cp_last_node_id: String = ""
+var _cp_status_text: String = ""
+
+var _cp_session_active: bool = false
+var _cp_session_node_id: String = ""
+var _cp_session_preset: Dictionary = {}
+var _cp_session_pre_dict: Dictionary = {}
+var _cp_last_applied_sig: String = ""
+var _cp_session_apply_lanes: bool = true
+var _cp_session_apply_controls: bool = false
+
 func _ready() -> void:
 	_setup_lighting_and_ground()
 	_setup_camera()
 	_setup_ui_trays()
+	_setup_saves_tray()
+	_setup_connector_preset_row()
 	_seed_sample_network()
 
 	_mesh_instance.mesh = _line_mesh
@@ -1028,6 +1063,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			if k_event.shift_pressed:
 				if _graph.redo():
 					_validate_edit_junction()
+					_cp_clear_session()
 					_sync_connector_panel()
 					if _control_overlay != null:
 						_control_overlay.on_graph_replaced_or_undone()
@@ -1056,6 +1092,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				_rebuild_visuals()
 			elif _graph.undo():
 				_validate_edit_junction()
+				_cp_clear_session()
 				_sync_connector_panel()
 				if _control_overlay != null:
 					_control_overlay.on_graph_replaced_or_undone()
@@ -1068,6 +1105,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif k_event.ctrl_pressed and k_event.keycode == KEY_Y:
 			if _graph.redo():
 				_validate_edit_junction()
+				_cp_clear_session()
 				_sync_connector_panel()
 				if _control_overlay != null:
 					_control_overlay.on_graph_replaced_or_undone()
@@ -2671,6 +2709,8 @@ func _sync_connector_panel() -> void:
 
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
 	if node == null:
+		_cp_clear_session()
+		_cp_last_node_id = ""
 		_conn_info_label.text = "Click any Junction or Transition to edit lane connectors"
 		_btn_conn_reset.disabled = true
 		if _btn_conn_autofill != null:
@@ -2678,7 +2718,12 @@ func _sync_connector_panel() -> void:
 		if _btn_conn_uturn != null:
 			_btn_conn_uturn.set_pressed_no_signal(false)
 			_btn_conn_uturn.disabled = true
+		if _cp_box != null:
+			_cp_box.visible = false
 		return
+
+	if _cp_session_active and _cp_session_node_id != node.id:
+		_cp_clear_session()
 
 	var active_cnt: int = node.active_lane_connections.size()
 	var total_cnt: int = node.all_lane_connections.size()
@@ -2710,6 +2755,10 @@ func _sync_connector_panel() -> void:
 	if _btn_conn_uturn != null:
 		_btn_conn_uturn.set_pressed_no_signal(node.allow_u_turns)
 		_btn_conn_uturn.disabled = (node.port_ids.size() < 2)
+
+	if _cp_box != null:
+		_cp_box.visible = true
+		_sync_cp_row(node)
 
 func _on_conn_autofill_pressed() -> void:
 	if _edit_junction_id.is_empty():
@@ -3004,6 +3053,9 @@ func _set_active_tool(tool: ActiveTool) -> void:
 	_hover_connector.clear()
 	if tool != ActiveTool.CONNECTOR:
 		_edit_junction_id = ""
+		_cp_clear_session()
+	else:
+		_refresh_cp_list()
 	if _control_overlay != null:
 		_control_overlay.set_tool_active(tool == ActiveTool.SIGNALS)
 	if _rules_overlay != null:
@@ -3160,3 +3212,636 @@ func _draw_junction_debug_overlay(node: JunctionNode) -> void:
 				_add_line(base_3, tip_3, acol)
 				_add_line(tip_3, tip_3 - dir_3 * 0.4 - right_3 * 0.3, acol)
 				_add_line(tip_3, tip_3 - dir_3 * 0.4 + right_3 * 0.3, acol)
+
+# ------------------------------------------------------------------
+# Map Save / Load Tray (user://saves/*.json)
+# ------------------------------------------------------------------
+
+func _setup_saves_tray() -> void:
+	if _hud_layer == null:
+		return
+
+	_saves_tray_btn = Button.new()
+	_saves_tray_btn.text = "Saves Tray"
+	_saves_tray_btn.focus_mode = Control.FOCUS_NONE
+	_saves_tray_btn.anchor_left = 1.0
+	_saves_tray_btn.anchor_right = 1.0
+	_saves_tray_btn.offset_left = -120.0
+	_saves_tray_btn.offset_right = -12.0
+	_saves_tray_btn.offset_top = 268.0
+	_saves_tray_btn.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_saves_tray_btn.visible = true
+	_saves_tray_btn.pressed.connect(_set_saves_tray_minimized.bind(false))
+	_hud_layer.add_child(_saves_tray_btn)
+
+	_saves_panel = PanelContainer.new()
+	_saves_panel.anchor_left = 1.0
+	_saves_panel.anchor_right = 1.0
+	_saves_panel.offset_left = -228.0
+	_saves_panel.offset_right = -12.0
+	_saves_panel.offset_top = 268.0
+	_saves_panel.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_saves_panel.visible = false
+	_hud_layer.add_child(_saves_panel)
+
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 4)
+	_saves_panel.add_child(vb)
+
+	var hdr := HBoxContainer.new()
+	vb.add_child(hdr)
+	var title := Label.new()
+	title.text = "Map Saves"
+	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hdr.add_child(title)
+	var min_btn := Button.new()
+	min_btn.text = "_"
+	min_btn.focus_mode = Control.FOCUS_NONE
+	min_btn.pressed.connect(_set_saves_tray_minimized.bind(true))
+	hdr.add_child(min_btn)
+
+	var save_row := HBoxContainer.new()
+	vb.add_child(save_row)
+	_save_name_edit = LineEdit.new()
+	_save_name_edit.placeholder_text = "Map name..."
+	_save_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	save_row.add_child(_save_name_edit)
+	var btn_save := Button.new()
+	btn_save.text = "Save"
+	btn_save.focus_mode = Control.FOCUS_NONE
+	btn_save.pressed.connect(_on_save_map_pressed)
+	save_row.add_child(btn_save)
+
+	_saves_option = OptionButton.new()
+	_saves_option.focus_mode = Control.FOCUS_NONE
+	_saves_option.clip_text = true
+	vb.add_child(_saves_option)
+
+	var act_row := HBoxContainer.new()
+	vb.add_child(act_row)
+	var btn_load := Button.new()
+	btn_load.text = "Load"
+	btn_load.focus_mode = Control.FOCUS_NONE
+	btn_load.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	btn_load.pressed.connect(_on_load_map_pressed)
+	act_row.add_child(btn_load)
+	var btn_del := Button.new()
+	btn_del.text = "Del"
+	btn_del.focus_mode = Control.FOCUS_NONE
+	btn_del.pressed.connect(_on_delete_map_pressed)
+	act_row.add_child(btn_del)
+	var btn_ref := Button.new()
+	btn_ref.text = "Refresh"
+	btn_ref.focus_mode = Control.FOCUS_NONE
+	btn_ref.pressed.connect(_refresh_saves_list.bind(""))
+	act_row.add_child(btn_ref)
+
+	_saves_status_label = Label.new()
+	_saves_status_label.text = ""
+	vb.add_child(_saves_status_label)
+
+	_refresh_saves_list()
+
+
+func _set_saves_tray_minimized(minimized: bool) -> void:
+	if _saves_panel != null:
+		_saves_panel.visible = not minimized
+	if _saves_tray_btn != null:
+		_saves_tray_btn.visible = minimized
+	if not minimized:
+		_refresh_saves_list()
+
+
+func _refresh_saves_list(select_file_id: String = "") -> void:
+	if _saves_option == null:
+		return
+	var prev_id: String = select_file_id
+	if prev_id.is_empty() and _saves_option.selected >= 0 and _saves_option.selected < _saves_items.size():
+		prev_id = str(_saves_items[_saves_option.selected].get("file_id", ""))
+
+	_saves_items = NetworkSerializer.list_saves()
+	_saves_option.clear()
+	var sel_idx: int = -1
+	for i in range(_saves_items.size()):
+		var item: Dictionary = _saves_items[i]
+		_saves_option.add_item(str(item.get("name", "?")), i)
+		if str(item.get("file_id", "")) == prev_id:
+			sel_idx = i
+	if not _saves_items.is_empty():
+		_saves_option.select(sel_idx if sel_idx >= 0 else 0)
+
+
+func _capture_sim_settings() -> Dictionary:
+	return {
+		"spawn_rate_per_sec": _traffic_sim.spawner.spawn_rate_per_sec,
+		"max_total_spawns": _traffic_sim.spawner.max_total_spawns,
+		"speed_multiplier": _traffic_sim.speed_multiplier
+	}
+
+
+func _capture_camera_state() -> Dictionary:
+	if _orbit_cam == null:
+		return {}
+	return {
+		"pivot": _orbit_cam._pivot,
+		"yaw": _orbit_cam._yaw,
+		"pitch": _orbit_cam._pitch,
+		"distance": _orbit_cam._distance
+	}
+
+
+func _apply_loaded_map_payload(payload: Dictionary) -> bool:
+	_draft_points.clear()
+	_first_point_guided = false
+	_draft_start_snap = null
+	_invalidate_preview_cache()
+	_dragging_edge = false
+	_drag_preview_delta = 0
+	_hover_seg_id = ""
+	_hover_edge.clear()
+	_cancel_connector_drag()
+	_edit_junction_id = ""
+	_hover_conn_junction_id = ""
+	_hover_lane_node.clear()
+	_hover_connector.clear()
+	_cp_clear_session()
+
+	if not NetworkSerializer.apply_payload_to_graph(_graph, payload):
+		return false
+
+	_traffic_sim.running = false
+	_traffic_sim.clear_vehicles()
+	var sim_cfg: Dictionary = payload.get("sim", {}) if typeof(payload.get("sim", {})) == TYPE_DICTIONARY else {}
+	if not sim_cfg.is_empty():
+		_traffic_sim.spawner.spawn_rate_per_sec = maxf(0.0, float(sim_cfg.get("spawn_rate_per_sec", 2.0)))
+		_traffic_sim.spawner.max_total_spawns = maxi(0, int(sim_cfg.get("max_total_spawns", 0)))
+		_traffic_sim.speed_multiplier = clampf(float(sim_cfg.get("speed_multiplier", 1.0)), 0.1, 20.0)
+		if _spin_traffic_limit != null:
+			_spin_traffic_limit.set_value_no_signal(float(_traffic_sim.spawner.max_total_spawns))
+
+	var cam_cfg: Dictionary = payload.get("camera", {}) if typeof(payload.get("camera", {})) == TYPE_DICTIONARY else {}
+	if _orbit_cam != null and not cam_cfg.is_empty():
+		_orbit_cam._pivot = cam_cfg.get("pivot", _orbit_cam._pivot)
+		_orbit_cam._yaw = float(cam_cfg.get("yaw", _orbit_cam._yaw))
+		_orbit_cam._pitch = float(cam_cfg.get("pitch", _orbit_cam._pitch))
+		_orbit_cam._distance = clampf(
+			float(cam_cfg.get("distance", _orbit_cam._distance)),
+			_orbit_cam.min_distance,
+			_orbit_cam.max_distance
+		)
+		_orbit_cam._apply()
+
+	_validate_edit_junction()
+	_sync_connector_panel()
+	if _control_overlay != null:
+		_control_overlay.on_graph_replaced_or_undone()
+	if _rules_overlay != null:
+		_rules_overlay.on_graph_replaced_or_undone()
+	_notify_traffic_graph_changed()
+	_rebuild_visuals()
+	return true
+
+
+func _on_save_map_pressed() -> void:
+	var raw_name: String = _save_name_edit.text.strip_edges()
+	if raw_name.is_empty():
+		_saves_status_label.text = "Enter a map name"
+		return
+	var res: Dictionary = NetworkSerializer.save_to_file(
+		_graph,
+		raw_name,
+		_capture_sim_settings(),
+		_capture_camera_state()
+	)
+	if bool(res.get("ok", false)):
+		_saves_status_label.text = "Saved '%s'" % str(res.get("name", raw_name))
+		_refresh_saves_list(str(res.get("name", "")))
+	else:
+		_saves_status_label.text = "Save failed"
+		print("[SAVE] Error: ", str(res.get("error", "")))
+
+
+func _on_load_map_pressed() -> void:
+	if _saves_option == null or _saves_items.is_empty():
+		_saves_status_label.text = "No saves found"
+		return
+	var idx: int = _saves_option.selected
+	if idx < 0 or idx >= _saves_items.size():
+		return
+	var entry: Dictionary = _saves_items[idx]
+	var path: String = str(entry.get("path", ""))
+	var res: Dictionary = NetworkSerializer.load_from_path(path)
+	if not bool(res.get("ok", false)):
+		_saves_status_label.text = "Load failed"
+		print("[LOAD] Error: ", str(res.get("error", "")))
+		return
+	var payload: Dictionary = res.get("payload", {})
+	if _apply_loaded_map_payload(payload):
+		_saves_status_label.text = "Loaded '%s'" % str(entry.get("name", ""))
+		_save_name_edit.text = str(entry.get("name", ""))
+		print("[LOAD] Loaded '", str(entry.get("name", "")), "' | ", _graph.debug_summary())
+	else:
+		_saves_status_label.text = "Invalid save data"
+
+
+func _on_delete_map_pressed() -> void:
+	if _saves_option == null or _saves_items.is_empty():
+		return
+	var idx: int = _saves_option.selected
+	if idx < 0 or idx >= _saves_items.size():
+		return
+	var entry: Dictionary = _saves_items[idx]
+	var file_id: String = str(entry.get("file_id", ""))
+	var res: Dictionary = NetworkSerializer.delete_save(file_id)
+	if bool(res.get("ok", false)):
+		_saves_status_label.text = "Deleted '%s'" % str(entry.get("name", ""))
+	else:
+		_saves_status_label.text = "Delete failed"
+	_refresh_saves_list()
+
+
+# ------------------------------------------------------------------
+# Connector Tool Junction Presets (Save / Apply / Live Rotate & Flip)
+# ------------------------------------------------------------------
+
+func _setup_connector_preset_row() -> void:
+	if _conn_panel == null or _conn_panel.get_child_count() == 0:
+		return
+	var c_vbox: VBoxContainer = _conn_panel.get_child(0) as VBoxContainer
+	if c_vbox == null:
+		return
+
+	_cp_box = VBoxContainer.new()
+	_cp_box.add_theme_constant_override("separation", 3)
+	_cp_box.visible = false
+	c_vbox.add_child(_cp_box)
+
+	var row1 := HBoxContainer.new()
+	row1.add_theme_constant_override("separation", 4)
+	_cp_box.add_child(row1)
+
+	var lbl := Label.new()
+	lbl.text = "Preset:"
+	row1.add_child(lbl)
+
+	_cp_name_edit = LineEdit.new()
+	_cp_name_edit.placeholder_text = "Name..."
+	_cp_name_edit.custom_minimum_size = Vector2(96.0, 0.0)
+	row1.add_child(_cp_name_edit)
+
+	var btn_save := Button.new()
+	btn_save.focus_mode = Control.FOCUS_NONE
+	btn_save.text = "Save"
+	btn_save.pressed.connect(_on_cp_save_pressed)
+	row1.add_child(btn_save)
+
+	_cp_option = OptionButton.new()
+	_cp_option.focus_mode = Control.FOCUS_NONE
+	_cp_option.custom_minimum_size = Vector2(150.0, 0.0)
+	_cp_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_cp_option.clip_text = true
+	_cp_option.item_selected.connect(_on_cp_selected)
+	row1.add_child(_cp_option)
+
+	_cp_btn_delete = Button.new()
+	_cp_btn_delete.focus_mode = Control.FOCUS_NONE
+	_cp_btn_delete.text = "Del"
+	_cp_btn_delete.pressed.connect(_on_cp_delete_pressed)
+	row1.add_child(_cp_btn_delete)
+
+	var row2 := HBoxContainer.new()
+	row2.add_theme_constant_override("separation", 4)
+	_cp_box.add_child(row2)
+
+	_cp_scope_option = OptionButton.new()
+	_cp_scope_option.focus_mode = Control.FOCUS_NONE
+	_cp_scope_option.add_item("Lanes Only", 0)
+	_cp_scope_option.add_item("Both", 1)
+	_cp_scope_option.add_item("Signals Only", 2)
+	_cp_scope_option.select(0)
+	_cp_scope_option.item_selected.connect(_on_cp_scope_changed)
+	row2.add_child(_cp_scope_option)
+
+	_cp_btn_apply = Button.new()
+	_cp_btn_apply.focus_mode = Control.FOCUS_NONE
+	_cp_btn_apply.text = "Apply"
+	_cp_btn_apply.pressed.connect(_on_cp_apply_pressed)
+	row2.add_child(_cp_btn_apply)
+
+	_cp_btn_rotate = Button.new()
+	_cp_btn_rotate.focus_mode = Control.FOCUS_NONE
+	_cp_btn_rotate.text = "Rotate"
+	_cp_btn_rotate.pressed.connect(_on_cp_rotate_pressed)
+	row2.add_child(_cp_btn_rotate)
+
+	_cp_btn_flip = Button.new()
+	_cp_btn_flip.focus_mode = Control.FOCUS_NONE
+	_cp_btn_flip.text = "Flip"
+	_cp_btn_flip.pressed.connect(_on_cp_flip_pressed)
+	row2.add_child(_cp_btn_flip)
+
+	_cp_status_label = Label.new()
+	_cp_status_label.text = ""
+	_cp_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row2.add_child(_cp_status_label)
+
+	_refresh_cp_list()
+
+
+func _refresh_cp_list(select_file_id: String = "") -> void:
+	if _cp_option == null:
+		return
+	var prev_id: String = select_file_id
+	if prev_id.is_empty():
+		var cur_entry: Dictionary = _get_selected_cp_entry()
+		prev_id = str(cur_entry.get("file_id", ""))
+
+	_cp_items = JunctionPreset.list_presets()
+	_cp_option.clear()
+	var sel_idx: int = -1
+	for i in range(_cp_items.size()):
+		var item: Dictionary = _cp_items[i]
+		_cp_option.add_item(str(item.get("name", "?")), i)
+		if str(item.get("file_id", "")) == prev_id:
+			sel_idx = i
+	if not _cp_items.is_empty():
+		_cp_option.select(sel_idx if sel_idx >= 0 else 0)
+	_cp_last_node_id = ""
+
+
+func _get_selected_cp_entry() -> Dictionary:
+	if _cp_option == null or _cp_items.is_empty():
+		return {}
+	var idx: int = _cp_option.selected
+	if idx < 0 or idx >= _cp_items.size():
+		return {}
+	return _cp_items[idx]
+
+
+func _cp_clear_session() -> void:
+	_cp_session_active = false
+	_cp_session_node_id = ""
+	_cp_session_preset.clear()
+	_cp_session_pre_dict.clear()
+	_cp_last_applied_sig = ""
+
+
+func _sync_cp_row(node: JunctionNode) -> void:
+	if _cp_option == null or node == null:
+		return
+
+	var node_changed: bool = (_cp_last_node_id != node.id)
+	for i in range(_cp_items.size()):
+		var item: Dictionary = _cp_items[i]
+		var preset_d: Dictionary = item.get("preset", {})
+		var orients: Array[Dictionary] = JunctionPreset.find_valid_orientations(preset_d, node, _graph)
+		var mark: String = "[ok]" if not orients.is_empty() else "[x]"
+		var legs_n: int = int(item.get("leg_count", 0))
+		_cp_option.set_item_text(i, "%s %s (%dL)" % [mark, str(item.get("name", "?")), legs_n])
+
+	var entry: Dictionary = _get_selected_cp_entry()
+	if entry.is_empty():
+		_cp_valid_orients.clear()
+		_cp_btn_apply.disabled = true
+		_cp_btn_rotate.disabled = true
+		_cp_btn_flip.disabled = true
+		_cp_btn_delete.disabled = true
+		_cp_status_label.text = _cp_status_text if not _cp_status_text.is_empty() else "No presets"
+		_cp_status_text = ""
+		_cp_last_node_id = node.id
+		return
+
+	var preset: Dictionary = entry.get("preset", {})
+	_cp_valid_orients = JunctionPreset.find_valid_orientations(preset, node, _graph)
+	if node_changed or _cp_orient_idx >= _cp_valid_orients.size():
+		_cp_orient_idx = 0
+
+	var has_fit: bool = not _cp_valid_orients.is_empty()
+	_cp_btn_apply.disabled = not has_fit
+	_cp_btn_rotate.disabled = (_cp_valid_orients.size() <= 1)
+	_cp_btn_flip.disabled = not _cp_has_both_mirror_modes(_cp_valid_orients)
+	_cp_btn_delete.disabled = false
+
+	if has_fit:
+		var o: Dictionary = _cp_valid_orients[_cp_orient_idx]
+		var flip_tag: String = " Flip" if bool(o.get("mirrored", false)) else ""
+		var live_tag: String = " *" if (_cp_session_active and _cp_session_node_id == node.id) else ""
+		_cp_status_label.text = "Fit %d/%d%s%s" % [_cp_orient_idx + 1, _cp_valid_orients.size(), flip_tag, live_tag]
+	else:
+		_cp_status_label.text = _cp_status_text if not _cp_status_text.is_empty() else "No match"
+	_cp_status_text = ""
+	_cp_last_node_id = node.id
+
+
+func _cp_has_both_mirror_modes(orients: Array[Dictionary]) -> bool:
+	var saw_normal: bool = false
+	var saw_mirrored: bool = false
+	for o in orients:
+		if bool(o.get("mirrored", false)):
+			saw_mirrored = true
+		else:
+			saw_normal = true
+	return saw_normal and saw_mirrored
+
+
+func _cp_get_scope_flags() -> Dictionary:
+	var idx: int = _cp_scope_option.selected if _cp_scope_option != null else 0
+	if idx == 1:
+		return {"lanes": true, "controls": true}
+	if idx == 2:
+		return {"lanes": false, "controls": true}
+	return {"lanes": true, "controls": false}
+
+
+func _cp_restore_pre_state(node: JunctionNode, pre_dict: Dictionary, solve_if_uturn_changed: bool) -> void:
+	if node == null or pre_dict.is_empty():
+		return
+	var restored: JunctionNode = JunctionNode.from_dict(pre_dict)
+	var uturn_changed: bool = (node.allow_u_turns != restored.allow_u_turns)
+	node.manual_overrides = restored.manual_overrides.duplicate(true)
+	node.has_manual_overrides = restored.has_manual_overrides
+	node.port_signs = restored.port_signs.duplicate(true)
+	node.allow_enter_blocked = restored.allow_enter_blocked
+	node.allow_u_turns = restored.allow_u_turns
+	node.lights_enabled = restored.lights_enabled
+	node.signal_is_smart = restored.signal_is_smart
+	node.signal_cycle_offset = restored.signal_cycle_offset
+	node.has_custom_signal_plan = restored.has_custom_signal_plan
+	node.always_green_conns = restored.always_green_conns.duplicate()
+	node.signal_phases = restored.signal_phases.duplicate(true)
+	if solve_if_uturn_changed and uturn_changed:
+		JunctionSolver.solve_junction(node, _graph)
+
+
+func _on_cp_save_pressed() -> void:
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node == null:
+		return
+	if node.port_ids.size() < 2:
+		_cp_status_text = "Need 2+ legs"
+		_sync_cp_row(node)
+		return
+	var raw_name: String = _cp_name_edit.text.strip_edges()
+	if raw_name.is_empty():
+		_cp_status_text = "Enter name"
+		_sync_cp_row(node)
+		return
+	var captured: Dictionary = JunctionPreset.capture_from_node(node, _graph, raw_name)
+	if captured.is_empty():
+		_cp_status_text = "Save failed"
+		_sync_cp_row(node)
+		return
+	var res: Dictionary = JunctionPreset.save_preset(captured, raw_name)
+	if bool(res.get("ok", false)):
+		_cp_status_text = "Saved!"
+		_refresh_cp_list(str(res.get("file_id", "")))
+		_cp_name_edit.text = ""
+		if _control_overlay != null:
+			_control_overlay.refresh_presets()
+	else:
+		_cp_status_text = "Save err"
+	_sync_cp_row(node)
+
+
+func _on_cp_delete_pressed() -> void:
+	var entry: Dictionary = _get_selected_cp_entry()
+	if entry.is_empty():
+		return
+	JunctionPreset.delete_preset(str(entry.get("file_id", "")))
+	_cp_clear_session()
+	_refresh_cp_list()
+	_cp_status_text = "Deleted"
+	if _control_overlay != null:
+		_control_overlay.refresh_presets()
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node != null:
+		_sync_cp_row(node)
+
+
+func _on_cp_selected(_index: int) -> void:
+	_cp_clear_session()
+	_cp_orient_idx = 0
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node != null:
+		_sync_cp_row(node)
+
+
+func _on_cp_scope_changed(_index: int) -> void:
+	_cp_clear_session()
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node != null:
+		_sync_cp_row(node)
+
+
+func _on_cp_apply_pressed() -> void:
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	var entry: Dictionary = _get_selected_cp_entry()
+	if node == null or entry.is_empty():
+		return
+	var preset: Dictionary = entry.get("preset", {})
+	_cp_valid_orients = JunctionPreset.find_valid_orientations(preset, node, _graph)
+	if _cp_valid_orients.is_empty():
+		_cp_status_text = "No match"
+		_sync_cp_row(node)
+		return
+	if _cp_orient_idx >= _cp_valid_orients.size():
+		_cp_orient_idx = 0
+
+	var scope: Dictionary = _cp_get_scope_flags()
+	var cur_sig: String = var_to_str(node.to_dict())
+	var reuse_session: bool = (
+		_cp_session_active
+		and _cp_session_node_id == node.id
+		and cur_sig == _cp_last_applied_sig
+	)
+
+	if not reuse_session:
+		_graph.push_undo_snapshot()
+		_cp_session_pre_dict = node.to_dict().duplicate(true)
+	else:
+		_cp_restore_pre_state(node, _cp_session_pre_dict, not bool(scope["lanes"]))
+
+	_cp_session_active = true
+	_cp_session_node_id = node.id
+	_cp_session_preset = preset.duplicate(true)
+	_cp_session_apply_lanes = bool(scope["lanes"])
+	_cp_session_apply_controls = bool(scope["controls"])
+	_apply_cp_session_orientation(node)
+
+
+func _on_cp_rotate_pressed() -> void:
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node == null or _cp_valid_orients.size() <= 1:
+		return
+	var cur_mirrored: bool = bool(_cp_valid_orients[_cp_orient_idx].get("mirrored", false))
+	var next_idx: int = -1
+	for step in range(1, _cp_valid_orients.size() + 1):
+		var cand: int = (_cp_orient_idx + step) % _cp_valid_orients.size()
+		if bool(_cp_valid_orients[cand].get("mirrored", false)) == cur_mirrored:
+			next_idx = cand
+			break
+	if next_idx < 0:
+		next_idx = (_cp_orient_idx + 1) % _cp_valid_orients.size()
+	_cp_orient_idx = next_idx
+
+	if _cp_session_active and _cp_session_node_id == node.id:
+		var cur_sig: String = var_to_str(node.to_dict())
+		if cur_sig != _cp_last_applied_sig:
+			_graph.push_undo_snapshot()
+			_cp_session_pre_dict = node.to_dict().duplicate(true)
+		else:
+			_cp_restore_pre_state(node, _cp_session_pre_dict, not _cp_session_apply_lanes)
+		_apply_cp_session_orientation(node)
+	else:
+		_sync_cp_row(node)
+
+
+func _on_cp_flip_pressed() -> void:
+	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+	if node == null or not _cp_has_both_mirror_modes(_cp_valid_orients):
+		return
+	var target_mirrored: bool = not bool(_cp_valid_orients[_cp_orient_idx].get("mirrored", false))
+	var found_idx: int = -1
+	for i in range(_cp_valid_orients.size()):
+		if bool(_cp_valid_orients[i].get("mirrored", false)) == target_mirrored:
+			found_idx = i
+			break
+	if found_idx < 0:
+		return
+	_cp_orient_idx = found_idx
+
+	if _cp_session_active and _cp_session_node_id == node.id:
+		var cur_sig: String = var_to_str(node.to_dict())
+		if cur_sig != _cp_last_applied_sig:
+			_graph.push_undo_snapshot()
+			_cp_session_pre_dict = node.to_dict().duplicate(true)
+		else:
+			_cp_restore_pre_state(node, _cp_session_pre_dict, not _cp_session_apply_lanes)
+		_apply_cp_session_orientation(node)
+	else:
+		_sync_cp_row(node)
+
+
+func _apply_cp_session_orientation(node: JunctionNode) -> void:
+	if node == null or _cp_valid_orients.is_empty():
+		return
+	var o: Dictionary = _cp_valid_orients[_cp_orient_idx]
+	var res: Dictionary = JunctionPreset.apply_to_node(
+		_cp_session_preset,
+		node,
+		_graph,
+		int(o.get("rotation", 0)),
+		bool(o.get("mirrored", false)),
+		_cp_session_apply_lanes,
+		_cp_session_apply_controls
+	)
+	if bool(res.get("ok", false)):
+		_cp_last_applied_sig = var_to_str(node.to_dict())
+		_hover_connector.clear()
+		_cancel_connector_drag()
+		_sync_connector_panel()
+		_notify_traffic_graph_changed()
+		_rebuild_visuals()
+	else:
+		_cp_status_text = "Failed"
+		_sync_cp_row(node)

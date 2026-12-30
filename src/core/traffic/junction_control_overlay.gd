@@ -10,6 +10,7 @@ extends Node3D
 # =============================================================================
 
 signal graph_modified
+signal presets_changed
 
 var _graph: RoadGraph = null
 var _traffic_sim: TrafficSimulation = null
@@ -47,6 +48,31 @@ var _phases_vbox: VBoxContainer = null
 var _hint_label: Label = null
 var _phase_box_panels: Array[PanelContainer] = []
 
+# Junction Presets UI & live Rotate/Flip session
+var _jp_box: VBoxContainer = null
+var _jp_name_edit: LineEdit = null
+var _jp_option: OptionButton = null
+var _jp_scope_option: OptionButton = null
+var _jp_btn_apply: Button = null
+var _jp_btn_rotate: Button = null
+var _jp_btn_flip: Button = null
+var _jp_btn_delete: Button = null
+var _jp_status_label: Label = null
+
+var _jp_items: Array[Dictionary] = []
+var _jp_valid_orients: Array[Dictionary] = []
+var _jp_orient_idx: int = 0
+var _jp_last_node_id: String = ""
+var _jp_status_text: String = ""
+
+var _jp_session_active: bool = false
+var _jp_session_node_id: String = ""
+var _jp_session_preset: Dictionary = {}
+var _jp_session_pre_dict: Dictionary = {}
+var _jp_last_applied_sig: String = ""
+var _jp_session_apply_lanes: bool = true
+var _jp_session_apply_controls: bool = true
+
 func setup(graph: RoadGraph, traffic_sim: TrafficSimulation, hud_layer: CanvasLayer) -> void:
 	_graph = graph
 	_traffic_sim = traffic_sim
@@ -74,6 +100,9 @@ func set_tool_active(active: bool) -> void:
 	_hover_conn_key = ""
 	if not _tool_active:
 		_edit_junction_id = ""
+		_clear_jp_session()
+	else:
+		_refresh_jp_list()
 	_sync_panel_full()
 	sync_live_visuals()
 
@@ -83,6 +112,7 @@ func on_graph_changed() -> void:
 	sync_live_visuals()
 
 func on_graph_replaced_or_undone() -> void:
+	_clear_jp_session()
 	_validate_selection()
 	_sync_panel_full()
 	sync_live_visuals()
@@ -414,7 +444,7 @@ func _build_ui_tray() -> void:
 	_hud_layer.add_child(_panel)
 
 	var root_vb := VBoxContainer.new()
-	root_vb.add_theme_constant_override("separation", 5)
+	root_vb.add_theme_constant_override("separation", 4)
 	_panel.add_child(root_vb)
 
 	# Header row
@@ -428,6 +458,7 @@ func _build_ui_tray() -> void:
 
 	_btn_lights_toggle = Button.new()
 	_btn_lights_toggle.toggle_mode = true
+	_btn_lights_toggle.focus_mode = Control.FOCUS_NONE
 	_btn_lights_toggle.text = "Lights: OFF"
 	_btn_lights_toggle.pressed.connect(_on_lights_toggled)
 	hdr_row.add_child(_btn_lights_toggle)
@@ -459,6 +490,7 @@ func _build_ui_tray() -> void:
 
 	_btn_enter_blocked = Button.new()
 	_btn_enter_blocked.toggle_mode = true
+	_btn_enter_blocked.focus_mode = Control.FOCUS_NONE
 	_btn_enter_blocked.text = "Enter Blocked: OFF"
 	_btn_enter_blocked.tooltip_text = "Keep-Clear Override: allow vehicles to enter this junction even when exit lane is backed up"
 	_btn_enter_blocked.pressed.connect(_on_enter_blocked_toggled)
@@ -466,6 +498,7 @@ func _build_ui_tray() -> void:
 
 	_btn_u_turns = Button.new()
 	_btn_u_turns.toggle_mode = true
+	_btn_u_turns.focus_mode = Control.FOCUS_NONE
 	_btn_u_turns.text = "U-Turns: OFF"
 	_btn_u_turns.tooltip_text = "Allow same-leg U-turns on two-way roads (persists if a 3rd road is demolished; not used on 1-leg dead ends)"
 	_btn_u_turns.pressed.connect(_on_u_turns_toggled)
@@ -480,16 +513,19 @@ func _build_ui_tray() -> void:
 	_lights_section.add_child(preset_row)
 
 	var btn_ce := Button.new()
+	btn_ce.focus_mode = Control.FOCUS_NONE
 	btn_ce.text = "Cycle Entries"
 	btn_ce.pressed.connect(_on_apply_preset.bind(JunctionNode.SignalPreset.CYCLE_ENTRIES))
 	preset_row.add_child(btn_ce)
 
 	var btn_cx := Button.new()
+	btn_cx.focus_mode = Control.FOCUS_NONE
 	btn_cx.text = "Cycle Exits"
 	btn_cx.pressed.connect(_on_apply_preset.bind(JunctionNode.SignalPreset.CYCLE_EXITS))
 	preset_row.add_child(btn_cx)
 
 	var btn_ag_auto := Button.new()
+	btn_ag_auto.focus_mode = Control.FOCUS_NONE
 	btn_ag_auto.text = "Free -> Always Green"
 	btn_ag_auto.tooltip_text = "Add all active connectors with zero blocking conflicts to Always Green"
 	btn_ag_auto.pressed.connect(_on_apply_unconflicted_always_green)
@@ -518,13 +554,14 @@ func _build_ui_tray() -> void:
 	# Always Green box (pinned ABOVE phases)
 	_btn_always_green_sel = Button.new()
 	_btn_always_green_sel.toggle_mode = true
+	_btn_always_green_sel.focus_mode = Control.FOCUS_NONE
 	_btn_always_green_sel.text = "Always Green (0)"
 	_btn_always_green_sel.pressed.connect(_on_select_always_green_mode)
 	_lights_section.add_child(_btn_always_green_sel)
 
 	# Scrollable phases list
 	var scroll := ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(475.0, 145.0)
+	scroll.custom_minimum_size = Vector2(475.0, 96.0)
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_lights_section.add_child(scroll)
 
@@ -536,13 +573,89 @@ func _build_ui_tray() -> void:
 	var add_row := HBoxContainer.new()
 	_lights_section.add_child(add_row)
 	var btn_add_phase := Button.new()
+	btn_add_phase.focus_mode = Control.FOCUS_NONE
 	btn_add_phase.text = "+ Add Phase"
 	btn_add_phase.pressed.connect(_on_add_phase)
 	add_row.add_child(btn_add_phase)
 
+	# Reusable Junction Presets section
+	_jp_box = VBoxContainer.new()
+	_jp_box.add_theme_constant_override("separation", 3)
+	root_vb.add_child(_jp_box)
+
+	var jp_row1 := HBoxContainer.new()
+	jp_row1.add_theme_constant_override("separation", 4)
+	_jp_box.add_child(jp_row1)
+
+	var jp_lbl := Label.new()
+	jp_lbl.text = "Preset:"
+	jp_row1.add_child(jp_lbl)
+
+	_jp_name_edit = LineEdit.new()
+	_jp_name_edit.placeholder_text = "Name..."
+	_jp_name_edit.custom_minimum_size = Vector2(96.0, 0.0)
+	jp_row1.add_child(_jp_name_edit)
+
+	var jp_btn_save := Button.new()
+	jp_btn_save.focus_mode = Control.FOCUS_NONE
+	jp_btn_save.text = "Save"
+	jp_btn_save.pressed.connect(_on_jp_save_pressed)
+	jp_row1.add_child(jp_btn_save)
+
+	_jp_option = OptionButton.new()
+	_jp_option.focus_mode = Control.FOCUS_NONE
+	_jp_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_jp_option.clip_text = true
+	_jp_option.item_selected.connect(_on_jp_selected)
+	jp_row1.add_child(_jp_option)
+
+	_jp_btn_delete = Button.new()
+	_jp_btn_delete.focus_mode = Control.FOCUS_NONE
+	_jp_btn_delete.text = "Del"
+	_jp_btn_delete.pressed.connect(_on_jp_delete_pressed)
+	jp_row1.add_child(_jp_btn_delete)
+
+	var jp_row2 := HBoxContainer.new()
+	jp_row2.add_theme_constant_override("separation", 4)
+	_jp_box.add_child(jp_row2)
+
+	_jp_scope_option = OptionButton.new()
+	_jp_scope_option.focus_mode = Control.FOCUS_NONE
+	_jp_scope_option.add_item("Both", 0)
+	_jp_scope_option.add_item("Signals Only", 1)
+	_jp_scope_option.add_item("Lanes Only", 2)
+	_jp_scope_option.select(0)
+	_jp_scope_option.item_selected.connect(_on_jp_scope_changed)
+	jp_row2.add_child(_jp_scope_option)
+
+	_jp_btn_apply = Button.new()
+	_jp_btn_apply.focus_mode = Control.FOCUS_NONE
+	_jp_btn_apply.text = "Apply"
+	_jp_btn_apply.pressed.connect(_on_jp_apply_pressed)
+	jp_row2.add_child(_jp_btn_apply)
+
+	_jp_btn_rotate = Button.new()
+	_jp_btn_rotate.focus_mode = Control.FOCUS_NONE
+	_jp_btn_rotate.text = "Rotate"
+	_jp_btn_rotate.pressed.connect(_on_jp_rotate_pressed)
+	jp_row2.add_child(_jp_btn_rotate)
+
+	_jp_btn_flip = Button.new()
+	_jp_btn_flip.focus_mode = Control.FOCUS_NONE
+	_jp_btn_flip.text = "Flip"
+	_jp_btn_flip.pressed.connect(_on_jp_flip_pressed)
+	jp_row2.add_child(_jp_btn_flip)
+
+	_jp_status_label = Label.new()
+	_jp_status_label.text = ""
+	_jp_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	jp_row2.add_child(_jp_status_label)
+
 	_hint_label = Label.new()
 	_hint_label.text = "Click a port badge to cycle Sign | Right-click deselects"
 	root_vb.add_child(_hint_label)
+
+	_refresh_jp_list()
 
 func _sync_panel_full() -> void:
 	if _panel == null:
@@ -556,6 +669,8 @@ func _sync_panel_full() -> void:
 
 	var node: JunctionNode = _get_edit_node()
 	if node == null:
+		_clear_jp_session()
+		_jp_last_node_id = ""
 		_header_label.text = "Signals & Signs: Click any Junction"
 		_btn_lights_toggle.visible = false
 		_btn_smart_placeholder.visible = false
@@ -563,10 +678,15 @@ func _sync_panel_full() -> void:
 		_btn_u_turns.visible = false
 		_live_label.visible = false
 		_lights_section.visible = false
+		if _jp_box != null:
+			_jp_box.visible = false
 		_clear_container_children(_port_signs_row)
 		_hint_label.text = "Click any Junction or Transition to edit Signs, Keep-Clear, U-Turns & Lights"
 		_is_syncing_ui = false
 		return
+
+	if _jp_session_active and _jp_session_node_id != node.id:
+		_clear_jp_session()
 
 	_header_label.text = "Control: %s (%d legs)" % [node.id, node.port_ids.size()]
 	_btn_lights_toggle.visible = true
@@ -589,8 +709,9 @@ func _sync_panel_full() -> void:
 			continue
 		var st: int = node.get_port_sign(pid)
 		var btn := Button.new()
+		btn.focus_mode = Control.FOCUS_NONE
 		btn.text = "P%d:%s" % [p_num, JunctionNode.sign_label(st)]
-		btn.tooltip_text = "Port %s — click to cycle NONE -> YIELD -> STOP" % pid
+		btn.tooltip_text = "Port %s - click to cycle NONE -> YIELD -> STOP" % pid
 		btn.pressed.connect(_cycle_port_sign.bind(node, pid))
 		_port_signs_row.add_child(btn)
 		p_num += 1
@@ -625,6 +746,7 @@ func _sync_panel_full() -> void:
 			var is_sel: bool = (not _edit_always_green_mode) and (i == _selected_phase_idx)
 			var btn_sel := Button.new()
 			btn_sel.toggle_mode = true
+			btn_sel.focus_mode = Control.FOCUS_NONE
 			btn_sel.set_pressed_no_signal(is_sel)
 			btn_sel.text = "%s#%d (%d)" % [">> " if is_sel else "", i + 1, p_conns.size()]
 			btn_sel.tooltip_text = "Select to edit connectors for this phase (click again or click panel to view live)"
@@ -667,18 +789,21 @@ func _sync_panel_full() -> void:
 			row.add_child(sp_dur)
 
 			var btn_up := Button.new()
+			btn_up.focus_mode = Control.FOCUS_NONE
 			btn_up.text = "^"
 			btn_up.disabled = (i == 0)
 			btn_up.pressed.connect(_on_move_phase.bind(i, -1))
 			row.add_child(btn_up)
 
 			var btn_dn := Button.new()
+			btn_dn.focus_mode = Control.FOCUS_NONE
 			btn_dn.text = "v"
 			btn_dn.disabled = (i == node.signal_phases.size() - 1)
 			btn_dn.pressed.connect(_on_move_phase.bind(i, 1))
 			row.add_child(btn_dn)
 
 			var btn_del := Button.new()
+			btn_del.focus_mode = Control.FOCUS_NONE
 			btn_del.text = "X"
 			btn_del.pressed.connect(_on_remove_phase.bind(i))
 			row.add_child(btn_del)
@@ -689,6 +814,10 @@ func _sync_panel_full() -> void:
 			_hint_label.text = "Live view: showing active game phase | Click any phase # to edit curves"
 	else:
 		_hint_label.text = "Click road badge (or buttons above) to cycle NONE -> YIELD -> STOP"
+
+	if _jp_box != null:
+		_jp_box.visible = true
+		_sync_jp_row(node)
 
 	_update_live_status_label()
 	_is_syncing_ui = false
@@ -1356,3 +1485,311 @@ func _append_vertical_post(
 		tri_cols.append(col)
 		tri_cols.append(col)
 		tri_cols.append(col)
+
+# ------------------------------------------------------------------
+# Reusable Junction Presets (Save / Apply / Live Rotate & Flip)
+# ------------------------------------------------------------------
+
+func refresh_presets() -> void:
+	_refresh_jp_list()
+	var node: JunctionNode = _get_edit_node()
+	if node != null and _jp_box != null:
+		_sync_jp_row(node)
+
+
+func _refresh_jp_list(select_file_id: String = "") -> void:
+	if _jp_option == null:
+		return
+	var prev_id: String = select_file_id
+	if prev_id.is_empty():
+		var cur_entry: Dictionary = _get_selected_jp_entry()
+		prev_id = str(cur_entry.get("file_id", ""))
+
+	_jp_items = JunctionPreset.list_presets()
+	_jp_option.clear()
+	var sel_idx: int = -1
+	for i in range(_jp_items.size()):
+		var item: Dictionary = _jp_items[i]
+		_jp_option.add_item(str(item.get("name", "?")), i)
+		if str(item.get("file_id", "")) == prev_id:
+			sel_idx = i
+
+	if not _jp_items.is_empty():
+		_jp_option.select(sel_idx if sel_idx >= 0 else 0)
+	_jp_last_node_id = ""
+
+
+func _get_selected_jp_entry() -> Dictionary:
+	if _jp_option == null or _jp_items.is_empty():
+		return {}
+	var idx: int = _jp_option.selected
+	if idx < 0 or idx >= _jp_items.size():
+		return {}
+	return _jp_items[idx]
+
+
+func _clear_jp_session() -> void:
+	_jp_session_active = false
+	_jp_session_node_id = ""
+	_jp_session_preset.clear()
+	_jp_session_pre_dict.clear()
+	_jp_last_applied_sig = ""
+
+
+func _sync_jp_row(node: JunctionNode) -> void:
+	if _jp_option == null or node == null or _graph == null:
+		return
+
+	# Refresh dropdown labels with [ok] / [x] compatibility markers when junction changes
+	var node_changed: bool = (_jp_last_node_id != node.id)
+	for i in range(_jp_items.size()):
+		var item: Dictionary = _jp_items[i]
+		var preset_d: Dictionary = item.get("preset", {})
+		var orients: Array[Dictionary] = JunctionPreset.find_valid_orientations(preset_d, node, _graph)
+		var mark: String = "[ok]" if not orients.is_empty() else "[x]"
+		var legs_n: int = int(item.get("leg_count", 0))
+		_jp_option.set_item_text(i, "%s %s (%dL)" % [mark, str(item.get("name", "?")), legs_n])
+
+	var entry: Dictionary = _get_selected_jp_entry()
+	if entry.is_empty():
+		_jp_valid_orients.clear()
+		_jp_btn_apply.disabled = true
+		_jp_btn_rotate.disabled = true
+		_jp_btn_flip.disabled = true
+		_jp_btn_delete.disabled = true
+		_jp_status_label.text = _jp_status_text if not _jp_status_text.is_empty() else "No presets"
+		_jp_last_node_id = node.id
+		return
+
+	var preset: Dictionary = entry.get("preset", {})
+	_jp_valid_orients = JunctionPreset.find_valid_orientations(preset, node, _graph)
+	if node_changed or _jp_orient_idx >= _jp_valid_orients.size():
+		_jp_orient_idx = 0
+
+	var has_fit: bool = not _jp_valid_orients.is_empty()
+	_jp_btn_apply.disabled = not has_fit
+	_jp_btn_rotate.disabled = (_jp_valid_orients.size() <= 1)
+	_jp_btn_flip.disabled = not _has_both_mirror_modes(_jp_valid_orients)
+	_jp_btn_delete.disabled = false
+
+	if has_fit:
+		var o: Dictionary = _jp_valid_orients[_jp_orient_idx]
+		var flip_tag: String = " Flip" if bool(o.get("mirrored", false)) else ""
+		var live_tag: String = " *" if (_jp_session_active and _jp_session_node_id == node.id) else ""
+		_jp_status_label.text = "Fit %d/%d%s%s" % [_jp_orient_idx + 1, _jp_valid_orients.size(), flip_tag, live_tag]
+	else:
+		_jp_status_label.text = _jp_status_text if not _jp_status_text.is_empty() else "No match"
+	_jp_status_text = ""
+	_jp_last_node_id = node.id
+
+
+func _has_both_mirror_modes(orients: Array[Dictionary]) -> bool:
+	var saw_normal: bool = false
+	var saw_mirrored: bool = false
+	for o in orients:
+		if bool(o.get("mirrored", false)):
+			saw_mirrored = true
+		else:
+			saw_normal = true
+	return saw_normal and saw_mirrored
+
+
+func _get_jp_scope_flags() -> Dictionary:
+	var idx: int = _jp_scope_option.selected if _jp_scope_option != null else 0
+	if idx == 1:
+		return {"lanes": false, "controls": true}
+	if idx == 2:
+		return {"lanes": true, "controls": false}
+	return {"lanes": true, "controls": true}
+
+
+func _restore_jp_pre_state(node: JunctionNode, pre_dict: Dictionary, solve_if_uturn_changed: bool) -> void:
+	if node == null or pre_dict.is_empty():
+		return
+	var restored: JunctionNode = JunctionNode.from_dict(pre_dict)
+	var uturn_changed: bool = (node.allow_u_turns != restored.allow_u_turns)
+	node.manual_overrides = restored.manual_overrides.duplicate(true)
+	node.has_manual_overrides = restored.has_manual_overrides
+	node.port_signs = restored.port_signs.duplicate(true)
+	node.allow_enter_blocked = restored.allow_enter_blocked
+	node.allow_u_turns = restored.allow_u_turns
+	node.lights_enabled = restored.lights_enabled
+	node.signal_is_smart = restored.signal_is_smart
+	node.signal_cycle_offset = restored.signal_cycle_offset
+	node.has_custom_signal_plan = restored.has_custom_signal_plan
+	node.always_green_conns = restored.always_green_conns.duplicate()
+	node.signal_phases = restored.signal_phases.duplicate(true)
+	if solve_if_uturn_changed and uturn_changed and _graph != null:
+		JunctionSolver.solve_junction(node, _graph)
+
+
+func _on_jp_save_pressed() -> void:
+	var node: JunctionNode = _get_edit_node()
+	if node == null or _graph == null:
+		return
+	if node.port_ids.size() < 2:
+		_jp_status_text = "Need 2+ legs"
+		_sync_jp_row(node)
+		return
+	var raw_name: String = _jp_name_edit.text.strip_edges()
+	if raw_name.is_empty():
+		_jp_status_text = "Enter name"
+		_sync_jp_row(node)
+		return
+	var captured: Dictionary = JunctionPreset.capture_from_node(node, _graph, raw_name)
+	if captured.is_empty():
+		_jp_status_text = "Save failed"
+		_sync_jp_row(node)
+		return
+	var res: Dictionary = JunctionPreset.save_preset(captured, raw_name)
+	if bool(res.get("ok", false)):
+		_jp_status_text = "Saved!"
+		_refresh_jp_list(str(res.get("file_id", "")))
+		_jp_name_edit.text = ""
+		presets_changed.emit()
+	else:
+		_jp_status_text = "Save err"
+	_sync_jp_row(node)
+
+
+func _on_jp_delete_pressed() -> void:
+	var entry: Dictionary = _get_selected_jp_entry()
+	if entry.is_empty():
+		return
+	var file_id: String = str(entry.get("file_id", ""))
+	JunctionPreset.delete_preset(file_id)
+	_clear_jp_session()
+	_refresh_jp_list()
+	_jp_status_text = "Deleted"
+	presets_changed.emit()
+	var node: JunctionNode = _get_edit_node()
+	if node != null:
+		_sync_jp_row(node)
+
+
+func _on_jp_selected(_index: int) -> void:
+	_clear_jp_session()
+	_jp_orient_idx = 0
+	var node: JunctionNode = _get_edit_node()
+	if node != null:
+		_sync_jp_row(node)
+
+
+func _on_jp_scope_changed(_index: int) -> void:
+	_clear_jp_session()
+	var node: JunctionNode = _get_edit_node()
+	if node != null:
+		_sync_jp_row(node)
+
+
+func _on_jp_apply_pressed() -> void:
+	var node: JunctionNode = _get_edit_node()
+	var entry: Dictionary = _get_selected_jp_entry()
+	if node == null or _graph == null or entry.is_empty():
+		return
+	var preset: Dictionary = entry.get("preset", {})
+	_jp_valid_orients = JunctionPreset.find_valid_orientations(preset, node, _graph)
+	if _jp_valid_orients.is_empty():
+		_jp_status_text = "No match"
+		_sync_jp_row(node)
+		return
+	if _jp_orient_idx >= _jp_valid_orients.size():
+		_jp_orient_idx = 0
+
+	var scope: Dictionary = _get_jp_scope_flags()
+	var cur_sig: String = var_to_str(node.to_dict())
+	var reuse_session: bool = (
+		_jp_session_active
+		and _jp_session_node_id == node.id
+		and cur_sig == _jp_last_applied_sig
+	)
+
+	if not reuse_session:
+		_graph.push_undo_snapshot()
+		_jp_session_pre_dict = node.to_dict().duplicate(true)
+	else:
+		_restore_jp_pre_state(node, _jp_session_pre_dict, not bool(scope["lanes"]))
+
+	_jp_session_active = true
+	_jp_session_node_id = node.id
+	_jp_session_preset = preset.duplicate(true)
+	_jp_session_apply_lanes = bool(scope["lanes"])
+	_jp_session_apply_controls = bool(scope["controls"])
+	_apply_jp_session_orientation(node)
+
+
+func _on_jp_rotate_pressed() -> void:
+	var node: JunctionNode = _get_edit_node()
+	if node == null or _jp_valid_orients.size() <= 1:
+		return
+	var cur_mirrored: bool = bool(_jp_valid_orients[_jp_orient_idx].get("mirrored", false))
+	var next_idx: int = -1
+	for step in range(1, _jp_valid_orients.size() + 1):
+		var cand: int = (_jp_orient_idx + step) % _jp_valid_orients.size()
+		if bool(_jp_valid_orients[cand].get("mirrored", false)) == cur_mirrored:
+			next_idx = cand
+			break
+	if next_idx < 0:
+		next_idx = (_jp_orient_idx + 1) % _jp_valid_orients.size()
+	_jp_orient_idx = next_idx
+
+	if _jp_session_active and _jp_session_node_id == node.id:
+		var cur_sig: String = var_to_str(node.to_dict())
+		if cur_sig != _jp_last_applied_sig:
+			_graph.push_undo_snapshot()
+			_jp_session_pre_dict = node.to_dict().duplicate(true)
+		else:
+			_restore_jp_pre_state(node, _jp_session_pre_dict, not _jp_session_apply_lanes)
+		_apply_jp_session_orientation(node)
+	else:
+		_sync_jp_row(node)
+
+
+func _on_jp_flip_pressed() -> void:
+	var node: JunctionNode = _get_edit_node()
+	if node == null or not _has_both_mirror_modes(_jp_valid_orients):
+		return
+	var target_mirrored: bool = not bool(_jp_valid_orients[_jp_orient_idx].get("mirrored", false))
+	var found_idx: int = -1
+	for i in range(_jp_valid_orients.size()):
+		if bool(_jp_valid_orients[i].get("mirrored", false)) == target_mirrored:
+			found_idx = i
+			break
+	if found_idx < 0:
+		return
+	_jp_orient_idx = found_idx
+
+	if _jp_session_active and _jp_session_node_id == node.id:
+		var cur_sig: String = var_to_str(node.to_dict())
+		if cur_sig != _jp_last_applied_sig:
+			_graph.push_undo_snapshot()
+			_jp_session_pre_dict = node.to_dict().duplicate(true)
+		else:
+			_restore_jp_pre_state(node, _jp_session_pre_dict, not _jp_session_apply_lanes)
+		_apply_jp_session_orientation(node)
+	else:
+		_sync_jp_row(node)
+
+
+func _apply_jp_session_orientation(node: JunctionNode) -> void:
+	if node == null or _graph == null or _jp_valid_orients.is_empty():
+		return
+	var o: Dictionary = _jp_valid_orients[_jp_orient_idx]
+	var res: Dictionary = JunctionPreset.apply_to_node(
+		_jp_session_preset,
+		node,
+		_graph,
+		int(o.get("rotation", 0)),
+		bool(o.get("mirrored", false)),
+		_jp_session_apply_lanes,
+		_jp_session_apply_controls
+	)
+	if bool(res.get("ok", false)):
+		_jp_last_applied_sig = var_to_str(node.to_dict())
+		var skipped: int = int(res.get("skipped_signal_conns", 0))
+		if skipped > 0:
+			print("[PRESET] Note: skipped ", skipped, " signal connections inactive on ", node.id)
+		graph_modified.emit()
+	else:
+		_jp_status_text = "Failed"
+		_sync_jp_row(node)
