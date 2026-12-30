@@ -56,6 +56,7 @@ static func find_route(
 	var target_pos: Vector3 = rgraph.get_node_pos(target_node_id)
 	var inv_max_speed: float = 1.0 / maxf(config.max_speed, 1.0)
 	var track_count: int = rgraph.tracks.size()
+	var u_turn_penalty: float = config.route_u_turn_penalty_sec if config.route_u_turn_penalty_sec > 0.0 else UTURN_COST_PENALTY_SEC
 
 	# Dense arrays indexed by track_id (zero per-node Dictionary allocations).
 	var g_cost: PackedFloat32Array = PackedFloat32Array()
@@ -109,7 +110,7 @@ static func find_route(
 			var next_tr: LaneTrack = rgraph.tracks[next_id]
 			var step_cost: float = _track_travel_time(next_tr)
 			if next_tr.kind == LaneTrack.TrackKind.JUNCTION_CONNECTOR and is_uturn_conn_key(next_tr.conn_key):
-				step_cost += UTURN_COST_PENALTY_SEC
+				step_cost += u_turn_penalty
 			# Tiny tiebreaker favoring matching lane indices across seamless/junction exits
 			if cur_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE \
 					and next_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE \
@@ -129,14 +130,21 @@ static func find_route(
 			var next_shift_count: int = seg_shifts[cur_id] + 1
 			var min_needed_len: float = float(next_shift_count) * config.lc_min_merge_length + 3.0
 			if cur_tr.length >= min_needed_len:
+				# Prefer shifting early on long, spacious segments rather than waiting for a
+				# cramped short segment right before a downstream junction.
+				var ideal_len: float = maxf(65.0, cur_tr.avg_speed_limit * 2.5) + float(next_shift_count - 1) * 28.0
+				var shortness: float = clampf((ideal_len - cur_tr.length) / ideal_len, 0.0, 1.0)
+				var short_seg_penalty: float = shortness * shortness * 4.5
+				var late_tiebreak: float = minf(cur_g * 0.03, 0.9)
+				var lc_cost: float = config.route_lane_change_penalty_sec + short_seg_penalty + late_tiebreak
+
 				for nb_id in cur_tr.lane_change_neighbor_ids:
 					if closed[nb_id] == 1:
 						continue
 					if not rgraph.can_reach_node(nb_id, target_node_id, allow_lane_changes):
 						continue
 					var nb_tr: LaneTrack = rgraph.tracks[nb_id]
-					# Switching lanes doesn't re-drive the full segment length; pay the lane-change penalty.
-					var cand_g: float = cur_g + config.route_lane_change_penalty_sec
+					var cand_g: float = cur_g + lc_cost
 					if cand_g + 0.0001 < g_cost[nb_id]:
 						g_cost[nb_id] = cand_g
 						came_from[nb_id] = cur_id

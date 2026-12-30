@@ -266,20 +266,20 @@ func _get_cached_spawn_candidates(
 		if not bool(res.get("ok", false)):
 			continue
 		var tids: Array[int] = res["track_ids"]
-		var init_lcs: int = _count_route_initial_lcs(tids)
-		if init_lcs < min_possible_lcs:
-			min_possible_lcs = init_lcs
+		var total_lcs: int = int(res.get("lane_changes", _count_route_initial_lcs(tids)))
+		if total_lcs < min_possible_lcs:
+			min_possible_lcs = total_lcs
 		raw.append({
 			"tid": tid,
 			"track_ids": tids,
 			"cost_sec": float(res["cost_sec"]),
-			"init_lcs": init_lcs
+			"total_lcs": total_lcs
 		})
 
 	var max_allowed_lcs: int = min_possible_lcs + maxi(0, max_spawn_lane_change_offset)
 	var filtered: Array = []
 	for c in raw:
-		if int(c["init_lcs"]) <= max_allowed_lcs:
+		if int(c["total_lcs"]) <= max_allowed_lcs:
 			filtered.append(c)
 
 	_od_spawn_cache[cache_key] = filtered
@@ -932,6 +932,18 @@ func _try_switch_to_open_exit_connector(v: VehicleAgent, cur_conn_key: String) -
 	var cur_requires_stop: bool = reservations.connector_requires_stop_sign(cur_conn_key)
 	var cur_nid: String = reservations.get_node_id_for_connector(cur_conn_key)
 
+	# Count mandatory lane changes the current route already performs on its exit segment.
+	var cur_exit_lcs: int = 0
+	var cur_exit_idx: int = v.step_idx + 2
+	if cur_exit_idx < v.route_track_ids.size():
+		var cur_exit_tr: LaneTrack = route_graph.get_track(v.route_track_ids[cur_exit_idx])
+		if cur_exit_tr != null and cur_exit_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE:
+			for k in range(cur_exit_idx + 1, v.route_track_ids.size()):
+				var tk: LaneTrack = route_graph.get_track(v.route_track_ids[k])
+				if tk == null or tk.kind != LaneTrack.TrackKind.SEGMENT_LANE or tk.segment_id != cur_exit_tr.segment_id:
+					break
+				cur_exit_lcs += 1
+
 	for alt_ckey in siblings:
 		# Never divert a normal movement onto a U-turn connector for spillback avoidance
 		if RoutePathfinder.is_uturn_conn_key(alt_ckey) and not cur_is_uturn:
@@ -967,6 +979,18 @@ func _try_switch_to_open_exit_connector(v: VehicleAgent, cur_conn_key: String) -
 		var alt_exit_tid: int = tail[1]
 		var alt_exit_tr: LaneTrack = route_graph.get_track(alt_exit_tid)
 		if alt_exit_tr == null:
+			continue
+
+		# Never jump into an open adjacent exit lane if it forces extra mandatory merges
+		# back across on that exit segment (prevents wrong-lane queue-jumper bottlenecks).
+		var alt_exit_lcs: int = 0
+		if alt_exit_tr.kind == LaneTrack.TrackKind.SEGMENT_LANE:
+			for k in range(2, tail.size()):
+				var tk: LaneTrack = route_graph.get_track(tail[k])
+				if tk == null or tk.kind != LaneTrack.TrackKind.SEGMENT_LANE or tk.segment_id != alt_exit_tr.segment_id:
+					break
+				alt_exit_lcs += 1
+		if alt_exit_lcs > cur_exit_lcs:
 			continue
 
 		var first_hit: Dictionary = _find_first_on_track(alt_exit_tid, v, 0.0)

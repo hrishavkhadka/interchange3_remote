@@ -2,7 +2,7 @@
 
 > **Purpose:** Fast context restoration for an AI assistant entering or resuming a long development thread. This document is a navigation map and architectural briefing, not a replacement for reading current source code before editing it.
 >
-> **Last updated:** **2026-12-29** (reflects Phase 6C controls + Phase 6D Part 1 opt-in U-turns wired in `JunctionNode`, `JunctionSolver`, `JunctionControlOverlay`, and `snap_placement_sandbox.gd`). Function line references in later sections remain approximate navigation hints; re-find symbols by name before editing.
+> **Last updated:** **2026-12-30** (Phase 6D complete + high-speed braking lookahead, early A* lane-change routing, overshoot deadlock fallback, S-curve sharp-turn blocking, Spacebar focus fix, and continuous polyline snapping; all 5 headless tests passing. Next focus: Save/Load & Presets, followed by Build Restrictions and Close-Node/Compound Junctions.)
 
 ---
 
@@ -23,7 +23,7 @@
 
 ### Critical data contracts
 
-1. A road segment is a cubic Bezier `p0..p3`, connected at its ends by `ConnectionPort` objects. It has a `RoadType` containing ordered `LaneDef`s.
+1. A road segment is a cubic Bezier `p0..p3`, connected at its ends by `ConnectionPort` objects. It has a `RoadType` containing ordered `LaneDef`s, `allow_lane_changes: bool`, and `speed_limit_kmh: int` (`0` = default).
 2. `LaneDef.Direction.FORWARD` travels from `p0` to `p3`; `BACKWARD` travels from `p3` to `p0`. Lateral offsets are defined relative to the segment's `p0 -> p3` direction.
 3. A `ConnectionPort` belongs to one `JunctionNode` and one `RoadSegment`. A port's `is_start` determines which segment endpoint and tangent sign are used.
 4. Canonical lane-connector identity is `"from_port_id|from_lane|to_port_id|to_lane"`. Do not invent a different key encoding in new routing, conflicts, signals or reservations code.
@@ -31,26 +31,28 @@
 6. Junction asphalt geometry is built from the full possible lane-connection pool, not only currently active connectors. Connector-editor toggles therefore should not reshape the asphalt envelope.
 7. Conflict data is precomputed by `ConflictDetector` into `JunctionNode.lane_conflicts`, `connector_conflicts`, and `connector_lengths`. Runtime reservation code consumes those tables rather than redoing curve intersections every tick.
 8. `RouteGraph` uses dense integer track IDs. Never assume a track ID survives `RouteGraph.rebuild()`; vehicle recovery uses semantic locations (`segment_id + lane_index` or `conn_key`) to remap vehicles.
-9. `TrafficSimulation` runtime state (vehicles, occupancy, reservation locks, signal clocks, spawn caches) is decoupled from graph snapshots. Rebuild the simulation after graph mutation/Undo/Redo using `rebuild_from_graph()`.
+9. `TrafficSimulation` runtime state (vehicles, occupancy, reservation locks, signal clocks, spawn caches) is decoupled from graph snapshots. Rebuild the simulation after graph mutation/Load/Undo/Redo using `rebuild_from_graph()`.
 10. Keep the pure/core logic vs scene/UI split in mind, noting the folder-layout exception: `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are `Node3D` presentation overlays currently living under `src/core/traffic/`.
 
 ### Current implementation status
 
-- **Implemented:** road graph and edits; cubic Bezier placement; local snapping; mid-segment split; lane-envelope junction solving; default lane routing; manual connector overrides; conflict detection; lane-level RouteGraph/A*; traffic spawning and simulation; smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); opt-in U-turns (`JunctionNode.allow_u_turns`, `u_turn_max_speed = 4.2`, `route_u_turn_penalty_sec = 6.0`, mirrored UI toggles in `T` and `C`) and variable per-road speed limits (`RoadSegment.speed_limit_kmh`, presets `30..130 km/h`, `TrafficConfig.max_speed = 36.5`, split persistence fix, multi-track `_sample_effective_speed_limit()` pre-braking — 6D).
-- **Remaining Phase 6 polish:** decouple high-speed `RED`/`STOP` braking lookahead from reservation `d_commit` in `_compute_approach_distances()` (which currently hardcodes `38.0m` / `16.0m` clamps) and add `test_phase6d_*.gd`; implement light/heavy vehicle classes (6E).
-- **Not yet implemented (Phase 7+):** Smart Traffic Light behavior (placeholder flag/button only), level system, save/load, roundabout tool, congestion routing, elevation/bridges.
+- **Implemented & Verified (all 5 headless test suites passing):** road graph and edits; cubic Bezier placement; continuous length-adaptive polyline snapping; mid-segment split; lane-envelope junction solving; default lane routing (with S-curve `< 30°` endpoint-tangent blocking); manual connector overrides; conflict detection; lane-level RouteGraph/A* (preferring early spacious-segment merges); direct-lane traffic spawning (filtered by total route lane changes); smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); opt-in U-turns & variable per-road speed limits (`30..130 km/h`) with decoupled multi-junction `RED`/`STOP` lookahead and overshoot/mutual-stall anti-deadlock recovery (6D).
+- **Immediate Next Phase:** **Save / Load JSON & Built-in Presets** (versioned JSON files in `user://saves/` wrapping `RoadGraph.to_snapshot()` + sim/camera metadata + starter presets + headless round-trip test).
+- **Upcoming Roadmap:** **Build Restrictions** (placement validation & future puzzle build zones); **Non-Destructive Continuation Spill-Over & Compound Junctions** (solving close nodes/overlapping junctions cleanly); **Smart Traffic Lights**; **Congestion-Aware Routing**; optional Light/Heavy vehicle classes, Roundabout tool, Move-It, elevation/bridges, 3D road meshes, and puzzle levels.
 
 ### Main files to open first when resuming work
 
 | Task | Open these first |
 |---|---|
+| Save / Load & Presets (Next) | `src/core/roads/road_graph.gd`, `road_segment.gd`, `junction_node.gd`, `connection_port.gd`, `src/engine/debug/snap_placement_sandbox.gd` |
+| Build Restrictions (Upcoming) | `src/core/roads/road_graph.gd`, `bezier_placement.gd`, `geom2d.gd`, `snap_placement_sandbox.gd` |
 | Road geometry / junction footprint / U-turns | `src/core/junctions/junction_solver.gd`, `junction_node.gd`, `connection_port.gd`, `road_graph.gd` |
 | Lane connector defaults / manual routing | `src/core/routing/lane_connector_algo.gd`, `junction_solver.gd`, `junction_node.gd` |
 | Conflict / reservation bug | `src/core/routing/conflict_detector.gd`, `src/core/traffic/junction_reservation_manager.gd`, `traffic_simulation.gd` |
 | Vehicle pathfinding | `route_graph.gd`, `route_pathfinder.gd`, `lane_track.gd` |
 | Vehicle movement / lane changes / speed limits | `traffic_simulation.gd`, `vehicle_agent.gd`, `vehicle_driver.gd`, `traffic_config.gd`, `lane_track.gd` |
 | Signals / signs / keep-clear / U-turn toggle | `junction_node.gd`, `traffic_signal_controller.gd`, `junction_reservation_manager.gd`, `junction_control_overlay.gd`, `test_phase6_signals.gd`, `test_phase6c_controls.gd` |
-| No-lane-change / segment rules | `road_segment.gd`, `route_graph.gd`, `segment_rules_overlay.gd`, `test_phase6c_controls.gd` |
+| No-lane-change / segment rules / speed limits | `road_segment.gd`, `route_graph.gd`, `segment_rules_overlay.gd`, `test_phase6c_controls.gd` |
 | Editor input / snapping / connector panel | `snap_placement_sandbox.gd`, `snap_resolver.gd`, `snap_config.gd`, `snap_result.gd` |
 
 ---
@@ -307,13 +309,11 @@ RoadGraph
 - Tuning: `node_radius=2.5`, `lane_radius=1.2`, `segment_radius=2.0`, `angle_step_deg=15`, `angle_tolerance_deg=4`, `guideline_dist=1.5`.
 - `set_all(enabled)`, `refresh_all_flag()`, `is_active(type)`: synchronized toggle logic.
 
-#### `snap_resolver.gd` — `class_name SnapResolver` (335 lines)
-- Main API: static `resolve(...)` (starts at line 18).
-- Resolves nearest valid node, lane or segment snap before angle/guideline snaps.
-- Intended priority: `NODE > LANE > SEGMENT > ANGLE_AND_GUIDELINE > ANGLE / GUIDELINE > FREE`.
-- Angle references are local-relative: first-point guide on click 2, previous draft leg on later clicks, or nearby road tangent when no stronger local reference is present. No global-axis snap fallback.
-- Can produce combined angle-plus-guideline solution by intersecting the local angle ray and a nearby road-derived guide ray.
-- Returns `SnapResult`; does not own UI/input state.
+#### `snap_resolver.gd` — `class_name SnapResolver`
+- Main API: static `resolve(...)`.
+- Uses `_estimate_curve_samples()` (`24..96` subdivisions, ~6m chords), `_sample_bezier_polyline()`, and `_closest_point_on_polyline_xz()` for continuous XZ polyline projection on `SEGMENT`, `LANE`, `road_tan`, and `SEG_PERP_GUIDE` (no dead zones on arbitrarily long segments).
+- Priority: `NODE > LANE > SEGMENT > ANGLE_AND_GUIDELINE > ANGLE / GUIDELINE > FREE`.
+- Angle references are strictly local-relative (no global-axis snap fallback) and coexist with guidelines via 2D ray intersection.
 
 ---
 
@@ -461,13 +461,12 @@ Central tuning object; distances are metres, speeds m/s, accelerations m/s², ti
 - `_link_forward()`, `_compute_reachability_for_node()`, `_run_reverse_bfs()`: topology linking and reachability caches.
 - `_port_lane_key()`, `_get_road_speed_limit()`: helpers. Current speed-limit logic derives from the global/default config; there is no per-segment speed-limit field yet.
 
-### 5.4 `route_pathfinder.gd` — `class_name RoutePathfinder` (269 lines)
+### 5.4 `route_pathfinder.gd` — `class_name RoutePathfinder`
 **Purpose:** A* over `LaneTrack` graph to build a route from a start lane/track to destination endpoint.
 
-- `find_route(route_graph, start_track_id, target_node_id, config, allow_lane_changes)`: route result dictionary (`ok`, route `track_ids`, estimated `cost_sec`, etc.). Includes lane-change costs/reachability pruning.
+- `find_route(route_graph, start_track_id, target_node_id, config, allow_lane_changes)`: returns `{ok, track_ids, cost_sec, lane_changes, iterations}`. Applies `config.route_u_turn_penalty_sec` on U-turn connectors and adds a short-segment lane-change penalty (`shortness^2 * 4.5` below `max(65m, 2.5s × speed)`) + mild early-shift tiebreaker (`min(cur_g * 0.03, 0.9)`) so A* aligns vehicles on long pre-ramp segments rather than cramped post-ramp segments.
 - `find_best_route_from_node(...)`: evaluate departure tracks from a source node and choose a suitable route.
-- `_track_travel_time()`, `_heuristic_sec()`: edge cost and heuristic.
-- `_heap_push()`, `_heap_pop()`: binary min-heap primitives for A* open set.
+- `_track_travel_time()`, `_heuristic_sec()`, `_heap_push()`, `_heap_pop()`: cost/heuristic and binary min-heap primitives.
 
 ### 5.5 `vehicle_agent.gd` — `class_name VehicleAgent` (193 lines)
 **Purpose:** Runtime state for one simulated vehicle; no scene node per car.
@@ -748,9 +747,9 @@ godot --headless --script res://src/tests/test_phase6c_controls.gd
 
 - **Main scene vs documented primary testbed:** `project.godot` points to `road_placement_test.tscn`; `snap_placement_sandbox.tscn` is the primary active testbed.
 - **Folder placement exception:** `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are under `src/core/traffic/` even though they extend `Node3D` and own rendering/UI work.
-- **Unused stub & hardcoded clamps:** `RouteGraph._get_road_speed_limit()` is an unused legacy stub (`route_graph.gd:79` reads `seg.get_effective_speed_mps()`). `_compute_approach_distances()` in `traffic_simulation.gd` hardcodes `38.0m`/`16.0m` clamps instead of `TrafficConfig.approach_lookahead_max` / `commit_max_dist`.
-- **Historical milestone docs:** `PHASE3_COMPLETION.md`, `PHASE4_COMPLETION.md`, and `PHASE5_COMPLETION.md` are point-in-time milestone logs; use `docs/01`–`05`, `Quick_Context_2.md`, and current `.gd` source as the authoritative baseline.
-- **Unimplemented planned modules:** `test_phase6d_*.gd`, `LIGHT`/`HEAVY` vehicle classes (6E), Smart Traffic Lights, `src/core/levels/`, and `src/engine/` 3D road mesh builders.
+- **Unused legacy stub:** `RouteGraph._get_road_speed_limit()` is unused (`route_graph.gd` reads `seg.get_effective_speed_mps()`).
+- **Historical milestone docs:** `PHASE3_COMPLETION.md`, `PHASE4_COMPLETION.md`, and `PHASE5_COMPLETION.md` are point-in-time milestone logs; use `docs/01`–`05`, `Quick_Context.md`, and current `.gd` source as the authoritative baseline.
+- **Unimplemented planned modules:** Save/Load & Presets (next), Build Restrictions, Continuation Spill-Over & Compound Junctions, Smart Traffic Lights, Congestion-Aware Routing, optional `LIGHT`/`HEAVY` vehicle classes, Roundabout tool, `src/core/levels/`, `src/engine/` 3D road mesh builders, and optional `test_phase6d_controls.gd`.
 
 ---
 
@@ -758,16 +757,12 @@ godot --headless --script res://src/tests/test_phase6c_controls.gd
 
 `docs/03_workflow_and_paths.md` records:
 
-- Local repo path in the document: `D:\interchange_versions\interchange3`.
-- Remote: `https://github.com/hrishavkhadka/interchange3_remote.git`; primary branch `main`.
-- Shell: Windows PowerShell; commands should be PowerShell-compatible.
-- Godot: 4.8-stable; strictly typed GDScript.
-- Prefer creating scene/node hierarchies and project settings through the Godot Editor UI when that is cleaner.
-- For code delivery, the document says short files can be supplied whole; for longer files provide complete functions (not partial snippets) with exact path/placement instructions.
+- Local repo path: `D:\interchange_versions\interchange3`; remote: `https://github.com/hrishavkhadka/interchange3_remote.git` (`main`).
+- Shell: Windows PowerShell; Godot 4.8-stable; strictly typed GDScript.
+- **Targeted PowerShell inspection:** Ask the user to run short PowerShell snippets (`Get-Content` / `Select-String` / function-range dumps) to read only the relevant functions or files rather than pasting entire multi-thousand-line scripts into chat.
+- Prefer creating scene/node hierarchies and project settings through the Godot Editor UI when cleaner.
+- **No `.patch` files:** Deliver complete files when short, or complete functions with exact placement instructions for longer files.
 - Debug changes visibly using both tagged console logs and 3D visual overlays.
-- Read the current file and verify exact source path before editing; flag architectural debt and edge cases early.
-
-The project document explicitly says **no `.patch` files** for its delivery workflow. Confirm with the user before carrying over workflow assumptions from a different project or checkout.
 
 ---
 
@@ -776,15 +771,13 @@ The project document explicitly says **no `.patch` files** for its delivery work
 When this document is supplied to a new or context-stale assistant, it should:
 
 1. Read **Section 0** completely before proposing changes.
-2. Identify the requested feature and open the file list in Section 0 to establish the relevant subsystem.
-3. Read the current versions of those exact source files; line references here are navigation hints only.
-4. Check the relevant existing tests before designing a fix. Prefer adding a small focused regression test before larger implementation work.
-5. Preserve the data contracts in Section 0 and invariants in Section 8.
-6. Distinguish persisted graph state from regenerated solver output and runtime traffic state.
-7. Make one small, verifiable change at a time. State which headless tests and editor checks should be run; do not claim they passed unless actually executed.
-8. After a successful milestone, update the project docs/status so the next assistant does not inherit stale roadmap information.
+2. Identify the requested feature and use targeted **PowerShell inspection commands** to read the current source files listed in Section 0 (line references here are navigation hints only).
+3. Preserve the data contracts in Section 0 and invariants in Section 8.
+4. Distinguish persisted graph state (`RoadGraph.to_snapshot()`) from regenerated solver output and runtime traffic state (`TrafficSimulation`).
+5. Make clean, verifiable changes delivered as full files or complete functions (no `.patch` files), and give PowerShell commands to run the relevant headless test suites.
+6. After a successful milestone, update the project docs so the next assistant does not inherit stale roadmap information.
 
-**Source-of-truth order:** current `.gd` implementation and its tests → current architecture/design docs where consistent → phase completion/history docs. If behavior is ambiguous, inspect the call chain rather than inferring from a function name or old summary.
+**Source-of-truth order:** current `.gd` implementation and its tests → current architecture/design docs where consistent → phase completion/history docs.
 
 ---
 
