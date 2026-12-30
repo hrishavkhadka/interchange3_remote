@@ -1,0 +1,468 @@
+
+
+================ src\core\traffic\junction_control_overlay.gd (1060-1205) ================
+1060: 
+1061: 	var col_green := Color(0.10, 1.0, 0.36, 0.96)
+1062: 	var col_red := Color(1.0, 0.16, 0.16, 0.96)
+1063: 	var col_housing := Color(0.10, 0.11, 0.14, 0.96)
+1064: 
+1065: 	for pid in node.port_ids:
+1066: 		var port: ConnectionPort = _graph.ports.get(pid)
+1067: 		if port == null:
+1068: 			continue
+1069: 		var seg: RoadSegment = _graph.segments.get(port.segment_id)
+1070: 		if seg == null or seg.road_type == null:
+1071: 			continue
+1072: 
+1073: 		var has_in: bool = false
+1074: 		var right2: Vector2 = port.right_dir
+1075: 		var out2: Vector2 = port.out_dir
+1076: 
+1077: 		# Per-lane glowing stop-bar light strip right at each incoming lane anchor
+1078: 		for a_item in port.lane_anchors:
+1079: 			var a_dict: Dictionary = a_item
+1080: 			if not bool(a_dict.get("is_incoming", false)):
+1081: 				continue
+1082: 			has_in = true
+1083: 			var lidx: int = int(a_dict.get("lane_index", 0))
+1084: 			var apos: Vector2 = a_dict.get("pos", Vector2.ZERO)
+1085: 			var lkey: String = "%s|%d" % [pid, lidx]
+1086: 			var ng: int = int(lane_green.get(lkey, 0))
+1087: 			var nr: int = int(lane_red.get(lkey, 0))
+1088: 			if ng == 0 and nr == 0:
+1089: 				continue
+1090: 
+1091: 			var bar_center: Vector2 = apos + out2 * 0.45
+1092: 			if ng > 0 and nr > 0:
+1093: 				_append_quad_2d(tri_verts, tri_cols, bar_center - right2 * 0.55, right2, out2, 0.55, 0.26, 0.128, col_green)
+1094: 				_append_quad_2d(tri_verts, tri_cols, bar_center + right2 * 0.55, right2, out2, 0.55, 0.26, 0.128, col_red)
+1095: 			else:
+1096: 				var scol: Color = col_green if ng > 0 else col_red
+1097: 				_append_quad_2d(tri_verts, tri_cols, bar_center, right2, out2, 1.15, 0.26, 0.128, scol)
+1098: 
+1099: 		if not has_in:
+1100: 			continue
+1101: 
+1102: 		# 3D roadside traffic-light post placed at the right-hand curb of the leg
+1103: 		var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
+1104: 		var curb_dir: Vector2 = -right2
+1105: 		var post_2d: Vector2 = cut_center + curb_dir * (seg.road_type.total_width * 0.5 + 1.1) + out2 * 0.65
+1106: 		_append_vertical_post(tri_verts, tri_cols, post_2d, 0.05, 2.75, 0.10, col_housing)
+1107: 		_append_disc_tris(tri_verts, tri_cols, post_2d, 0.62, 2.78, col_housing, 14)
+1108: 
+1109: 		var pg: int = int(port_green.get(pid, 0))
+1110: 		var pr: int = int(port_red.get(pid, 0))
+1111: 		var top_col: Color = col_green if (pg > 0 and pr == 0) else (col_red if pr > 0 else Color(0.35, 0.35, 0.40, 0.9))
+1112: 		if pg > 0 and pr > 0:
+1113: 			_append_disc_tris(tri_verts, tri_cols, post_2d - right2 * 0.24, 0.26, 2.82, col_green, 12)
+1114: 			_append_disc_tris(tri_verts, tri_cols, post_2d + right2 * 0.24, 0.26, 2.82, col_red, 12)
+1115: 		else:
+1116: 			_append_disc_tris(tri_verts, tri_cols, post_2d, 0.44, 2.82, top_col, 14)
+1117: 
+1118: func _append_sign_3d(
+1119: 	tri_verts: Array[Vector3],
+1120: 	tri_cols: Array[Color],
+1121: 	pos2: Vector2,
+1122: 	sign_type: int,
+1123: 	is_hovered: bool
+1124: ) -> void:
+1125: 	var y_base: float = 0.132
+1126: 	if is_hovered:
+1127: 		_append_disc_tris(tri_verts, tri_cols, pos2, 1.78, y_base - 0.005, Color(1.0, 1.0, 1.0, 0.85), 18)
+1128: 
+1129: 	if sign_type == JunctionNode.SignType.NONE:
+1130: 		var slot_col := Color(0.48, 0.56, 0.68, 0.72) if is_hovered else Color(0.30, 0.36, 0.46, 0.52)
+1131: 		_append_disc_tris(tri_verts, tri_cols, pos2, 1.25, y_base, slot_col, 16)
+1132: 		return
+1133: 
+1134: 	if sign_type == JunctionNode.SignType.STOP:
+1135: 		var col_red := Color(0.96, 0.14, 0.16, 0.98)
+1136: 		var col_white := Color(0.98, 0.98, 0.98, 0.98)
+1137: 		_append_regular_poly(tri_verts, tri_cols, pos2, 1.48, 8, PI / 8.0, y_base, col_white)
+1138: 		_append_regular_poly(tri_verts, tri_cols, pos2, 1.28, 8, PI / 8.0, y_base + 0.006, col_red)
+1139: 		_append_quad_2d(tri_verts, tri_cols, pos2, Vector2.RIGHT, Vector2.DOWN, 0.74, 0.18, y_base + 0.012, col_white)
+1140: 	elif sign_type == JunctionNode.SignType.YIELD:
+1141: 		var col_red := Color(0.96, 0.18, 0.16, 0.98)
+1142: 		var col_white := Color(0.98, 0.96, 0.92, 0.98)
+1143: 		_append_regular_poly(tri_verts, tri_cols, pos2, 1.62, 3, PI * 0.5, y_base, col_red)
+1144: 		_append_regular_poly(tri_verts, tri_cols, pos2, 1.02, 3, PI * 0.5, y_base + 0.008, col_white)
+1145: 
+1146: # =============================================================================
+1147: # Picking & Geometry Helpers
+1148: # =============================================================================
+1149: 
+1150: func _get_edit_node() -> JunctionNode:
+1151: 	if _graph == null or _edit_junction_id.is_empty():
+1152: 		return null
+1153: 	return _graph.nodes.get(_edit_junction_id)
+1154: 
+1155: func _validate_selection() -> void:
+1156: 	if _edit_junction_id.is_empty() or _graph == null:
+1157: 		return
+1158: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+1159: 	if node == null or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION):
+1160: 		_edit_junction_id = ""
+1161: 		_hover_port_id = ""
+1162: 		_hover_conn_key = ""
+1163: 
+1164: func _port_has_incoming_lanes(port_id: String) -> bool:
+1165: 	var port: ConnectionPort = _graph.ports.get(port_id)
+1166: 	if port == null:
+1167: 		return false
+1168: 	for a_item in port.lane_anchors:
+1169: 		if bool((a_item as Dictionary).get("is_incoming", false)):
+1170: 			return true
+1171: 	return false
+1172: 
+1173: func _compute_port_sign_anchor(port_id: String) -> Dictionary:
+1174: 	var port: ConnectionPort = _graph.ports.get(port_id)
+1175: 	if port == null or not _port_has_incoming_lanes(port_id):
+1176: 		return {"valid": false}
+1177: 	var seg: RoadSegment = _graph.segments.get(port.segment_id)
+1178: 	if seg == null or seg.road_type == null:
+1179: 		return {"valid": false}
+1180: 
+1181: 	var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
+1182: 	var tan3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut)
+1183: 	var out2: Vector2 = Geom2D.xz(tan3)
+1184: 	if not port.is_start:
+1185: 		out2 = -out2
+1186: 	out2 = out2.normalized() if out2.length_squared() > 0.000001 else port.out_dir
+1187: 
+1188: 	return {"valid": true, "pos": cut_center + out2 * 2.1}
+1189: 
+1190: func _pick_port_sign_badge(node: JunctionNode, pos_2d: Vector2, max_dist: float) -> String:
+1191: 	var best_pid: String = ""
+1192: 	var best_d: float = max_dist
+1193: 	for pid in node.port_ids:
+1194: 		var info: Dictionary = _compute_port_sign_anchor(pid)
+1195: 		if not bool(info.get("valid", false)):
+1196: 			continue
+1197: 		var d: float = pos_2d.distance_to(info["pos"])
+1198: 		if d <= best_d:
+1199: 			best_d = d
+1200: 			best_pid = pid
+1201: 	return best_pid
+1202: 
+1203: func _pick_active_connector_key(node: JunctionNode, pos_2d: Vector2, max_dist: float) -> String:
+1204: 	var best_ckey: String = ""
+1205: 	var best_d: float = max_dist
+
+================ src\core\traffic\segment_rules_overlay.gd (510-640) ================
+510: 		_append_quad_2d(tri_verts, tri_cols, pos2 + tan2 * 0.42, right2, tan2, 0.10, 0.24, y_base + 0.010, col_white)
+511: 		_append_quad_2d(tri_verts, tri_cols, pos2, right2, tan2, 0.68, 0.12, y_base + 0.012, col_ring)
+512: 
+513: func _append_segment_outline(
+514: 	tri_verts: Array[Vector3],
+515: 	tri_cols: Array[Color],
+516: 	seg: RoadSegment,
+517: 	col: Color,
+518: 	half_w: float,
+519: 	y: float
+520: ) -> void:
+521: 	var t0: float = seg.t_cut_start
+522: 	var t1: float = seg.t_cut_end
+523: 	if t1 <= t0 + 0.001:
+524: 		return
+525: 	var edge_off: float = seg.road_type.total_width * 0.5 + 0.18
+526: 	var steps: int = 18
+527: 	var left_pts := PackedVector2Array()
+528: 	var right_pts := PackedVector2Array()
+529: 	left_pts.resize(steps + 1)
+530: 	right_pts.resize(steps + 1)
+531: 	for i in range(steps + 1):
+532: 		var t: float = lerpf(t0, t1, float(i) / float(steps))
+533: 		var p2: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t))
+534: 		var tan2: Vector2 = Geom2D.xz(Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t))
+535: 		tan2 = tan2.normalized() if tan2.length_squared() > 0.000001 else Vector2.RIGHT
+536: 		var r2: Vector2 = Geom2D.right_normal(tan2)
+537: 		left_pts[i] = p2 - r2 * edge_off
+538: 		right_pts[i] = p2 + r2 * edge_off
+539: 	_append_ribbon_strip_tris(tri_verts, tri_cols, left_pts, half_w, y, col)
+540: 	_append_ribbon_strip_tris(tri_verts, tri_cols, right_pts, half_w, y, col)
+541: 
+542: # =============================================================================
+543: # Picking & Geometry Helpers
+544: # =============================================================================
+545: 
+546: func _validate_selection() -> void:
+547: 	if _selected_seg_id.is_empty() or _graph == null:
+548: 		return
+549: 	if not _graph.segments.has(_selected_seg_id):
+550: 		_selected_seg_id = ""
+551: 
+552: func _compute_segment_icon_anchors(seg: RoadSegment) -> Dictionary:
+553: 	if seg == null or seg.road_type == null:
+554: 		return {"valid": false}
+555: 	if seg.t_cut_end <= seg.t_cut_start + 0.002:
+556: 		return {"valid": false}
+557: 	var t_mid: float = 0.5 * (seg.t_cut_start + seg.t_cut_end)
+558: 	var pos2: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t_mid))
+559: 	var tan2: Vector2 = Geom2D.xz(Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_mid))
+560: 	tan2 = tan2.normalized() if tan2.length_squared() > 0.000001 else Vector2.RIGHT
+561: 	var right2: Vector2 = Geom2D.right_normal(tan2)
+562: 
+563: 	var vis_len: float = seg.get_length() * maxf(0.0, seg.t_cut_end - seg.t_cut_start)
+564: 	var nlc_pos: Vector2
+565: 	var spd_pos: Vector2
+566: 	if vis_len >= 6.8:
+567: 		var along_off: float = minf(1.85, vis_len * 0.25)
+568: 		nlc_pos = pos2 - tan2 * along_off
+569: 		spd_pos = pos2 + tan2 * along_off
+570: 	else:
+571: 		nlc_pos = pos2 - right2 * 1.65
+572: 		spd_pos = pos2 + right2 * 1.65
+573: 
+574: 	return {
+575: 		"valid": true,
+576: 		"mid_pos": pos2,
+577: 		"nlc_pos": nlc_pos,
+578: 		"spd_pos": spd_pos,
+579: 		"tan": tan2,
+580: 		"right": right2
+581: 	}
+582: 
+583: func _pick_nlc_icon_at(pos_2d: Vector2, max_dist: float) -> String:
+584: 	var best_id: String = ""
+585: 	var best_d: float = max_dist
+586: 	for s_item in _graph.segments.values():
+587: 		var seg: RoadSegment = s_item
+588: 		var anchors: Dictionary = _compute_segment_icon_anchors(seg)
+589: 		if not bool(anchors.get("valid", false)):
+590: 			continue
+591: 		var d: float = pos_2d.distance_to(anchors["nlc_pos"])
+592: 		if d <= best_d:
+593: 			best_d = d
+594: 			best_id = seg.id
+595: 	return best_id
+596: 
+597: func _pick_speed_icon_at(pos_2d: Vector2, max_dist: float) -> String:
+598: 	var best_id: String = ""
+599: 	var best_d: float = max_dist
+600: 	for s_item in _graph.segments.values():
+601: 		var seg: RoadSegment = s_item
+602: 		var anchors: Dictionary = _compute_segment_icon_anchors(seg)
+603: 		if not bool(anchors.get("valid", false)):
+604: 			continue
+605: 		var d: float = pos_2d.distance_to(anchors["spd_pos"])
+606: 		if d <= best_d:
+607: 			best_d = d
+608: 			best_id = seg.id
+609: 	return best_id
+610: 
+611: func _pick_segment_at(pos_2d: Vector2) -> String:
+612: 	var best_id: String = ""
+613: 	var best_margin: float = INF
+614: 	for s_item in _graph.segments.values():
+615: 		var seg: RoadSegment = s_item
+616: 		if seg == null or seg.road_type == null:
+617: 			continue
+618: 		var t0: float = seg.t_cut_start
+619: 		var t1: float = seg.t_cut_end
+620: 		if t1 <= t0 + 0.001:
+621: 			continue
+622: 		var half_w: float = seg.road_type.total_width * 0.5 + 1.0
+623: 		var steps: int = 16
+624: 		var prev_p: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t0))
+625: 		var seg_d: float = INF
+626: 		for k in range(1, steps + 1):
+627: 			var cur_p: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, lerpf(t0, t1, float(k) / float(steps))))
+628: 			var ab: Vector2 = cur_p - prev_p
+629: 			var ab_sq: float = ab.length_squared()
+630: 			var u: float = clampf((pos_2d - prev_p).dot(ab) / ab_sq, 0.0, 1.0) if ab_sq > 0.000001 else 0.0
+631: 			var d: float = pos_2d.distance_to(prev_p + ab * u)
+632: 			if d < seg_d:
+633: 				seg_d = d
+634: 			prev_p = cur_p
+635: 		if seg_d <= half_w and seg_d < best_margin:
+636: 			best_margin = seg_d
+637: 			best_id = seg.id
+638: 	return best_id
+639: 
+640: static func _segment_has_parallel_same_dir_lanes(seg: RoadSegment) -> bool:
+
+================ src\engine\debug\snap_placement_sandbox.gd (665-805) ================
+665: 	_preview_extra_segs.clear()
+666: 
+667: func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
+668: 	if draw_seg == null:
+669: 		return
+670: 	var p0: Vector3 = draw_seg.p0
+671: 	var p1: Vector3 = draw_seg.p1
+672: 	var p2: Vector3 = draw_seg.p2
+673: 	var p3: Vector3 = draw_seg.p3
+674: 	var t0: float = draw_seg.t_cut_start
+675: 	var t1: float = draw_seg.t_cut_end
+676: 	var rt: RoadType = draw_seg.road_type
+677: 	var samples: int = 28
+678: 
+679: 	var center_col: Color = Color(1.0, 0.85, 0.25, 1.0)
+680: 	if is_hovered:
+681: 		if _active_tool == ActiveTool.DEMOLISH:
+682: 			center_col = Color(1.0, 0.2, 0.2, 1.0)
+683: 		elif _active_tool == ActiveTool.UPGRADE:
+684: 			center_col = Color(0.4, 1.0, 0.5, 1.0)
+685: 		elif _active_tool == ActiveTool.FLIP:
+686: 			center_col = Color(1.0, 0.5, 1.0, 1.0)
+687: 
+688: 	var center_pts: PackedVector3Array = Bezier4.sample_points_range(p0, p1, p2, p3, t0, t1, samples)
+689: 	for i in range(samples):
+690: 		_add_line(center_pts[i], center_pts[i + 1], center_col)
+691: 
+692: 	if rt != null:
+693: 		var half_w: float = rt.total_width * 0.5
+694: 		var left_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, -half_w, t0, t1, samples)
+695: 		var right_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, half_w, t0, t1, samples)
+696: 		var base_edge_col: Color = Color(0.85, 0.85, 0.85, 1.0)
+697: 		if is_hovered:
+698: 			base_edge_col = center_col
+699: 
+700: 		var left_col: Color = base_edge_col
+701: 		var right_col: Color = base_edge_col
+702: 		if _active_tool == ActiveTool.LANE_DRAG and not _dragging_edge and str(_hover_edge.get("seg_id", "")) == draw_seg.id:
+703: 			var h_side: RoadEditOps.EdgeSide = _hover_edge.get("side", RoadEditOps.EdgeSide.RIGHT) as RoadEditOps.EdgeSide
+704: 			if h_side == RoadEditOps.EdgeSide.LEFT:
+705: 				left_col = Color(0.2, 1.0, 0.4, 1.0)
+706: 			else:
+707: 				right_col = Color(0.2, 1.0, 0.4, 1.0)
+708: 
+709: 		for i in range(samples):
+710: 			_add_line(left_edge[i], left_edge[i + 1], left_col)
+711: 			_add_line(right_edge[i], right_edge[i + 1], right_col)
+712: 
+713: 		for l in rt.lanes:
+714: 			var lpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, l.lateral_offset, t0, t1, samples)
+715: 			var is_fwd: bool = (l.direction == LaneDef.Direction.FORWARD)
+716: 			var lcol: Color = Color(0.25, 0.82, 1.0, 1.0) if is_fwd else Color(1.0, 0.4, 0.25, 1.0)
+717: 			if is_hovered and _active_tool == ActiveTool.DEMOLISH:
+718: 				lcol = Color(1.0, 0.25, 0.25, 1.0)
+719: 			for i in range(samples):
+720: 				_add_line(lpts[i], lpts[i + 1], lcol)
+721: 			_draw_lane_direction_arrows(lpts, is_fwd, lcol)
+722: 
+723: func _find_junction_containing_point(graph: RoadGraph, pos: Vector3) -> String:
+724: 	var flat_pt: Vector2 = Geom2D.xz(pos)
+725: 	# 1. Strictly inside any solved Junction/Transition boundary polygon
+726: 	for n_item in graph.nodes.values():
+727: 		var node: JunctionNode = n_item
+728: 		for poly in _get_node_polys(node):
+729: 			if poly.size() >= 3 and Geometry2D.is_point_in_polygon(flat_pt, poly):
+730: 				return node.id
+731: 
+732: 	# 2. Within 1.25m of any solved Junction/Transition boundary polygon edge
+733: 	var best_edge_id: String = ""
+734: 	var best_edge_dist: float = 1.25
+735: 	for n_item in graph.nodes.values():
+736: 		var node: JunctionNode = n_item
+737: 		for poly in _get_node_polys(node):
+738: 			if poly.size() >= 3:
+739: 				var ed: float = Geom2D.point_to_polygon_edge_distance(flat_pt, poly)
+740: 				if ed <= best_edge_dist:
+741: 					best_edge_dist = ed
+742: 					best_edge_id = node.id
+743: 	if not best_edge_id.is_empty():
+744: 		return best_edge_id
+745: 
+746: 	# 3. Across the end mouth of a 1-leg ENDPOINT
+747: 	for n_item in graph.nodes.values():
+748: 		var node: JunctionNode = n_item
+749: 		if node.port_ids.size() == 1:
+750: 			var port: ConnectionPort = graph.ports.get(node.port_ids[0])
+751: 			var seg: RoadSegment = graph.segments.get(port.segment_id) if port != null else null
+752: 			if port != null and seg != null and seg.road_type != null:
+753: 				var end_2d: Vector2 = Geom2D.xz(port.world_pos)
+754: 				var rel: Vector2 = flat_pt - end_2d
+755: 				var along: float = absf(rel.dot(port.out_dir))
+756: 				var across: float = absf(rel.dot(port.right_dir))
+757: 				if along <= 1.5 and across <= seg.road_type.total_width * 0.5 + 0.75:
+758: 					return node.id
+759: 
+760: 	return ""
+761: 
+762: func _find_segment_body_hit(graph: RoadGraph, pos: Vector3, extra_margin: float = 0.5) -> Dictionary:
+763: 	var flat_pt: Vector2 = Geom2D.xz(pos)
+764: 	var best_seg_id: String = ""
+765: 	var best_t: float = 0.0
+766: 	var best_lat_dist: float = INF
+767: 	var best_score: float = INF # d - half_w (negative = inside road surface)
+768: 
+769: 	for s_item in graph.segments.values():
+770: 		var seg: RoadSegment = s_item
+771: 		if seg == null or seg.road_type == null:
+772: 			continue
+773: 		var seg_len: float = seg.get_length()
+774: 		if seg_len < 0.01:
+775: 			continue
+776: 		var half_w: float = seg.road_type.total_width * 0.5
+777: 		var limit: float = half_w + extra_margin
+778: 
+779: 		var steps: int = maxi(24, int(ceilf(seg_len / 2.5)))
+780: 		var prev_t: float = 0.0
+781: 		var prev_pt: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, 0.0))
+782: 		var seg_best_d: float = INF
+783: 		var seg_best_t: float = 0.0
+784: 
+785: 		for i in range(1, steps + 1):
+786: 			var cur_t: float = float(i) / float(steps)
+787: 			var cur_pt: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, cur_t))
+788: 			var ab: Vector2 = cur_pt - prev_pt
+789: 			var ab_sq: float = ab.length_squared()
+790: 			var u: float = 0.0
+791: 			if ab_sq > 0.000001:
+792: 				u = clampf((flat_pt - prev_pt).dot(ab) / ab_sq, 0.0, 1.0)
+793: 			var proj: Vector2 = prev_pt + ab * u
+794: 			var d: float = flat_pt.distance_to(proj)
+795: 			if d < seg_best_d:
+796: 				seg_best_d = d
+797: 				seg_best_t = lerpf(prev_t, cur_t, u)
+798: 			prev_t = cur_t
+799: 			prev_pt = cur_pt
+800: 
+801: 		if seg_best_d <= limit:
+802: 			var step_t: float = 1.0 / float(steps)
+803: 			var lo: float = maxf(0.0, seg_best_t - step_t)
+804: 			var hi: float = minf(1.0, seg_best_t + step_t)
+805: 			for _iter in range(6):
+
+================ src\engine\debug\snap_placement_sandbox.gd (1525-1565) ================
+1525: 				_add_line(prev_pts[i], prev_pts[i + 1], pcol)
+1526: 
+1527: 	if _active_tool == ActiveTool.BUILD:
+1528: 		if has_live_preview:
+1529: 			for pnid in _preview_affected_nodes:
+1530: 				var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
+1531: 				if pnode != null and pnode.boundary_poly.size() >= 3:
+1532: 					var pp: PackedVector2Array = pnode.boundary_poly
+1533: 					var poutline: Color = Color(1.0, 0.2, 0.2, 1.0) if pnode.is_degenerate else Color(0.3, 1.0, 0.78, 1.0)
+1534: 					for pi in range(pp.size()):
+1535: 						_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
+1536: 
+1537: 			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
+1538: 			if pseg != null and pseg.road_type != null:
+1539: 				var phw: float = pseg.road_type.total_width * 0.5
+1540: 				var pcenter: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, pseg.t_cut_start, pseg.t_cut_end, 28)
+1541: 				var pleft: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, -phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+1542: 				var pright: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+1543: 				for i in range(28):
+1544: 					_add_line(pcenter[i], pcenter[i + 1], Color(0.4, 1.0, 0.75, 1.0))
+1545: 					_add_line(pleft[i], pleft[i + 1], Color(0.55, 1.0, 0.85, 1.0))
+1546: 					_add_line(pright[i], pright[i + 1], Color(0.55, 1.0, 0.85, 1.0))
+1547: 				for l in pseg.road_type.lanes:
+1548: 					var plpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, l.lateral_offset, pseg.t_cut_start, pseg.t_cut_end, 28)
+1549: 					var plcol: Color = Color(0.3, 0.9, 1.0, 1.0) if l.direction == LaneDef.Direction.FORWARD else Color(1.0, 0.55, 0.35, 1.0)
+1550: 					for i in range(28):
+1551: 						_add_line(plpts[i], plpts[i + 1], plcol)
+1552: 			for dp in _draft_points:
+1553: 				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
+1554: 		elif _draft_points.size() > 0:
+1555: 			var preview_pts: Array[Vector3] = []
+1556: 			for dp in _draft_points:
+1557: 				preview_pts.append(dp)
+1558: 			var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
+1559: 			preview_pts.append(cursor_pt)
+1560: 			var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
+1561: 			var ppts: PackedVector3Array = Bezier4.sample_points(
+1562: 				ctrl.get("p0", _draft_points[0]),
+1563: 				ctrl.get("p1", _draft_points[0]),
+1564: 				ctrl.get("p2", cursor_pt),
+1565: 				ctrl.get("p3", cursor_pt),

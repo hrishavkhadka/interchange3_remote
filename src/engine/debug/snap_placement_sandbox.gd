@@ -665,14 +665,17 @@ func _invalidate_preview_cache() -> void:
 	_preview_extra_segs.clear()
 
 func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
-	if draw_seg == null:
+	if draw_seg == null or draw_seg.is_swallowed_by_junction:
 		return
+	var t0: float = draw_seg.t_cut_start
+	var t1: float = draw_seg.t_cut_end
+	if t1 <= t0 + 0.001:
+		return
+
 	var p0: Vector3 = draw_seg.p0
 	var p1: Vector3 = draw_seg.p1
 	var p2: Vector3 = draw_seg.p2
 	var p3: Vector3 = draw_seg.p3
-	var t0: float = draw_seg.t_cut_start
-	var t1: float = draw_seg.t_cut_end
 	var rt: RoadType = draw_seg.road_type
 	var samples: int = 28
 
@@ -768,22 +771,26 @@ func _find_segment_body_hit(graph: RoadGraph, pos: Vector3, extra_margin: float 
 
 	for s_item in graph.segments.values():
 		var seg: RoadSegment = s_item
-		if seg == null or seg.road_type == null:
+		if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
 			continue
-		var seg_len: float = seg.get_length()
-		if seg_len < 0.01:
+		var t0: float = seg.t_cut_start
+		var t1: float = seg.t_cut_end
+		if t1 <= t0 + 0.001:
+			continue
+		var vis_len: float = seg.get_length() * (t1 - t0)
+		if vis_len < 0.01:
 			continue
 		var half_w: float = seg.road_type.total_width * 0.5
 		var limit: float = half_w + extra_margin
 
-		var steps: int = maxi(24, int(ceilf(seg_len / 2.5)))
-		var prev_t: float = 0.0
-		var prev_pt: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, 0.0))
+		var steps: int = maxi(24, int(ceilf(vis_len / 2.5)))
+		var prev_t: float = t0
+		var prev_pt: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t0))
 		var seg_best_d: float = INF
-		var seg_best_t: float = 0.0
+		var seg_best_t: float = t0
 
 		for i in range(1, steps + 1):
-			var cur_t: float = float(i) / float(steps)
+			var cur_t: float = lerpf(t0, t1, float(i) / float(steps))
 			var cur_pt: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, cur_t))
 			var ab: Vector2 = cur_pt - prev_pt
 			var ab_sq: float = ab.length_squared()
@@ -799,24 +806,24 @@ func _find_segment_body_hit(graph: RoadGraph, pos: Vector3, extra_margin: float 
 			prev_pt = cur_pt
 
 		if seg_best_d <= limit:
-			var step_t: float = 1.0 / float(steps)
-			var lo: float = maxf(0.0, seg_best_t - step_t)
-			var hi: float = minf(1.0, seg_best_t + step_t)
+			var step_t: float = (t1 - t0) / float(steps)
+			var lo: float = maxf(t0, seg_best_t - step_t)
+			var hi: float = minf(t1, seg_best_t + step_t)
 			for _iter in range(6):
-				var t1: float = lerpf(lo, hi, 0.3333)
-				var t2: float = lerpf(lo, hi, 0.6667)
-				var d1: float = flat_pt.distance_to(Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t1)))
-				var d2: float = flat_pt.distance_to(Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t2)))
+				var t1_probe: float = lerpf(lo, hi, 0.3333)
+				var t2_probe: float = lerpf(lo, hi, 0.6667)
+				var d1: float = flat_pt.distance_to(Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t1_probe)))
+				var d2: float = flat_pt.distance_to(Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t2_probe)))
 				if d1 < d2:
-					hi = t2
+					hi = t2_probe
 					if d1 < seg_best_d:
 						seg_best_d = d1
-						seg_best_t = t1
+						seg_best_t = t1_probe
 				else:
-					lo = t1
+					lo = t1_probe
 					if d2 < seg_best_d:
 						seg_best_d = d2
-						seg_best_t = t2
+						seg_best_t = t2_probe
 
 			var score: float = seg_best_d - half_w
 			if score < best_score:
@@ -1451,6 +1458,10 @@ func _refresh_live_preview() -> void:
 			var nid: String = str(rec.get(nkey, ""))
 			if not nid.is_empty() and not _preview_affected_nodes.has(nid):
 				_preview_affected_nodes.append(nid)
+
+	for rnid in JunctionSolver.expand_region(_preview_affected_nodes, pgraph):
+		if not _preview_affected_nodes.has(rnid):
+			_preview_affected_nodes.append(rnid)
 				
 				
 func _rebuild_visuals() -> void:
@@ -1535,7 +1546,7 @@ func _rebuild_visuals() -> void:
 						_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
 
 			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
-			if pseg != null and pseg.road_type != null:
+			if pseg != null and pseg.road_type != null and not pseg.is_swallowed_by_junction and pseg.t_cut_end > pseg.t_cut_start + 0.001:
 				var phw: float = pseg.road_type.total_width * 0.5
 				var pcenter: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, pseg.t_cut_start, pseg.t_cut_end, 28)
 				var pleft: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, -phw, pseg.t_cut_start, pseg.t_cut_end, 28)

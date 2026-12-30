@@ -65,10 +65,12 @@ func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
 		if node.kind == JunctionNode.NodeKind.ENDPOINT:
 			endpoint_node_ids.append(node.id)
 
-	# 2. Build SEGMENT_LANE tracks for every lane on every RoadSegment
+	# 2. Build SEGMENT_LANE tracks for every visible lane on every non-swallowed RoadSegment
 	for s_item in graph.segments.values():
 		var seg: RoadSegment = s_item
 		if seg == null or seg.road_type == null:
+			continue
+		if seg.is_swallowed_by_junction or seg.t_cut_end <= seg.t_cut_start + 0.001:
 			continue
 		var start_port: ConnectionPort = graph.ports.get(seg.start_port_id)
 		var end_port: ConnectionPort = graph.ports.get(seg.end_port_id)
@@ -108,13 +110,15 @@ func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
 		if seg.allow_lane_changes:
 			_build_segment_lane_change_links(seg_ids, config)
 
-	# 4. Bridge CONTINUATION nodes (world-space matching) & Junction/Transition active connectors
+	# 4. Bridge active CONTINUATION nodes & Junction/Transition active connectors
 	for n_item in graph.nodes.values():
 		var node: JunctionNode = n_item
+		if node.is_swallowed_by_junction or node.is_compound_secondary():
+			continue
 		if node.kind == JunctionNode.NodeKind.CONTINUATION:
 			_bridge_continuation_node(node, config)
 		elif node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION:
-			_build_junction_connectors(node, config)
+			_build_junction_connectors(node, config, graph)
 
 	# 5. Classify spawner & sink endpoints
 	for nid in endpoint_node_ids:
@@ -293,7 +297,7 @@ func _bridge_continuation_node(node: JunctionNode, config: TrafficConfig) -> voi
 		_link_forward(a_id, b_id)
 		continuation_bridge_count += 1
 
-func _build_junction_connectors(node: JunctionNode, config: TrafficConfig) -> void:
+func _build_junction_connectors(node: JunctionNode, config: TrafficConfig, graph: RoadGraph) -> void:
 	var node_conns: Array[int] = node_connector_tracks.get(node.id, [] as Array[int])
 	for conn_item in node.active_lane_connections:
 		var conn: Dictionary = conn_item
@@ -304,8 +308,24 @@ func _build_junction_connectors(node: JunctionNode, config: TrafficConfig) -> vo
 		if fp.is_empty() or tp.is_empty() or fl < 0 or tl < 0:
 			continue
 
-		var from_key: String = _port_lane_key(fp, fl)
-		var to_key: String = _port_lane_key(tp, tl)
+		var eff_fp: String = fp
+		var eff_fl: int = fl
+		var f_port: ConnectionPort = graph.ports.get(fp)
+		if f_port != null and not f_port.effective_route_port_id.is_empty():
+			eff_fp = f_port.effective_route_port_id
+			if f_port.effective_lane_map.has(fl):
+				eff_fl = int(f_port.effective_lane_map[fl])
+
+		var eff_tp: String = tp
+		var eff_tl: int = tl
+		var t_port: ConnectionPort = graph.ports.get(tp)
+		if t_port != null and not t_port.effective_route_port_id.is_empty():
+			eff_tp = t_port.effective_route_port_id
+			if t_port.effective_lane_map.has(tl):
+				eff_tl = int(t_port.effective_lane_map[tl])
+
+		var from_key: String = _port_lane_key(eff_fp, eff_fl)
+		var to_key: String = _port_lane_key(eff_tp, eff_tl)
 		if not arriving_by_port_lane.has(from_key) or not departing_by_port_lane.has(to_key):
 			continue
 

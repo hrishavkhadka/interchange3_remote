@@ -1,0 +1,217 @@
+
+
+================ junction_solver.gd (lines 1-60) ================
+class_name JunctionSolver
+extends RefCounted
+
+const MAX_CUTBACK_METERS: float = 44.0
+const MAX_SHARED_SEGMENT_CUT_RATIO: float = 0.48
+const MIN_REMAINING_SEGMENT_BODY: float = 3.0
+const PARALLEL_GORE_DEG: float = 4.0
+const ACUTE_GORE_DEG: float = 24.0
+const COLLINEAR_MIN_DEG: float = 162.0
+const COLLINEAR_MAX_DEG: float = 198.0
+const CONTINUATION_MIN_DEG: float = 170.0
+const MAX_COMPATIBLE_TURN_DEG: float = 150.0
+
+# --- Lane Connection & Envelope Builders ---
+
+#static func _get_sorted_port_lanes(port: ConnectionPort, mouth: Dictionary, want_incoming: bool) -> Array[Dictionary]:
+#	var out_cut: Vector2 = mouth["out_cut"]
+#	var c_cut: Vector2 = mouth["c_cut"]
+#	var travel_ref: Vector2 = -out_cut if want_incoming else out_cut
+#	var driver_right: Vector2 = Geom2D.right_normal(travel_ref)
+#
+#	var items: Array[Dictionary] = []
+#	for a_item in port.lane_anchors:
+#		var a_dict: Dictionary = a_item
+#		if bool(a_dict.get("is_incoming", false)) != want_incoming:
+#			continue
+#		var pos_2d: Vector2 = a_dict.get("pos", Vector2.ZERO)
+#		var lat_key: float = (pos_2d - c_cut).dot(driver_right)
+#		items.append({
+#			"lane_index": int(a_dict.get("lane_index", 0)),
+#			"pos": pos_2d,
+#			"dir": a_dict.get("dir", travel_ref),
+#			"width": float(a_dict.get("width", 3.5)),
+#			"lat_key": lat_key
+#		})
+#
+#	items.sort_custom(Callable(JunctionSolver, "_cmp_lat_key"))
+#	return items
+
+#static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
+#	return float(a.get("lat_key", 0.0)) < float(b.get("lat_key", 0.0))
+
+#static func _cmp_target_order(a: Dictionary, b: Dictionary) -> bool:
+#	var ta: float = float(a.get("turn_rad", 0.0))
+#	var tb: float = float(b.get("turn_rad", 0.0))
+#	if absf(ta - tb) > deg_to_rad(10.0):
+#		return ta < tb
+#	return float(a.get("lat_bias", 0.0)) < float(b.get("lat_bias", 0.0))
+
+#static func _map_lane_slice_monotonic(n_src: int, n_dst: int, src_offset: int) -> Array[Vector2i]:
+#	var pairs: Array[Vector2i] = []
+#	if n_src <= 0 or n_dst <= 0:
+#		return pairs
+#	if n_src == n_dst:
+#		for k in range(n_src):
+#			pairs.append(Vector2i(src_offset + k, k))
+#	elif n_src > n_dst:
+#		for s in range(n_src):
+#			var d: int = int(floor(float(s) * float(n_dst) / float(n_src)))
+#			d = clampi(d, 0, n_dst - 1)
+
+================ src\core\junctions\junction_solver.gd ================
+
+--- static func _compute_acute_gore_cutback( (line 631) ---
+631: static func _compute_acute_gore_cutback(
+632: 	seg_a: RoadSegment,
+633: 	port_a: ConnectionPort,
+634: 	seg_b: RoadSegment,
+635: 	port_b: ConnectionPort,
+636: 	_ref_right_a: Vector2,
+637: 	max_dist: float
+638: ) -> float:
+639: 	var avg_out: Vector2 = port_a.out_dir + port_b.out_dir
+640: 	if avg_out.length_squared() < 0.000001:
+641: 		avg_out = port_a.out_dir
+642: 	else:
+643: 		avg_out = avg_out.normalized()
+644: 	var ref_right: Vector2 = Geom2D.right_normal(avg_out)
+645: 
+646: 	var left_seg: RoadSegment = seg_a
+647: 	var left_port: ConnectionPort = port_a
+648: 	var right_seg: RoadSegment = seg_b
+649: 	var right_port: ConnectionPort = port_b
+650: 
+651: 	# Guarantee left_seg sits on the -ref_right side and right_seg on the +ref_right side
+652: 	# so we always measure between the two INNER facing curbs (never outer-to-outer).
+653: 	var pos_a: Vector2 = Geom2D.xz(port_a.world_pos)
+654: 	var pos_b: Vector2 = Geom2D.xz(port_b.world_pos)
+655: 	var lat_diff: float = (pos_b - pos_a).dot(ref_right)
+656: 	if absf(lat_diff) < 0.05:
+657: 		var probe_s: float = minf(2.0, max_dist)
+658: 		var pa_probe: Dictionary = _sample_curb_pair(seg_a, port_a, probe_s)
+659: 		var pb_probe: Dictionary = _sample_curb_pair(seg_b, port_b, probe_s)
+660: 		var ca: Vector2 = pa_probe["c_pt"]
+661: 		var cb: Vector2 = pb_probe["c_pt"]
+662: 		lat_diff = (cb - ca).dot(ref_right)
+663: 
+664: 	if lat_diff < 0.0:
+665: 		left_seg = seg_b
+666: 		left_port = port_b
+667: 		right_seg = seg_a
+668: 		right_port = port_a
+669: 
+670: 	var limit: float = max_dist
+671: 	var s: float = 0.5
+672: 	while s <= limit:
+673: 		var c_left: Dictionary = _sample_curb_pair(left_seg, left_port, s)
+674: 		var c_right: Dictionary = _sample_curb_pair(right_seg, right_port, s)
+675: 		var r_pt_left: Vector2 = c_left["r_pt"]
+676: 		var l_pt_right: Vector2 = c_right["l_pt"]
+677: 		if (l_pt_right - r_pt_left).dot(ref_right) >= 0.25:
+678: 			return s
+679: 		s += 0.5
+680: 
+681: 	return limit
+682: 
+
+--- static func _do_mouths_or_ribbons_collide( (line 368) ---
+368: static func _do_mouths_or_ribbons_collide(
+369: 	leg_entries: Array[Dictionary],
+370: 	mouth_data: Array[Dictionary],
+371: 	cutbacks: PackedFloat32Array,
+372: 	idx_a: int,
+373: 	idx_b: int
+374: ) -> bool:
+375: 	var ma: Dictionary = mouth_data[idx_a]
+376: 	var mb: Dictionary = mouth_data[idx_b]
+377: 	var la: Vector2 = ma["l_cut"]
+378: 	var ra: Vector2 = ma["r_cut"]
+379: 	var lb: Vector2 = mb["l_cut"]
+380: 	var rb: Vector2 = mb["r_cut"]
+381: 
+382: 	var ix_m: Dictionary = Geom2D.segments_intersect(la, ra, lb, rb)
+383: 	if bool(ix_m.get("hit", false)):
+384: 		return true
+385: 
+386: 	var seg_a: RoadSegment = leg_entries[idx_a]["seg"]
+387: 	var port_a: ConnectionPort = leg_entries[idx_a]["port"]
+388: 	var seg_b: RoadSegment = leg_entries[idx_b]["seg"]
+389: 	var port_b: ConnectionPort = leg_entries[idx_b]["port"]
+390: 
+391: 	var stub_a: Dictionary = _sample_curb_pair(seg_a, port_a, cutbacks[idx_a] + 2.5)
+392: 	var stub_b: Dictionary = _sample_curb_pair(seg_b, port_b, cutbacks[idx_b] + 2.5)
+393: 	var la2: Vector2 = stub_a["l_pt"]
+394: 	var ra2: Vector2 = stub_a["r_pt"]
+395: 	var lb2: Vector2 = stub_b["l_pt"]
+396: 	var rb2: Vector2 = stub_b["r_pt"]
+397: 
+398: 	var a_edges: Array = [[la, la2], [ra, ra2]]
+399: 	var b_edges: Array = [[lb, lb2], [rb, rb2], [lb, rb]]
+400: 	for ae in a_edges:
+401: 		for be in b_edges:
+402: 			var ix_e: Dictionary = Geom2D.segments_intersect(ae[0], ae[1], be[0], be[1])
+403: 			if bool(ix_e.get("hit", false)):
+404: 				return true
+405: 
+406: 	for be in [[lb, lb2], [rb, rb2]]:
+407: 		var ix_am: Dictionary = Geom2D.segments_intersect(la, ra, be[0], be[1])
+408: 		if bool(ix_am.get("hit", false)):
+409: 			return true
+410: 
+411: 	return false
+412: 
+
+================ src\core\roads\road_graph.gd ================
+
+--- func get_snap_nodes( (line 313) ---
+313: func get_snap_nodes() -> Array[Dictionary]:
+314: 	var out: Array[Dictionary] = []
+315: 	for n_item in nodes.values():
+316: 		var n: JunctionNode = n_item
+317: 		out.append({"id": n.id, "pos": n.anchor_pos})
+318: 	return out
+319: 
+
+--- func get_snap_segments( (line 320) ---
+320: func get_snap_segments() -> Array[Dictionary]:
+321: 	var out: Array[Dictionary] = []
+322: 	for s_item in segments.values():
+323: 		var s: RoadSegment = s_item
+324: 		out.append(s.to_snap_dict())
+325: 	return out
+326: 
+
+================ grep: t_cut / port.segment_id / .cutback_dist ================
+junction_control_overlay.gd:1069: var seg: RoadSegment = _graph.segments.get(port.segment_id)
+junction_control_overlay.gd:1103: var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
+junction_control_overlay.gd:1177: var seg: RoadSegment = _graph.segments.get(port.segment_id)
+junction_control_overlay.gd:1181: var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
+junction_control_overlay.gd:1182: var tan3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut)
+segment_rules_overlay.gd:521: var t0: float = seg.t_cut_start
+segment_rules_overlay.gd:522: var t1: float = seg.t_cut_end
+segment_rules_overlay.gd:555: if seg.t_cut_end <= seg.t_cut_start + 0.002:
+segment_rules_overlay.gd:557: var t_mid: float = 0.5 * (seg.t_cut_start + seg.t_cut_end)
+segment_rules_overlay.gd:563: var vis_len: float = seg.get_length() * maxf(0.0, seg.t_cut_end - seg.t_cut_start)
+segment_rules_overlay.gd:618: var t0: float = seg.t_cut_start
+segment_rules_overlay.gd:619: var t1: float = seg.t_cut_end
+snap_placement_sandbox.gd:616: var start_thresh: float = maxf(0.08, seg.t_cut_start + 0.03)
+snap_placement_sandbox.gd:617: var end_thresh: float = minf(0.92, seg.t_cut_end - 0.03)
+snap_placement_sandbox.gd:667: func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
+snap_placement_sandbox.gd:674: var t0: float = draw_seg.t_cut_start
+snap_placement_sandbox.gd:675: var t1: float = draw_seg.t_cut_end
+snap_placement_sandbox.gd:751: var seg: RoadSegment = graph.segments.get(port.segment_id) if port != null else null
+snap_placement_sandbox.gd:762: func _find_segment_body_hit(graph: RoadGraph, pos: Vector3, extra_margin: float = 0.5) -> Dictionary:
+snap_placement_sandbox.gd:909: var body_hit: Dictionary = _find_segment_body_hit(graph, fallback_pos, 0.5)
+snap_placement_sandbox.gd:1500: _draw_road_segment(draw_seg, is_hovered)
+snap_placement_sandbox.gd:1507: _draw_road_segment(eseg, false)
+snap_placement_sandbox.gd:1517: dseg.p0, dseg.p1, dseg.p2, dseg.p3, preview_offset, dseg.t_cut_start, dseg.t_cut_end, 28
+snap_placement_sandbox.gd:1540: var pcenter: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, pseg.t_cut_start, pseg.t_cut_end, 28)
+snap_placement_sandbox.gd:1541: var pleft: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, -phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+snap_placement_sandbox.gd:1542: var pright: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+snap_placement_sandbox.gd:1548: var plpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, l.lateral_offset, pseg.t_cut_start, pseg.t_cut_end, 28)
+snap_placement_sandbox.gd:2996: if seg.t_cut_end <= seg.t_cut_start + 0.001:
+snap_placement_sandbox.gd:3010: seg.p0, seg.p1, seg.p2, seg.p3, div_off + float(side), seg.t_cut_start, seg.t_cut_end, steps

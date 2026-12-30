@@ -518,6 +518,8 @@ func _append_segment_outline(
 	half_w: float,
 	y: float
 ) -> void:
+	if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
+		return
 	var t0: float = seg.t_cut_start
 	var t1: float = seg.t_cut_end
 	if t1 <= t0 + 0.001:
@@ -546,11 +548,12 @@ func _append_segment_outline(
 func _validate_selection() -> void:
 	if _selected_seg_id.is_empty() or _graph == null:
 		return
-	if not _graph.segments.has(_selected_seg_id):
+	var seg: RoadSegment = _graph.segments.get(_selected_seg_id)
+	if seg == null or seg.is_swallowed_by_junction or seg.t_cut_end <= seg.t_cut_start + 0.001:
 		_selected_seg_id = ""
 
 func _compute_segment_icon_anchors(seg: RoadSegment) -> Dictionary:
-	if seg == null or seg.road_type == null:
+	if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
 		return {"valid": false}
 	if seg.t_cut_end <= seg.t_cut_start + 0.002:
 		return {"valid": false}
@@ -613,7 +616,7 @@ func _pick_segment_at(pos_2d: Vector2) -> String:
 	var best_margin: float = INF
 	for s_item in _graph.segments.values():
 		var seg: RoadSegment = s_item
-		if seg == null or seg.road_type == null:
+		if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
 			continue
 		var t0: float = seg.t_cut_start
 		var t1: float = seg.t_cut_end

@@ -59,6 +59,15 @@ var lane_conflicts: Array[Dictionary] = []
 var connector_conflicts: Dictionary = {} # conn_key -> Array[Dictionary] (sorted by my_s_enter)
 var connector_lengths: Dictionary = {}   # conn_key -> float (meters)
 
+# Derived close-node spill-over & compound-junction fields (unserialized; populated by JunctionSolver)
+var is_swallowed_by_junction: bool = false
+var compound_cluster_id: String = ""
+var compound_host_id: String = ""
+var compound_member_ids: Array[String] = []
+
+func is_compound_secondary() -> bool:
+	return not compound_cluster_id.is_empty() and not compound_host_id.is_empty() and compound_host_id != id
+
 func kind_label() -> String:
 	match kind:
 		NodeKind.ORPHAN:

@@ -17,6 +17,10 @@ var tangent_lock_end: bool = false
 var allow_lane_changes: bool = true
 var speed_limit_kmh: int = 0 # 0 = road default from TrafficConfig
 
+# Derived solver fields (unserialized; populated by JunctionSolver)
+var is_swallowed_by_junction: bool = false
+var swallowed_by_node_id: String = ""
+
 func rebuild_lut(steps: int = 64) -> void:
 	lut.build(p0, p1, p2, p3, steps)
 

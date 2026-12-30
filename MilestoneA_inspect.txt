@@ -1,0 +1,1158 @@
+
+
+================ src\core\roads\road_segment.gd ================
+class_name RoadSegment
+extends RefCounted
+
+var id: String = ""
+var road_type: RoadType = null
+var p0: Vector3 = Vector3.ZERO
+var p1: Vector3 = Vector3.ZERO
+var p2: Vector3 = Vector3.ZERO
+var p3: Vector3 = Vector3.ZERO
+var start_port_id: String = ""
+var end_port_id: String = ""
+var lut: ArcLengthLUT = ArcLengthLUT.new()
+var t_cut_start: float = 0.0
+var t_cut_end: float = 1.0
+var tangent_lock_start: bool = false
+var tangent_lock_end: bool = false
+var allow_lane_changes: bool = true
+var speed_limit_kmh: int = 0 # 0 = road default from TrafficConfig
+
+func rebuild_lut(steps: int = 64) -> void:
+	lut.build(p0, p1, p2, p3, steps)
+
+func get_length() -> float:
+	return lut.total_length
+
+func get_effective_speed_mps(default_mps: float) -> float:
+	if speed_limit_kmh <= 0:
+		return default_mps
+	return float(speed_limit_kmh) / 3.6
+
+func to_snap_dict() -> Dictionary:
+	var lane_meta: Array[Dictionary] = []
+	if road_type != null:
+		for lane in road_type.lanes:
+			lane_meta.append({
+				"index": lane.index,
+				"lateral_offset": lane.lateral_offset,
+				"dir": lane.direction_label()
+			})
+	return {
+		"id": id,
+		"p0": p0,
+		"p1": p1,
+		"p2": p2,
+		"p3": p3,
+		"lanes": lane_meta
+	}
+
+func to_dict() -> Dictionary:
+	var rt_id: String = road_type.id if road_type != null else "FF"
+	var rt_pattern: String = road_type.pattern if road_type != null else "FF"
+	var rt_lane_w: float = road_type.lane_width if road_type != null else 3.5
+	var lane_list: Array[Dictionary] = []
+	if road_type != null:
+		for lane in road_type.lanes:
+			lane_list.append({
+				"dir": lane.direction_label(),
+				"width": lane.width
+			})
+	return {
+		"id": id,
+		"rt_id": rt_id,
+		"rt_pattern": rt_pattern,
+		"rt_lane_width": rt_lane_w,
+		"rt_lanes": lane_list,
+		"p0": p0,
+		"p1": p1,
+		"p2": p2,
+		"p3": p3,
+		"start_port_id": start_port_id,
+		"end_port_id": end_port_id,
+		"t_cut_start": t_cut_start,
+		"t_cut_end": t_cut_end,
+		"tangent_lock_start": tangent_lock_start,
+		"tangent_lock_end": tangent_lock_end,
+		"allow_lane_changes": allow_lane_changes,
+		"speed_limit_kmh": speed_limit_kmh
+	}
+
+static func from_dict(d: Dictionary) -> RoadSegment:
+	var s := RoadSegment.new()
+	s.id = str(d.get("id", ""))
+	var rt_id: String = str(d.get("rt_id", "FF"))
+	var rt_pattern: String = str(d.get("rt_pattern", "FF"))
+	var rt_lane_w: float = float(d.get("rt_lane_width", 3.5))
+	var raw_lanes: Array = d.get("rt_lanes", [])
+	if not raw_lanes.is_empty():
+		var custom_lanes: Array[LaneDef] = []
+		for l_item in raw_lanes:
+			var l_dict: Dictionary = l_item
+			var ch: String = str(l_dict.get("dir", "F"))
+			var lw: float = float(l_dict.get("width", rt_lane_w))
+			custom_lanes.append(LaneDef.from_char(ch, lw))
+		s.road_type = RoadType.from_lanes(rt_id, custom_lanes)
+	else:
+		s.road_type = RoadType.from_pattern(rt_pattern, rt_lane_w)
+
+	s.p0 = d.get("p0", Vector3.ZERO)
+	s.p1 = d.get("p1", Vector3.ZERO)
+	s.p2 = d.get("p2", Vector3.ZERO)
+	s.p3 = d.get("p3", Vector3.ZERO)
+	s.start_port_id = str(d.get("start_port_id", ""))
+	s.end_port_id = str(d.get("end_port_id", ""))
+	s.t_cut_start = float(d.get("t_cut_start", 0.0))
+	s.t_cut_end = float(d.get("t_cut_end", 1.0))
+	s.tangent_lock_start = bool(d.get("tangent_lock_start", false))
+	s.tangent_lock_end = bool(d.get("tangent_lock_end", false))
+	s.allow_lane_changes = bool(d.get("allow_lane_changes", true))
+	s.speed_limit_kmh = maxi(0, int(d.get("speed_limit_kmh", 0)))
+	s.rebuild_lut()
+	return s
+
+================ src\core\junctions\connection_port.gd ================
+class_name ConnectionPort
+extends RefCounted
+
+enum OffsetMode {
+	CENTER,
+	LATERAL_FROM_ANCHOR,
+	ALIGN_TO_PORT,
+	FREE_LOCAL
+}
+
+enum AlignRef {
+	LEFT_EDGE,
+	CENTER,
+	RIGHT_EDGE,
+	LANE_INDEX
+}
+
+# Persistent graph fields
+var id: String = ""
+var node_id: String = ""
+var segment_id: String = ""
+var is_start: bool = true
+var offset_mode: OffsetMode = OffsetMode.CENTER
+var lateral_offset: float = 0.0
+var align_target_port_id: String = ""
+var align_src_ref: AlignRef = AlignRef.LEFT_EDGE
+var align_src_lane_idx: int = -1
+var align_dst_ref: AlignRef = AlignRef.LEFT_EDGE
+var align_dst_lane_idx: int = -1
+var local_offset_xz: Vector2 = Vector2.ZERO
+
+# Computed solver fields (populated by JunctionSolver in Phase 3)
+var world_pos: Vector3 = Vector3.ZERO
+var out_dir: Vector2 = Vector2.RIGHT
+var right_dir: Vector2 = Vector2.DOWN
+var cutback_dist: float = 0.0
+var t_cut: float = 0.0
+var lane_anchors: Array[Dictionary] = []
+
+func to_dict() -> Dictionary:
+	return {
+		"id": id,
+		"node_id": node_id,
+		"segment_id": segment_id,
+		"is_start": is_start,
+		"offset_mode": int(offset_mode),
+		"lateral_offset": lateral_offset,
+		"align_target_port_id": align_target_port_id,
+		"align_src_ref": int(align_src_ref),
+		"align_src_lane_idx": align_src_lane_idx,
+		"align_dst_ref": int(align_dst_ref),
+		"align_dst_lane_idx": align_dst_lane_idx,
+		"local_offset_xz": local_offset_xz,
+		"world_pos": world_pos
+	}
+
+static func from_dict(d: Dictionary) -> ConnectionPort:
+	var p := ConnectionPort.new()
+	p.id = str(d.get("id", ""))
+	p.node_id = str(d.get("node_id", ""))
+	p.segment_id = str(d.get("segment_id", ""))
+	p.is_start = bool(d.get("is_start", true))
+	p.offset_mode = int(d.get("offset_mode", int(OffsetMode.CENTER))) as OffsetMode
+	p.lateral_offset = float(d.get("lateral_offset", 0.0))
+	p.align_target_port_id = str(d.get("align_target_port_id", ""))
+	p.align_src_ref = int(d.get("align_src_ref", int(AlignRef.LEFT_EDGE))) as AlignRef
+	p.align_src_lane_idx = int(d.get("align_src_lane_idx", -1))
+	p.align_dst_ref = int(d.get("align_dst_ref", int(AlignRef.LEFT_EDGE))) as AlignRef
+	p.align_dst_lane_idx = int(d.get("align_dst_lane_idx", -1))
+	p.local_offset_xz = d.get("local_offset_xz", Vector2.ZERO)
+	p.world_pos = d.get("world_pos", Vector3.ZERO)
+	return p
+
+================ junction_node.gd (lines 1-90) ================
+class_name JunctionNode
+extends RefCounted
+
+enum NodeKind {
+	ORPHAN,
+	ENDPOINT,
+	CONTINUATION,
+	TRANSITION,
+	JUNCTION
+}
+
+enum SignType {
+	NONE,
+	YIELD,
+	STOP
+}
+
+enum SignalPreset {
+	CYCLE_ENTRIES,
+	CYCLE_EXITS
+}
+
+const DEFAULT_PHASE_START_BUFFER: float = 0.0
+const DEFAULT_PHASE_DURATION: float = 7.0
+
+# Persistent graph fields
+var id: String = ""
+var anchor_pos: Vector3 = Vector3.ZERO
+var port_ids: Array[String] = []
+var has_manual_overrides: bool = false
+var manual_overrides: Dictionary = {} # conn_key ("from_port|from_lane|to_port|to_lane") -> bool
+
+# Persistent Phase 6 junction control fields (serialized; skipped by live runtime clocks)
+var port_signs: Dictionary = {}           # port_id (String) -> SignType (int); absent == NONE
+var allow_enter_blocked: bool = false
+var allow_u_turns: bool = false
+var lights_enabled: bool = false
+var signal_is_smart: bool = false         # Placeholder for future Smart Traffic Lights tier
+var signal_cycle_offset: float = 0.0
+var has_custom_signal_plan: bool = false
+var control_topology_sig: String = ""
+var always_green_conns: Array[String] = [] # Active conn_keys that stay green across all phases
+var signal_phases: Array[Dictionary] = []  # [{name, active_conns: Array[String], start_buffer, phase_duration}]
+
+# Computed solver fields (populated by JunctionSolver)
+var kind: NodeKind = NodeKind.ORPHAN
+var boundary_poly: PackedVector2Array = PackedVector2Array()
+var boundary_polys: Array[PackedVector2Array] = []
+var corner_records: Array[Dictionary] = []
+var is_degenerate: bool = false
+var all_lane_connections: Array[Dictionary] = []
+var default_lane_connections: Array[Dictionary] = []
+var active_lane_connections: Array[Dictionary] = []
+var orphan_entry_count: int = 0
+var orphan_exit_count: int = 0
+
+# Computed conflict & reservation lookup fields (populated by ConflictDetector via JunctionSolver)
+var lane_conflicts: Array[Dictionary] = []
+var connector_conflicts: Dictionary = {} # conn_key -> Array[Dictionary] (sorted by my_s_enter)
+var connector_lengths: Dictionary = {}   # conn_key -> float (meters)
+
+func kind_label() -> String:
+	match kind:
+		NodeKind.ORPHAN:
+			return "ORPHAN"
+		NodeKind.ENDPOINT:
+			return "ENDPOINT"
+		NodeKind.CONTINUATION:
+			return "CONTINUATION"
+		NodeKind.TRANSITION:
+			return "TRANSITION"
+		NodeKind.JUNCTION:
+			return "JUNCTION"
+	return "UNKNOWN"
+
+static func sign_label(sign_type: int) -> String:
+	match sign_type:
+		SignType.YIELD:
+			return "YIELD"
+		SignType.STOP:
+			return "STOP"
+	return "NONE"
+
+func has_orphan_lanes() -> bool:
+	return (orphan_entry_count + orphan_exit_count) > 0
+
+func get_connector_conflicts(conn_key: String, blocking_only: bool = true) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var raw_list: Array = connector_conflicts.get(conn_key, [])
+	for item in raw_list:
+
+================ src\core\junctions\junction_solver.gd (selected) ================
+
+--- static func solve_junction( (line 1364) ---
+1364: static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
+1365: 	if node == null or graph == null:
+1366: 		return
+1367: 
+1368: 	node.boundary_poly = PackedVector2Array()
+1369: 	node.boundary_polys.clear()
+1370: 	node.corner_records.clear()
+1371: 	node.all_lane_connections.clear()
+1372: 	node.default_lane_connections.clear()
+1373: 	node.active_lane_connections.clear()
+1374: 	node.lane_conflicts.clear()
+1375: 	node.connector_conflicts.clear()
+1376: 	node.connector_lengths.clear()
+1377: 	node.orphan_entry_count = 0
+1378: 	node.orphan_exit_count = 0
+1379: 	node.is_degenerate = false
+1380: 
+1381: 	var anchor_2d: Vector2 = Geom2D.xz(node.anchor_pos)
+1382: 
+1383: 	# Collect valid attached ports, outward frames, and lane flow metadata
+1384: 	var leg_entries: Array[Dictionary] = []
+1385: 	for pid in node.port_ids:
+1386: 		var port: ConnectionPort = graph.ports.get(pid)
+1387: 		if port == null:
+1388: 			continue
+1389: 		var seg: RoadSegment = graph.segments.get(port.segment_id)
+1390: 		if seg == null or seg.road_type == null:
+1391: 			continue
+1392: 
+1393: 		var t_end_raw: float = 0.0 if port.is_start else 1.0
+1394: 		var end_v3: Vector3 = seg.p0 if port.is_start else seg.p3
+1395: 		var tan_v3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_end_raw)
+1396: 		var out_2d: Vector2 = Geom2D.xz(tan_v3)
+1397: 		if not port.is_start:
+1398: 			out_2d = -out_2d
+1399: 		if out_2d.length_squared() < 0.000001:
+1400: 			var chord: Vector2 = Geom2D.xz(seg.p3 - seg.p0)
+1401: 			if not port.is_start:
+1402: 				chord = -chord
+1403: 			out_2d = chord.normalized() if chord.length_squared() > 0.000001 else Vector2.RIGHT
+1404: 		else:
+1405: 			out_2d = out_2d.normalized()
+1406: 
+1407: 		var right_2d: Vector2 = Geom2D.right_normal(out_2d)
+1408: 		var half_w: float = seg.road_type.total_width * 0.5
+1409: 		var pos_2d: Vector2 = Geom2D.xz(end_v3)
+1410: 
+1411: 		port.world_pos = end_v3
+1412: 		port.out_dir = out_2d
+1413: 		port.right_dir = right_2d
+1414: 		port.cutback_dist = 0.0
+1415: 		port.t_cut = t_end_raw
+1416: 		port.lane_anchors.clear()
+1417: 
+1418: 		var in_lane_pts: Array[Vector2] = []
+1419: 		var out_lane_pts: Array[Vector2] = []
+1420: 		for lane in seg.road_type.lanes:
+1421: 			var lat_in_port: float = lane.lateral_offset if port.is_start else -lane.lateral_offset
+1422: 			var lpt: Vector2 = pos_2d + right_2d * lat_in_port
+1423: 			var is_fwd: bool = (lane.direction == LaneDef.Direction.FORWARD)
+1424: 			var is_incoming: bool = (not is_fwd) if port.is_start else is_fwd
+1425: 			if is_incoming:
+1426: 				in_lane_pts.append(lpt)
+1427: 			else:
+1428: 				out_lane_pts.append(lpt)
+1429: 
+1430: 		leg_entries.append({
+1431: 			"port": port,
+1432: 			"seg": seg,
+1433: 			"pos_2d": pos_2d,
+1434: 			"out_dir": out_2d,
+1435: 			"right_dir": right_2d,
+1436: 			"half_w": half_w,
+1437: 			"r0": pos_2d + right_2d * half_w,
+1438: 			"l0": pos_2d - right_2d * half_w,
+1439: 			"in_lane_pts": in_lane_pts,
+1440: 			"out_lane_pts": out_lane_pts,
+1441: 			"dir_angle": fposmod(atan2(out_2d.y, out_2d.x), TAU),
+1442: 			"sort_key": 0.0
+1443: 		})
+1444: 
+1445: 	var n_legs: int = leg_entries.size()
+1446: 	if n_legs == 0:
+1447: 		node.kind = JunctionNode.NodeKind.ORPHAN
+1448: 		if not graph.is_preview_graph:
+1449: 			node.reset_to_default_connections()
+1450: 			node.port_signs.clear()
+1451: 			node.allow_u_turns = false
+1452: 			node.lights_enabled = false
+1453: 			node.always_green_conns.clear()
+1454: 			node.signal_phases.clear()
+1455: 			node.has_custom_signal_plan = false
+1456: 		return
+1457: 
+1458: 	if n_legs == 1:
+1459: 		node.kind = JunctionNode.NodeKind.ENDPOINT
+1460: 		var only_entry: Dictionary = leg_entries[0]
+1461: 		_apply_port_cutback(only_entry["port"], only_entry["seg"], 0.0)
+1462: 		if not graph.is_preview_graph:
+1463: 			node.reset_to_default_connections()
+1464: 			node.port_signs.clear()
+1465: 			node.allow_u_turns = false
+1466: 			node.lights_enabled = false
+1467: 			node.always_green_conns.clear()
+1468: 			node.signal_phases.clear()
+1469: 			node.has_custom_signal_plan = false
+1470: 		return
+1471: 
+1472: 	# Classify degree-2 nodes using localized world-space lane composition; keep TRANSITION if U-turns enabled
+1473: 	if n_legs == 2:
+1474: 		var e0: Dictionary = leg_entries[0]
+1475: 		var e1: Dictionary = leg_entries[1]
+1476: 		var s0: RoadSegment = e0["seg"]
+1477: 		var s1: RoadSegment = e1["seg"]
+1478: 		var p0_2d: Vector2 = e0["pos_2d"]
+1479: 		var p1_2d: Vector2 = e1["pos_2d"]
+1480: 		var d0: Vector2 = e0["out_dir"]
+1481: 		var d1: Vector2 = e1["out_dir"]
+1482: 		var same_world_profile: bool = _ports_match_seamlessly_in_world(e0, e1)
+1483: 		var aligned_pos: bool = (p0_2d.distance_to(p1_2d) <= 0.05)
+1484: 		var angle_between_deg: float = rad_to_deg(acos(clampf(d0.dot(d1), -1.0, 1.0)))
+1485: 		if same_world_profile and aligned_pos and angle_between_deg >= CONTINUATION_MIN_DEG and not node.allow_u_turns:
+1486: 			node.kind = JunctionNode.NodeKind.CONTINUATION
+1487: 			_apply_port_cutback(e0["port"], s0, 0.0)
+1488: 			_apply_port_cutback(e1["port"], s1, 0.0)
+1489: 			if not graph.is_preview_graph:
+1490: 				node.reset_to_default_connections()
+1491: 				node.port_signs.clear()
+1492: 				node.lights_enabled = false
+1493: 				node.always_green_conns.clear()
+1494: 				node.signal_phases.clear()
+1495: 				node.has_custom_signal_plan = false
+1496: 			return
+1497: 		node.kind = JunctionNode.NodeKind.TRANSITION
+1498: 	else:
+1499: 		node.kind = JunctionNode.NodeKind.JUNCTION
+1500: 
+1501: 	# Step 1: Perimeter-aware CW sort
+1502: 	_sort_leg_entries_cw(leg_entries)
+1503: 
+1504: 	# Step 1B: Compute exact topological gaps directly from outward vectors
+1505: 	var corner_gaps: PackedFloat32Array = _compute_corner_gaps(leg_entries)
+1506: 
+1507: 	# Step 2: Initialize far-end-aware cutback bounds and anchor-projected baselines
+1508: 	var cutbacks: PackedFloat32Array = PackedFloat32Array()
+1509: 	cutbacks.resize(n_legs)
+1510: 	var max_cutbacks: PackedFloat32Array = PackedFloat32Array()
+1511: 	max_cutbacks.resize(n_legs)
+1512: 
+1513: 	for i in range(n_legs):
+1514: 		var seg_i: RoadSegment = leg_entries[i]["seg"]
+1515: 		var port_i: ConnectionPort = leg_entries[i]["port"]
+1516: 		var pos_i: Vector2 = leg_entries[i]["pos_2d"]
+1517: 		var out_i: Vector2 = leg_entries[i]["out_dir"]
+1518: 		max_cutbacks[i] = _compute_leg_max_cutback(seg_i, port_i, graph)
+1519: 		var proj_along: float = (pos_i - anchor_2d).dot(out_i)
+1520: 		var base_cut: float = maxf(1.0, -proj_along + 1.0) if proj_along < 0.0 else 1.0
+1521: 		cutbacks[i] = minf(base_cut, max_cutbacks[i])
+1522: 
+1523: 	var acute_rad: float = deg_to_rad(ACUTE_GORE_DEG)
+1524: 
+1525: 	# Step 2A: All-pairs continuous taper + angle-capped compatible lane intersections
+1526: 	for i in range(n_legs):
+1527: 		for j in range(i + 1, n_legs):
+1528: 			var a: Dictionary = leg_entries[i]
+1529: 			var b: Dictionary = leg_entries[j]
+1530: 			var out_a: Vector2 = a["out_dir"]
+1531: 			var out_b: Vector2 = b["out_dir"]
+1532: 			var ang_ij: float = acos(clampf(out_a.dot(out_b), -1.0, 1.0))
+1533: 			var compatible: bool = _legs_have_compatible_flow(a, b, n_legs)
+1534: 
+1535: 			# Continuous opposing-taper contribution (active smoothly from 115 deg up to 180 deg)
+1536: 			if compatible and ang_ij >= deg_to_rad(115.0):
+1537: 				var lat_shift: float = _max_compatible_lateral_shift(a, b)
+1538: 				var half_diff: float = absf(float(a["half_w"]) - float(b["half_w"]))
+1539: 				var effective_shift: float = maxf(lat_shift, half_diff)
+1540: 				var taper_weight: float = clampf((rad_to_deg(ang_ij) - 115.0) / 45.0, 0.0, 1.0)
+1541: 				if effective_shift > 0.25 or n_legs == 2:
+1542: 					var min_total: float = 6.0 if (n_legs == 2 and node.allow_u_turns) else 4.0
+1543: 					var req_total: float = clampf(maxf(min_total, 1.45 * effective_shift), min_total, 22.0) * taper_weight
+1544: 					var axis_raw: Vector2 = out_b - out_a
+1545: 					if axis_raw.length_squared() > 0.0001:
+1546: 						var axis: Vector2 = axis_raw.normalized()
+1547: 						var pos_a: Vector2 = a["pos_2d"]
+1548: 						var pos_b: Vector2 = b["pos_2d"]
+1549: 						var proj_a: float = (pos_a - anchor_2d).dot(-axis)
+1550: 						var proj_b: float = (pos_b - anchor_2d).dot(axis)
+1551: 						var target_half: float = req_total * 0.5
+1552: 						var raw_need_a: float = maxf(0.0, target_half - proj_a)
+1553: 						var raw_need_b: float = maxf(0.0, target_half - proj_b)
+1554: 						var share_a: float = minf(raw_need_a, max_cutbacks[i])
+1555: 						var share_b: float = minf(raw_need_b, max_cutbacks[j])
+1556: 						var deficit_a: float = raw_need_a - share_a
+1557: 						var deficit_b: float = raw_need_b - share_b
+1558: 						share_b = minf(share_b + deficit_a, max_cutbacks[j])
+1559: 						share_a = minf(share_a + deficit_b, max_cutbacks[i])
+1560: 						cutbacks[i] = maxf(cutbacks[i], share_a)
+1561: 						cutbacks[j] = maxf(cutbacks[j], share_b)
+1562: 
+1563: 			if ang_ij <= acute_rad:
+1564: 				var seg_a: RoadSegment = a["seg"]
+1565: 				var seg_b: RoadSegment = b["seg"]
+1566: 				var port_a: ConnectionPort = a["port"]
+1567: 				var port_b: ConnectionPort = b["port"]
+1568: 				var right_a: Vector2 = a["right_dir"]
+1569: 				var lat_dist: float = absf((b["pos_2d"] - a["pos_2d"]).dot(right_a))
+1570: 				if lat_dist < (float(a["half_w"]) + float(b["half_w"]) + 0.15):
+1571: 					var max_acute: float = minf(minf(max_cutbacks[i], max_cutbacks[j]), 2.0 * maxf(seg_a.road_type.total_width, seg_b.road_type.total_width))
+1572: 					var gore_dist: float = _compute_acute_gore_cutback(seg_a, port_a, seg_b, port_b, right_a, max_acute)
+1573: 					cutbacks[i] = maxf(cutbacks[i], gore_dist)
+1574: 					cutbacks[j] = maxf(cutbacks[j], gore_dist)
+1575: 			elif compatible and ang_ij < deg_to_rad(172.0):
+1576: 				var lat_shift_c: float = _max_compatible_lateral_shift(a, b)
+1577: 				var deflect_deg: float = rad_to_deg(PI - ang_ij)
+1578: 				var shallow_cap: float = clampf(maxf(5.5, 0.95 * lat_shift_c), 5.5, 14.5)
+1579: 				var blend: float = clampf((deflect_deg - 15.0) / 50.0, 0.0, 1.0)
+1580: 				var pair_cap: float = lerpf(shallow_cap, MAX_CUTBACK_METERS, blend * blend)
+1581: 				var offset_reach: float = maxf(a["pos_2d"].distance_to(anchor_2d), b["pos_2d"].distance_to(anchor_2d))
+1582: 				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + offset_reach + 14.0, 32.0)
+1583: 				var lane_setback: float = clampf(2.4 * sin(ang_ij * 0.5), 1.6, 3.2)
+1584: 				var req_pair: Vector2 = _compatible_lane_intersection_cutbacks(a, b, max_reach, lane_setback)
+1585: 				if req_pair.x > 0.0:
+1586: 					cutbacks[i] = maxf(cutbacks[i], minf(minf(req_pair.x, pair_cap), max_cutbacks[i]))
+1587: 				if req_pair.y > 0.0:
+1588: 					cutbacks[j] = maxf(cutbacks[j], minf(minf(req_pair.y, pair_cap), max_cutbacks[j]))
+1589: 
+1590: 	# Step 2B: Adjacent clockwise curb-line intersections with smooth shallow-angle cap
+1591: 	var pair_meta: Array[Dictionary] = []
+1592: 	for i in range(n_legs):
+1593: 		var j: int = (i + 1) % n_legs
+1594: 		var a: Dictionary = leg_entries[i]
+1595: 		var b: Dictionary = leg_entries[j]
+1596: 
+1597: 		var gap: float = corner_gaps[i]
+1598: 		var r0_a: Vector2 = a["r0"]
+1599: 		var l0_b: Vector2 = b["l0"]
+1600: 		var out_a: Vector2 = a["out_dir"]
+1601: 		var out_b: Vector2 = b["out_dir"]
+1602: 		var compatible: bool = _legs_have_compatible_flow(a, b, n_legs)
+1603: 		var ctype: String = "DIRECT_SPAN"
+1604: 
+1605: 		if gap >= deg_to_rad(COLLINEAR_MAX_DEG):
+1606: 			ctype = "OUTER_BEND"
+1607: 		elif gap >= deg_to_rad(COLLINEAR_MIN_DEG):
+1608: 			ctype = "OUTER_SPAN"
+1609: 		elif gap <= deg_to_rad(PARALLEL_GORE_DEG):
+1610: 			ctype = "GORE_SEAM"
+1611: 		else:
+1612: 			var ix: Dictionary = Geom2D.line_line_intersect(r0_a, out_a, l0_b, out_b)
+1613: 			if bool(ix.get("hit", false)):
+1614: 				var u: float = float(ix.get("u", -999.0))
+1615: 				var v: float = float(ix.get("v", -999.0))
+1616: 				var offset_reach: float = maxf(a["pos_2d"].distance_to(anchor_2d), b["pos_2d"].distance_to(anchor_2d))
+1617: 				var max_reach: float = maxf(float(a["half_w"]) + float(b["half_w"]) + offset_reach + 16.0, 36.0)
+1618: 				var fillet_arm: float = _desired_fillet_arm(gap, compatible)
+1619: 				var gap_deg: float = rad_to_deg(gap)
+1620: 				var edge_cap: float = MAX_CUTBACK_METERS
+1621: 				if gap_deg > 130.0:
+1622: 					var obt_t: float = clampf((162.0 - gap_deg) / 32.0, 0.0, 1.0)
+1623: 					edge_cap = lerpf(12.0, MAX_CUTBACK_METERS, obt_t * obt_t)
+1624: 				elif gap_deg < 24.0:
+1625: 					edge_cap = 14.0
+1626: 				if u > 0.0 and u <= edge_cap and v > -max_reach and v <= MAX_CUTBACK_METERS:
+1627: 					cutbacks[i] = maxf(cutbacks[i], minf(minf(u + fillet_arm, edge_cap), max_cutbacks[i]))
+1628: 				if v > 0.0 and v <= edge_cap and u > -max_reach and u <= MAX_CUTBACK_METERS:
+1629: 					cutbacks[j] = maxf(cutbacks[j], minf(minf(v + fillet_arm, edge_cap), max_cutbacks[j]))
+1630: 				ctype = "FILLET_CORNER" if compatible else "GORE_CORNER"
+1631: 
+1632: 		pair_meta.append({
+1633: 			"leg_a": i,
+1634: 			"leg_b": j,
+1635: 			"gap_rad": gap,
+1636: 			"compatible": compatible,
+1637: 			"corner_type": ctype,
+1638: 			"r0_a": r0_a,
+1639: 			"l0_b": l0_b
+1640: 		})
+1641: 
+1642: 	for i in range(n_legs):
+1643: 		cutbacks[i] = clampf(cutbacks[i], 0.0, max_cutbacks[i])
+1644: 
+1645: 	# Step 3: Iterative rebalancing
+1646: 	var mouth_data: Array[Dictionary] = _evaluate_all_mouths(leg_entries, cutbacks)
+1647: 	for _iter in range(20):
+1648: 		var adjusted: bool = false
+1649: 
+1650: 		if _enforce_forward_facing_corners(mouth_data, pair_meta, cutbacks, max_cutbacks):
+1651: 			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+1652: 			adjusted = true
+1653: 
+1654: 		if _enforce_lane_turn_clearance(leg_entries, mouth_data, cutbacks, max_cutbacks):
+1655: 			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+1656: 			adjusted = true
+1657: 
+1658: 		if _align_parallel_sibling_mouths(leg_entries, anchor_2d, cutbacks, max_cutbacks):
+1659: 			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+1660: 			adjusted = true
+1661: 
+1662: 		var collided: bool = false
+1663: 		for a_idx in range(n_legs):
+1664: 			for b_idx in range(a_idx + 1, n_legs):
+1665: 				if _do_mouths_or_ribbons_collide(leg_entries, mouth_data, cutbacks, a_idx, b_idx):
+1666: 					var can_a: bool = cutbacks[a_idx] + 0.01 < max_cutbacks[a_idx]
+1667: 					var can_b: bool = cutbacks[b_idx] + 0.01 < max_cutbacks[b_idx]
+1668: 					var imbalance_limit: float = 4.0 if n_legs == 2 else 16.0
+1669: 					if can_a and (not can_b and cutbacks[a_idx] - cutbacks[b_idx] < imbalance_limit or can_b and cutbacks[a_idx] <= cutbacks[b_idx] + 2.0):
+1670: 						cutbacks[a_idx] = minf(cutbacks[a_idx] + 1.0, max_cutbacks[a_idx])
+1671: 						collided = true
+1672: 					if can_b and (not can_a and cutbacks[b_idx] - cutbacks[a_idx] < imbalance_limit or can_a and cutbacks[b_idx] <= cutbacks[a_idx] + 2.0):
+1673: 						cutbacks[b_idx] = minf(cutbacks[b_idx] + 1.0, max_cutbacks[b_idx])
+1674: 						collided = true
+1675: 		if collided:
+1676: 			mouth_data = _evaluate_all_mouths(leg_entries, cutbacks)
+1677: 			adjusted = true
+1678: 
+1679: 		if not adjusted:
+1680: 			break
+1681: 
+1682: 	# Step 4A: Generate cross-port lane connections + opt-in same-port U-turns
+1683: 	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)
+1684: 
+1685: 	if not graph.is_preview_graph:
+1686: 		_resolve_lane_connection_states(node, leg_entries, mouth_data)
+1687: 
+1688: 	for i in range(n_legs):
+1689: 		var j: int = (i + 1) % n_legs
+1690: 		var ma: Dictionary = mouth_data[i]
+1691: 		var mb: Dictionary = mouth_data[j]
+1692: 		node.corner_records.append({
+1693: 			"leg_a": i,
+1694: 			"leg_b": j,
+1695: 			"corner_type": "LANE_ENVELOPE",
+1696: 			"has_apex": false,
+1697: 			"apex": Vector2.ZERO,
+1698: 			"r0_a": ma["r_cut"],
+1699: 			"l0_b": mb["l_cut"],
+1700: 			"l_cut_a": ma["l_cut"],
+1701: 			"r_cut_a": ma["r_cut"],
+1702: 			"l_cut_b": mb["l_cut"]
+1703: 		})
+1704: 
+1705: 	# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
+1706: 	if not node.all_lane_connections.is_empty():
+1707: 		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
+1708: 			node.all_lane_connections, leg_entries, mouth_data
+1709: 		)
+1710: 		var valid_env: Array[PackedVector2Array] = []
+1711: 		for ep in env_polys:
+1712: 			if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
+1713: 				valid_env.append(ep)
+1714: 		if not valid_env.is_empty():
+1715: 			node.boundary_polys = valid_env
+1716: 			node.boundary_poly = valid_env[0]
+1717: 			node.is_degenerate = false
+1718: 			return
+1719: 
+1720: 	# Step 4C: Curb-based fallback
+1721: 	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
+1722: 	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
+1723: 
+1724: 	if clean_poly.size() >= 4 and Geom2D.has_self_intersection(clean_poly):
+1725: 		var straight_records: Array[Dictionary] = []
+1726: 		var straight_raw: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, straight_records, false)
+1727: 		var straight_clean: PackedVector2Array = Geom2D.clean_polygon(straight_raw, 0.04)
+1728: 		if straight_clean.size() >= 3 and not Geom2D.has_self_intersection(straight_clean):
+1729: 			clean_poly = straight_clean
+1730: 			node.corner_records = straight_records
+1731: 
+1732: 	if clean_poly.size() < 3:
+1733: 		node.is_degenerate = true
+1734: 		node.boundary_poly = clean_poly
+1735: 		if not clean_poly.is_empty():
+1736: 			node.boundary_polys = [clean_poly]
+1737: 		print("[WARN] Junction ", node.id, " has <3 boundary vertices")
+1738: 		return
+1739: 
+1740: 	var has_cross: bool = Geom2D.has_self_intersection(clean_poly)
+1741: 	var tris: PackedInt32Array = Geometry2D.triangulate_polygon(clean_poly)
+1742: 	if has_cross or tris.is_empty():
+1743: 		node.is_degenerate = true
+1744: 		var hull: PackedVector2Array = Geometry2D.convex_hull(clean_poly)
+1745: 		node.boundary_poly = hull
+1746: 		node.boundary_polys = [hull]
+1747: 		print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
+1748: 	else:
+1749: 		node.is_degenerate = false
+1750: 		node.boundary_poly = clean_poly
+1751: 		node.boundary_polys = [clean_poly]
+1752: 
+
+--- static func _compute_leg_max_cutback( (line 183) ---
+183: static func _compute_leg_max_cutback(seg: RoadSegment, port: ConnectionPort, graph: RoadGraph) -> float:
+184: 	var seg_len: float = seg.get_length()
+185: 	if seg_len <= MIN_REMAINING_SEGMENT_BODY:
+186: 		return 0.0
+187: 
+188: 	var other_pid: String = seg.end_port_id if port.is_start else seg.start_port_id
+189: 	var other_port: ConnectionPort = graph.ports.get(other_pid)
+190: 	var other_node: JunctionNode = graph.nodes.get(other_port.node_id) if other_port != null else null
+191: 
+192: 	if other_node == null or other_node.port_ids.size() <= 1 or other_node.kind == JunctionNode.NodeKind.CONTINUATION:
+193: 		return minf(MAX_CUTBACK_METERS, maxf(0.0, seg_len - MIN_REMAINING_SEGMENT_BODY))
+194: 
+195: 	var other_cut: float = other_port.cutback_dist if other_port != null else 0.0
+196: 	if other_cut > 0.05:
+197: 		return minf(MAX_CUTBACK_METERS, maxf(0.0, seg_len - other_cut - MIN_REMAINING_SEGMENT_BODY))
+198: 	return minf(MAX_CUTBACK_METERS, seg_len * MAX_SHARED_SEGMENT_CUT_RATIO)
+199: 
+
+--- static func _evaluate_all_mouths( (line 360) ---
+360: static func _evaluate_all_mouths(leg_entries: Array[Dictionary], cutbacks: PackedFloat32Array) -> Array[Dictionary]:
+361: 	var mouths: Array[Dictionary] = []
+362: 	for i in range(leg_entries.size()):
+363: 		var entry: Dictionary = leg_entries[i]
+364: 		var m_info: Dictionary = _apply_port_cutback(entry["port"], entry["seg"], cutbacks[i])
+365: 		mouths.append(m_info)
+366: 	return mouths
+367: 
+
+--- static func _apply_port_cutback( (line 579) ---
+579: static func _apply_port_cutback(port: ConnectionPort, seg: RoadSegment, cutback_m: float) -> Dictionary:
+580: 	var seg_len: float = seg.get_length()
+581: 	var t_cut: float = 0.0
+582: 	if port.is_start:
+583: 		t_cut = seg.lut.distance_to_t(cutback_m)
+584: 		seg.t_cut_start = t_cut
+585: 	else:
+586: 		t_cut = seg.lut.distance_to_t(maxf(0.0, seg_len - cutback_m))
+587: 		seg.t_cut_end = t_cut
+588: 
+589: 	if seg.t_cut_start > seg.t_cut_end:
+590: 		var mid_t: float = 0.5 * (seg.t_cut_start + seg.t_cut_end)
+591: 		seg.t_cut_start = mid_t
+592: 		seg.t_cut_end = mid_t
+593: 		t_cut = mid_t
+594: 
+595: 	port.cutback_dist = cutback_m
+596: 	port.t_cut = t_cut
+597: 
+598: 	var c_cut_3: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t_cut)
+599: 	var tan_3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_cut)
+600: 	var out_cut: Vector2 = Geom2D.xz(tan_3)
+601: 	if not port.is_start:
+602: 		out_cut = -out_cut
+603: 	out_cut = out_cut.normalized() if out_cut.length_squared() > 0.000001 else port.out_dir
+604: 	var right_cut: Vector2 = Geom2D.right_normal(out_cut)
+605: 	var c_cut_2: Vector2 = Geom2D.xz(c_cut_3)
+606: 	var half_w: float = seg.road_type.total_width * 0.5
+607: 
+608: 	port.lane_anchors.clear()
+609: 	for lane in seg.road_type.lanes:
+610: 		var lat_in_port: float = lane.lateral_offset if port.is_start else -lane.lateral_offset
+611: 		var lane_pos_2d: Vector2 = c_cut_2 + right_cut * lat_in_port
+612: 		var is_fwd: bool = (lane.direction == LaneDef.Direction.FORWARD)
+613: 		var is_incoming: bool = (not is_fwd) if port.is_start else is_fwd
+614: 		var travel_dir: Vector2 = -out_cut if is_incoming else out_cut
+615: 		port.lane_anchors.append({
+616: 			"lane_index": lane.index,
+617: 			"pos": lane_pos_2d,
+618: 			"dir": travel_dir,
+619: 			"is_incoming": is_incoming,
+620: 			"width": lane.width
+621: 		})
+622: 
+623: 	return {
+624: 		"c_cut": c_cut_2,
+625: 		"out_cut": out_cut,
+626: 		"right_cut": right_cut,
+627: 		"l_cut": c_cut_2 - right_cut * half_w,
+628: 		"r_cut": c_cut_2 + right_cut * half_w
+629: 	}
+630: 
+
+--- static func _ports_match_seamlessly_in_world( (line 697) ---
+697: static func _ports_match_seamlessly_in_world(e0: Dictionary, e1: Dictionary) -> bool:
+698: 	var s0: RoadSegment = e0["seg"]
+699: 	var s1: RoadSegment = e1["seg"]
+700: 	var p0: ConnectionPort = e0["port"]
+701: 	var p1: ConnectionPort = e1["port"]
+702: 	if s0 == null or s1 == null or s0.road_type == null or s1.road_type == null:
+703: 		return false
+704: 
+705: 	var lanes0: Array = s0.road_type.lanes
+706: 	var lanes1: Array = s1.road_type.lanes
+707: 	if lanes0.size() != lanes1.size():
+708: 		return false
+709: 	if absf(s0.road_type.total_width - s1.road_type.total_width) > 0.05:
+710: 		return false
+711: 
+712: 	# Express both ports in leg 0's local cross-section (along e0["right_dir"]).
+713: 	# Since leg 1 points opposite to leg 0 (d1 ~= -d0, r1 ~= -r0), leg 1's lat1 maps to -lat1.
+714: 	var prof0: Array[Dictionary] = []
+715: 	for lane_item in lanes0:
+716: 		var lane: LaneDef = lane_item
+717: 		var lat0: float = lane.lateral_offset if p0.is_start else -lane.lateral_offset
+718: 		var is_fwd0: bool = (lane.direction == LaneDef.Direction.FORWARD)
+719: 		var is_in0: bool = (not is_fwd0) if p0.is_start else is_fwd0
+720: 		prof0.append({"lat": lat0, "width": lane.width, "is_in": is_in0})
+721: 
+722: 	var prof1: Array[Dictionary] = []
+723: 	for lane_item in lanes1:
+724: 		var lane: LaneDef = lane_item
+725: 		var lat1: float = lane.lateral_offset if p1.is_start else -lane.lateral_offset
+726: 		var is_fwd1: bool = (lane.direction == LaneDef.Direction.FORWARD)
+727: 		var is_in1: bool = (not is_fwd1) if p1.is_start else is_fwd1
+728: 		prof1.append({"lat": -lat1, "width": lane.width, "is_in": is_in1})
+729: 
+730: 	prof0.sort_custom(Callable(JunctionSolver, "_cmp_profile_lat"))
+731: 	prof1.sort_custom(Callable(JunctionSolver, "_cmp_profile_lat"))
+732: 
+733: 	for k in range(prof0.size()):
+734: 		var a: Dictionary = prof0[k]
+735: 		var b: Dictionary = prof1[k]
+736: 		if absf(float(a["lat"]) - float(b["lat"])) > 0.05:
+737: 			return false
+738: 		if absf(float(a["width"]) - float(b["width"])) > 0.05:
+739: 			return false
+740: 		# Seamless continuation requires incoming flow on one port to match outgoing flow on the other.
+741: 		if bool(a["is_in"]) == bool(b["is_in"]):
+742: 			return false
+743: 
+744: 	return true
+745: 
+
+================ src\core\roads\road_graph.gd (selected) ================
+
+--- func _mark_neighbor_junctions_dirty( (line 138) ---
+138: func _mark_neighbor_junctions_dirty(node_id: String) -> void:
+139: 	var node: JunctionNode = nodes.get(node_id)
+140: 	if node == null:
+141: 		return
+142: 	for pid in node.port_ids:
+143: 		var port: ConnectionPort = ports.get(pid)
+144: 		if port == null:
+145: 			continue
+146: 		var seg: RoadSegment = segments.get(port.segment_id)
+147: 		if seg == null:
+148: 			continue
+149: 		var far_pid: String = seg.end_port_id if port.is_start else seg.start_port_id
+150: 		var far_port: ConnectionPort = ports.get(far_pid)
+151: 		if far_port != null and not far_port.node_id.is_empty():
+152: 			mark_junction_dirty(far_port.node_id)
+153: 
+154: # Splits an existing segment at parameter t in (0, 1) via exact De Casteljau subdivision.
+155: # If t falls inside an existing cutback or within min_end_margin_m of either end,
+156: # returns the existing endpoint node without splitting.
+
+--- func split_segment_at_t( (line 157) ---
+157: func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5) -> Dictionary:
+158: 	var seg: RoadSegment = segments.get(seg_id)
+159: 	if seg == null:
+160: 		return {"ok": false, "node_id": "", "did_split": false}
+161: 
+162: 	var old_start_port: ConnectionPort = ports.get(seg.start_port_id)
+163: 	var old_end_port: ConnectionPort = ports.get(seg.end_port_id)
+164: 	if old_start_port == null or old_end_port == null:
+165: 		return {"ok": false, "node_id": "", "did_split": false}
+166: 
+167: 	var start_node_id: String = old_start_port.node_id
+168: 	var end_node_id: String = old_end_port.node_id
+169: 	var ct: float = clampf(t, 0.0, 1.0)
+170: 
+171: 	var total_len: float = seg.get_length()
+172: 	var margin_t: float = clampf(min_end_margin_m / maxf(total_len, 0.1), 0.04, 0.45)
+173: 	var start_guard: float = maxf(margin_t, seg.t_cut_start + 0.02)
+174: 	var end_guard: float = minf(1.0 - margin_t, seg.t_cut_end - 0.02)
+175: 
+176: 	if start_guard >= end_guard:
+177: 		var near_nid: String = start_node_id if ct < 0.5 else end_node_id
+178: 		return {"ok": true, "node_id": near_nid, "did_split": false, "split_t": ct}
+179: 	if ct <= start_guard:
+180: 		return {"ok": true, "node_id": start_node_id, "did_split": false, "split_t": ct}
+181: 	if ct >= end_guard:
+182: 		return {"ok": true, "node_id": end_node_id, "did_split": false, "split_t": ct}
+183: 
+184: 	var sp: Dictionary = Bezier4.split_at(seg.p0, seg.p1, seg.p2, seg.p3, ct)
+185: 	var split_pt_raw: Vector3 = sp.get("point", seg.p0)
+186: 	var split_pt: Vector3 = Vector3(split_pt_raw.x, 0.05, split_pt_raw.z)
+187: 	var left_d: Dictionary = sp.get("left", {})
+188: 	var right_d: Dictionary = sp.get("right", {})
+189: 
+190: 	var mid_nid: String = "node_%d" % _next_node_num
+191: 	_next_node_num += 1
+192: 	var mid_node := JunctionNode.new()
+193: 	mid_node.id = mid_nid
+194: 	mid_node.anchor_pos = split_pt
+195: 	mid_node.kind = JunctionNode.NodeKind.CONTINUATION
+196: 	nodes[mid_nid] = mid_node
+197: 
+198: 	var left_seg_id: String = "seg_%d" % _next_seg_num
+199: 	_next_seg_num += 1
+200: 	var right_seg_id: String = "seg_%d" % _next_seg_num
+201: 	_next_seg_num += 1
+202: 
+203: 	var mid_left_pid: String = "port_%d" % _next_port_num
+204: 	_next_port_num += 1
+205: 	var mid_left_port := ConnectionPort.new()
+206: 	mid_left_port.id = mid_left_pid
+207: 	mid_left_port.node_id = mid_nid
+208: 	mid_left_port.segment_id = left_seg_id
+209: 	mid_left_port.is_start = false
+210: 	mid_left_port.world_pos = split_pt
+211: 	mid_left_port.offset_mode = ConnectionPort.OffsetMode.CENTER
+212: 	mid_left_port.local_offset_xz = Vector2.ZERO
+213: 	ports[mid_left_pid] = mid_left_port
+214: 	mid_node.port_ids.append(mid_left_pid)
+215: 
+216: 	var mid_right_pid: String = "port_%d" % _next_port_num
+217: 	_next_port_num += 1
+218: 	var mid_right_port := ConnectionPort.new()
+219: 	mid_right_port.id = mid_right_pid
+220: 	mid_right_port.node_id = mid_nid
+221: 	mid_right_port.segment_id = right_seg_id
+222: 	mid_right_port.is_start = true
+223: 	mid_right_port.world_pos = split_pt
+224: 	mid_right_port.offset_mode = ConnectionPort.OffsetMode.CENTER
+225: 	mid_right_port.local_offset_xz = Vector2.ZERO
+226: 	ports[mid_right_pid] = mid_right_port
+227: 	mid_node.port_ids.append(mid_right_pid)
+228: 
+229: 	old_start_port.segment_id = left_seg_id
+230: 	old_end_port.segment_id = right_seg_id
+231: 
+232: 	var rt_left: RoadType = null
+233: 	var rt_right: RoadType = null
+234: 	if seg.road_type != null:
+235: 		rt_left = RoadType.from_pattern(seg.road_type.pattern, seg.road_type.lane_width)
+236: 		rt_right = RoadType.from_pattern(seg.road_type.pattern, seg.road_type.lane_width)
+237: 
+238: 	var left_seg := RoadSegment.new()
+239: 	left_seg.id = left_seg_id
+240: 	left_seg.road_type = rt_left
+241: 	left_seg.p0 = left_d.get("p0", seg.p0)
+242: 	left_seg.p1 = left_d.get("p1", seg.p0)
+243: 	left_seg.p2 = left_d.get("p2", split_pt)
+244: 	left_seg.p3 = split_pt
+245: 	left_seg.start_port_id = old_start_port.id
+246: 	left_seg.end_port_id = mid_left_pid
+247: 	left_seg.allow_lane_changes = seg.allow_lane_changes
+248: 	left_seg.speed_limit_kmh = seg.speed_limit_kmh
+249: 	left_seg.rebuild_lut()
+250: 
+251: 	var right_seg := RoadSegment.new()
+252: 	right_seg.id = right_seg_id
+253: 	right_seg.road_type = rt_right
+254: 	right_seg.p0 = split_pt
+255: 	right_seg.p1 = right_d.get("p1", split_pt)
+256: 	right_seg.p2 = right_d.get("p2", seg.p3)
+257: 	right_seg.p3 = right_d.get("p3", seg.p3)
+258: 	right_seg.start_port_id = mid_right_pid
+259: 	right_seg.end_port_id = old_end_port.id
+260: 	right_seg.allow_lane_changes = seg.allow_lane_changes
+261: 	right_seg.speed_limit_kmh = seg.speed_limit_kmh
+262: 	right_seg.rebuild_lut()
+263: 
+264: 	segments.erase(seg_id)
+265: 	dirty_segments.erase(seg_id)
+266: 	segments[left_seg_id] = left_seg
+267: 	segments[right_seg_id] = right_seg
+268: 
+269: 	_refresh_node_kind(start_node_id)
+270: 	_refresh_node_kind(mid_nid)
+271: 	_refresh_node_kind(end_node_id)
+272: 	mark_segment_dirty(left_seg_id)
+273: 	mark_segment_dirty(right_seg_id)
+274: 	mark_junction_dirty(start_node_id)
+275: 	mark_junction_dirty(mid_nid)
+276: 	mark_junction_dirty(end_node_id)
+277: 	solve_dirty_junctions()
+278: 
+279: 	return {
+280: 		"ok": true,
+281: 		"node_id": mid_nid,
+282: 		"did_split": true,
+283: 		"left_seg_id": left_seg_id,
+284: 		"right_seg_id": right_seg_id,
+285: 		"split_t": ct,
+286: 		"start_node_id": start_node_id,
+287: 		"end_node_id": end_node_id
+288: 	}
+289: 
+
+--- func solve_dirty_junctions( (line 435) ---
+435: func solve_dirty_junctions() -> void:
+436: 	var ids_to_solve: Array[String] = []
+437: 	for nid_item in dirty_junctions.keys():
+438: 		ids_to_solve.append(str(nid_item))
+439: 	for nid in ids_to_solve:
+440: 		var node: JunctionNode = nodes.get(nid)
+441: 		if node != null:
+442: 			JunctionSolver.solve_junction(node, self)
+443: 	clear_dirty()
+444: 
+
+--- func solve_all_junctions( (line 445) ---
+445: func solve_all_junctions() -> void:
+446: 	for n_item in nodes.values():
+447: 		var node: JunctionNode = n_item
+448: 		JunctionSolver.solve_junction(node, self)
+449: 	clear_dirty()
+450: 
+
+================ src\core\traffic\route_graph.gd (selected) ================
+
+--- func rebuild( (line 53) ---
+53: func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
+54: 	clear()
+55: 	if graph == null:
+56: 		return
+57: 
+58: 	# 1. Cache node positions and endpoint lists
+59: 	for n_item in graph.nodes.values():
+60: 		var node: JunctionNode = n_item
+61: 		node_positions[node.id] = Vector3(node.anchor_pos.x, 0.0, node.anchor_pos.z)
+62: 		node_arriving_tracks[node.id] = [] as Array[int]
+63: 		node_departing_tracks[node.id] = [] as Array[int]
+64: 		node_connector_tracks[node.id] = [] as Array[int]
+65: 		if node.kind == JunctionNode.NodeKind.ENDPOINT:
+66: 			endpoint_node_ids.append(node.id)
+67: 
+68: 	# 2. Build SEGMENT_LANE tracks for every lane on every RoadSegment
+69: 	for s_item in graph.segments.values():
+70: 		var seg: RoadSegment = s_item
+71: 		if seg == null or seg.road_type == null:
+72: 			continue
+73: 		var start_port: ConnectionPort = graph.ports.get(seg.start_port_id)
+74: 		var end_port: ConnectionPort = graph.ports.get(seg.end_port_id)
+75: 		if start_port == null or end_port == null:
+76: 			continue
+77: 
+78: 		var speed_lim: float = clampf(
+79: 			seg.get_effective_speed_mps(config.default_speed_limit),
+80: 			1.0,
+81: 			config.max_speed
+82: 		)
+83: 		var seg_ids: Array[int] = []
+84: 		for lane in seg.road_type.lanes:
+85: 			var tid: int = tracks.size()
+86: 			var tr: LaneTrack = LaneTrack.build_from_segment_lane(
+87: 				tid, seg, lane, start_port, end_port, speed_lim, config
+88: 			)
+89: 			tracks.append(tr)
+90: 			seg_ids.append(tid)
+91: 
+92: 			var arr_key: String = _port_lane_key(tr.to_port_id, tr.lane_index)
+93: 			var dep_key: String = _port_lane_key(tr.from_port_id, tr.lane_index)
+94: 			arriving_by_port_lane[arr_key] = tid
+95: 			departing_by_port_lane[dep_key] = tid
+96: 
+97: 			var arr_list: Array[int] = node_arriving_tracks.get(tr.to_node_id, [] as Array[int])
+98: 			arr_list.append(tid)
+99: 			node_arriving_tracks[tr.to_node_id] = arr_list
+100: 
+101: 			var dep_list: Array[int] = node_departing_tracks.get(tr.from_node_id, [] as Array[int])
+102: 			dep_list.append(tid)
+103: 			node_departing_tracks[tr.from_node_id] = dep_list
+104: 
+105: 		segment_tracks[seg.id] = seg_ids
+106: 
+107: 		# 3. Link adjacent same-direction lanes only if lane changes are allowed on this segment
+108: 		if seg.allow_lane_changes:
+109: 			_build_segment_lane_change_links(seg_ids, config)
+110: 
+111: 	# 4. Bridge CONTINUATION nodes (world-space matching) & Junction/Transition active connectors
+112: 	for n_item in graph.nodes.values():
+113: 		var node: JunctionNode = n_item
+114: 		if node.kind == JunctionNode.NodeKind.CONTINUATION:
+115: 			_bridge_continuation_node(node, config)
+116: 		elif node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION:
+117: 			_build_junction_connectors(node, config)
+118: 
+119: 	# 5. Classify spawner & sink endpoints
+120: 	for nid in endpoint_node_ids:
+121: 		var dep_arr: Array[int] = node_departing_tracks.get(nid, [] as Array[int])
+122: 		var arr_arr: Array[int] = node_arriving_tracks.get(nid, [] as Array[int])
+123: 		if not dep_arr.is_empty():
+124: 			spawner_node_ids.append(nid)
+125: 		if not arr_arr.is_empty():
+126: 			sink_node_ids.append(nid)
+127: 
+128: 	# 6. Precompute instant O(1) reachability maps for every sink ENDPOINT
+129: 	for sink_id in sink_node_ids:
+130: 		_compute_reachability_for_node(sink_id)
+131: 
+
+--- func _bridge_continuation_node( (line 249) ---
+249: func _bridge_continuation_node(node: JunctionNode, config: TrafficConfig) -> void:
+250: 	var arriving: Array[int] = node_arriving_tracks.get(node.id, [] as Array[int])
+251: 	var departing: Array[int] = node_departing_tracks.get(node.id, [] as Array[int])
+252: 	if arriving.is_empty() or departing.is_empty():
+253: 		return
+254: 
+255: 	var max_dist: float = config.continuation_match_radius
+256: 	var min_dot: float = config.continuation_min_dir_dot
+257: 
+258: 	var candidates: Array[Dictionary] = []
+259: 	for a_id in arriving:
+260: 		var tr_a: LaneTrack = tracks[a_id]
+261: 		for b_id in departing:
+262: 			var tr_b: LaneTrack = tracks[b_id]
+263: 			if tr_a.segment_id == tr_b.segment_id:
+264: 				continue
+265: 			var dist_xz: float = Vector2(
+266: 				tr_a.end_pos.x - tr_b.start_pos.x,
+267: 				tr_a.end_pos.z - tr_b.start_pos.z
+268: 			).length()
+269: 			if dist_xz > max_dist:
+270: 				continue
+271: 			var align_dot: float = tr_a.end_dir.dot(tr_b.start_dir)
+272: 			if align_dot < min_dot:
+273: 				continue
+274: 			candidates.append({
+275: 				"a_id": a_id,
+276: 				"b_id": b_id,
+277: 				"score": dist_xz + (1.0 - align_dot) * 0.5
+278: 			})
+279: 
+280: 	candidates.sort_custom(func(x: Dictionary, y: Dictionary) -> bool:
+281: 		return float(x["score"]) < float(y["score"])
+282: 	)
+283: 
+284: 	var used_a: Dictionary = {}
+285: 	var used_b: Dictionary = {}
+286: 	for cand in candidates:
+287: 		var a_id: int = int(cand["a_id"])
+288: 		var b_id: int = int(cand["b_id"])
+289: 		if used_a.has(a_id) or used_b.has(b_id):
+290: 			continue
+291: 		used_a[a_id] = true
+292: 		used_b[b_id] = true
+293: 		_link_forward(a_id, b_id)
+294: 		continuation_bridge_count += 1
+295: 
+
+--- func _build_junction_connectors( (line 296) ---
+296: func _build_junction_connectors(node: JunctionNode, config: TrafficConfig) -> void:
+297: 	var node_conns: Array[int] = node_connector_tracks.get(node.id, [] as Array[int])
+298: 	for conn_item in node.active_lane_connections:
+299: 		var conn: Dictionary = conn_item
+300: 		var fp: String = str(conn.get("from_port_id", ""))
+301: 		var fl: int = int(conn.get("from_lane", -1))
+302: 		var tp: String = str(conn.get("to_port_id", ""))
+303: 		var tl: int = int(conn.get("to_lane", -1))
+304: 		if fp.is_empty() or tp.is_empty() or fl < 0 or tl < 0:
+305: 			continue
+306: 
+307: 		var from_key: String = _port_lane_key(fp, fl)
+308: 		var to_key: String = _port_lane_key(tp, tl)
+309: 		if not arriving_by_port_lane.has(from_key) or not departing_by_port_lane.has(to_key):
+310: 			continue
+311: 
+312: 		var from_tid: int = int(arriving_by_port_lane[from_key])
+313: 		var to_tid: int = int(departing_by_port_lane[to_key])
+314: 		var from_tr: LaneTrack = tracks[from_tid]
+315: 		var to_tr: LaneTrack = tracks[to_tid]
+316: 
+317: 		var ckey: String = str(conn.get("key", ""))
+318: 		if ckey.is_empty():
+319: 			ckey = LaneConnectorAlgo.make_connection_key(fp, fl, tp, tl)
+320: 
+321: 		var conn_speed: float = minf(from_tr.base_speed_limit, to_tr.base_speed_limit)
+322: 		var cid: int = tracks.size()
+323: 		var conn_tr: LaneTrack = LaneTrack.build_from_connector(
+324: 			cid, node, conn, ckey, from_tr, to_tr, conn_speed, config
+325: 		)
+326: 		tracks.append(conn_tr)
+327: 		connector_by_key[ckey] = cid
+328: 		node_conns.append(cid)
+329: 		_link_forward(from_tid, cid)
+330: 		_link_forward(cid, to_tid)
+331: 		junction_connector_count += 1
+332: 
+333: 	node_connector_tracks[node.id] = node_conns
+334: 

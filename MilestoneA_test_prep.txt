@@ -1,0 +1,96 @@
+
+================ road_graph.gd func signatures ================
+21: func clear() -> void:
+31: func clear_history() -> void:
+35: func mark_segment_dirty(seg_id: String) -> void:
+38: func mark_junction_dirty(node_id: String) -> void:
+41: func clear_dirty() -> void:
+45: func ensure_node_at(pos: Vector3, merge_radius: float = 0.25) -> String:
+62: func add_segment_between_nodes(
+138: func _mark_neighbor_junctions_dirty(node_id: String) -> void:
+157: func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5) -> Dictionary:
+296: func _refresh_node_kind(node_id: String) -> void:
+319: func get_snap_nodes() -> Array[Dictionary]:
+328: func get_snap_segments() -> Array[Dictionary]:
+337: func push_undo_snapshot() -> void:
+343: func undo() -> bool:
+351: func redo() -> bool:
+359: func to_snapshot() -> Dictionary:
+382: func debug_summary() -> String:
+396: func get_segment_right_xz(seg_id: String, t: float = 0.5) -> Vector3:
+409: func remove_segment(seg_id: String) -> bool:
+445: func solve_dirty_junctions() -> void:
+454: func solve_all_junctions() -> void:
+462: func from_snapshot(snap: Dictionary, as_preview: bool = false) -> void:
+
+================ test_phase5a_routing.gd (first 70 lines) ================
+extends SceneTree
+
+# Headless verification suite for Milestone 5A (RouteGraph + A* RoutePathfinder).
+# Run from repo root via PowerShell:
+#   godot --headless --script res://src/tests/test_phase5a_routing.gd
+
+var _passed: int = 0
+var _failed: int = 0
+
+func _init() -> void:
+	print("=== [TEST 5A] Starting RouteGraph & A* Pathfinder Verification ===")
+	_test_basic_two_way_route()
+	_test_mirrored_reversed_continuation()
+	_test_mandatory_lane_change_to_turn()
+	_test_shortest_path_optimality()
+	_test_manual_override_reroute_and_dead_end()
+	print("=== [TEST 5A] Done: %d passed, %d failed ===" % [_passed, _failed])
+	quit(0 if _failed == 0 else 1)
+
+func _expect(cond: bool, label: String) -> void:
+	if cond:
+		_passed += 1
+		print("[TEST 5A][PASS] %s" % label)
+	else:
+		_failed += 1
+		push_error("[TEST 5A][FAIL] %s" % label)
+
+func _add_straight(graph: RoadGraph, a: Vector3, b: Vector3, pattern: String) -> RoadSegment:
+	var n_a: String = graph.ensure_node_at(a)
+	var n_b: String = graph.ensure_node_at(b)
+	var p1: Vector3 = a.lerp(b, 0.3333)
+	var p2: Vector3 = a.lerp(b, 0.6667)
+	var rt: RoadType = RoadType.from_pattern(pattern, 3.5)
+	return graph.add_segment_between_nodes(n_a, n_b, a, p1, p2, b, rt)
+
+# Test 1: Basic two-way road (BBFF) routes both directions cleanly.
+func _test_basic_two_way_route() -> void:
+	var g := RoadGraph.new()
+	var seg: RoadSegment = _add_straight(g, Vector3(0.0, 0.0, 0.0), Vector3(60.0, 0.0, 0.0), "BBFF")
+	var start_port: ConnectionPort = g.ports[seg.start_port_id]
+	var end_port: ConnectionPort = g.ports[seg.end_port_id]
+
+	var cfg := TrafficConfig.new()
+	var rg := RouteGraph.new()
+	rg.rebuild(g, cfg)
+	print("[TRAFFIC GRAPH] Test 1: %s" % rg.debug_summary())
+
+	var r_fwd: Dictionary = RoutePathfinder.find_best_route_from_node(rg, start_port.node_id, end_port.node_id, cfg)
+	var r_bwd: Dictionary = RoutePathfinder.find_best_route_from_node(rg, end_port.node_id, start_port.node_id, cfg)
+	_expect(bool(r_fwd["ok"]) and (r_fwd["track_ids"] as Array).size() == 1, "Forward route on BBFF succeeds")
+	_expect(bool(r_bwd["ok"]) and (r_bwd["track_ids"] as Array).size() == 1, "Backward route on BBFF succeeds")
+
+# Test 2: Reversed + mirrored CONTINUATION join (FBBBBBF + reversed BFFFFFB).
+func _test_mirrored_reversed_continuation() -> void:
+	var g := RoadGraph.new()
+	# Seg A: (0,0) -> (50,0) with FBBBBBF (1 F on left, 5 B middle, 1 F on right)
+	var seg_a: RoadSegment = _add_straight(g, Vector3(0.0, 0.0, 0.0), Vector3(50.0, 0.0, 0.0), "FBBBBBF")
+	# Seg B: drawn REVERSED from (100,0) -> (50,0) with BFFFFFB (same world-space flows!)
+	var seg_b: RoadSegment = _add_straight(g, Vector3(100.0, 0.0, 0.0), Vector3(50.0, 0.0, 0.0), "BFFFFFB")
+
+	var n_west: String = (g.ports[seg_a.start_port_id] as ConnectionPort).node_id
+	var n_mid: String = (g.ports[seg_a.end_port_id] as ConnectionPort).node_id
+	var n_east: String = (g.ports[seg_b.start_port_id] as ConnectionPort).node_id
+	var mid_node: JunctionNode = g.nodes[n_mid]
+
+	var cfg := TrafficConfig.new()
+	var rg := RouteGraph.new()
+	rg.rebuild(g, cfg)
+	print("[TRAFFIC GRAPH] Test 2 (mid kind=%s): %s" % [mid_node.kind_label(), rg.debug_summary()])
+

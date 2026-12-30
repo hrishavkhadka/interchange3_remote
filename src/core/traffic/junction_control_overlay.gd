@@ -1066,13 +1066,20 @@ func _append_node_traffic_lights_3d(
 		var port: ConnectionPort = _graph.ports.get(pid)
 		if port == null:
 			continue
-		var seg: RoadSegment = _graph.segments.get(port.segment_id)
+		var seg: RoadSegment = _graph.segments.get(port.get_effective_segment_id())
 		if seg == null or seg.road_type == null:
 			continue
 
+		var is_start_eff: bool = port.effective_is_start if not port.effective_segment_id.is_empty() else port.is_start
+		var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
+		var tan3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut)
+		var out2: Vector2 = Geom2D.xz(tan3)
+		if not is_start_eff:
+			out2 = -out2
+		out2 = out2.normalized() if out2.length_squared() > 0.000001 else port.out_dir
+		var right2: Vector2 = Geom2D.right_normal(out2)
+
 		var has_in: bool = false
-		var right2: Vector2 = port.right_dir
-		var out2: Vector2 = port.out_dir
 
 		# Per-lane glowing stop-bar light strip right at each incoming lane anchor
 		for a_item in port.lane_anchors:
@@ -1100,7 +1107,6 @@ func _append_node_traffic_lights_3d(
 			continue
 
 		# 3D roadside traffic-light post placed at the right-hand curb of the leg
-		var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
 		var curb_dir: Vector2 = -right2
 		var post_2d: Vector2 = cut_center + curb_dir * (seg.road_type.total_width * 0.5 + 1.1) + out2 * 0.65
 		_append_vertical_post(tri_verts, tri_cols, post_2d, 0.05, 2.75, 0.10, col_housing)
@@ -1156,7 +1162,12 @@ func _validate_selection() -> void:
 	if _edit_junction_id.is_empty() or _graph == null:
 		return
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
-	if node == null or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION):
+	if (
+		node == null
+		or node.is_swallowed_by_junction
+		or node.is_compound_secondary()
+		or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION)
+	):
 		_edit_junction_id = ""
 		_hover_port_id = ""
 		_hover_conn_key = ""
@@ -1174,14 +1185,15 @@ func _compute_port_sign_anchor(port_id: String) -> Dictionary:
 	var port: ConnectionPort = _graph.ports.get(port_id)
 	if port == null or not _port_has_incoming_lanes(port_id):
 		return {"valid": false}
-	var seg: RoadSegment = _graph.segments.get(port.segment_id)
+	var seg: RoadSegment = _graph.segments.get(port.get_effective_segment_id())
 	if seg == null or seg.road_type == null:
 		return {"valid": false}
 
+	var is_start_eff: bool = port.effective_is_start if not port.effective_segment_id.is_empty() else port.is_start
 	var cut_center: Vector2 = Geom2D.xz(Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut))
 	var tan3: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, port.t_cut)
 	var out2: Vector2 = Geom2D.xz(tan3)
-	if not port.is_start:
+	if not is_start_eff:
 		out2 = -out2
 	out2 = out2.normalized() if out2.length_squared() > 0.000001 else port.out_dir
 

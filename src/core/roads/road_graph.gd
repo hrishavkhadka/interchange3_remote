@@ -168,6 +168,12 @@ func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5)
 	var end_node_id: String = old_end_port.node_id
 	var ct: float = clampf(t, 0.0, 1.0)
 
+	if seg.is_swallowed_by_junction:
+		var owner_nid: String = seg.swallowed_by_node_id
+		if owner_nid.is_empty() or not nodes.has(owner_nid):
+			owner_nid = start_node_id if ct < 0.5 else end_node_id
+		return {"ok": true, "node_id": owner_nid, "did_split": false, "split_t": ct}
+
 	var total_len: float = seg.get_length()
 	var margin_t: float = clampf(min_end_margin_m / maxf(total_len, 0.1), 0.04, 0.45)
 	var start_guard: float = maxf(margin_t, seg.t_cut_start + 0.02)
@@ -314,6 +320,8 @@ func get_snap_nodes() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	for n_item in nodes.values():
 		var n: JunctionNode = n_item
+		if n.is_swallowed_by_junction:
+			continue
 		out.append({"id": n.id, "pos": n.anchor_pos})
 	return out
 
@@ -321,6 +329,8 @@ func get_snap_segments() -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
 	for s_item in segments.values():
 		var s: RoadSegment = s_item
+		if s.is_swallowed_by_junction or s.t_cut_end <= s.t_cut_start + 0.001:
+			continue
 		out.append(s.to_snap_dict())
 	return out
 
@@ -433,19 +443,20 @@ func remove_segment(seg_id: String) -> bool:
 	return true
 
 func solve_dirty_junctions() -> void:
-	var ids_to_solve: Array[String] = []
+	var seed_ids: Array[String] = []
 	for nid_item in dirty_junctions.keys():
-		ids_to_solve.append(str(nid_item))
-	for nid in ids_to_solve:
-		var node: JunctionNode = nodes.get(nid)
-		if node != null:
-			JunctionSolver.solve_junction(node, self)
+		seed_ids.append(str(nid_item))
+	if not seed_ids.is_empty():
+		var region_ids: Array[String] = JunctionSolver.expand_region(seed_ids, self)
+		JunctionSolver.solve_region(region_ids, self)
 	clear_dirty()
 
 func solve_all_junctions() -> void:
-	for n_item in nodes.values():
-		var node: JunctionNode = n_item
-		JunctionSolver.solve_junction(node, self)
+	var all_ids: Array[String] = []
+	for nid_item in nodes.keys():
+		all_ids.append(str(nid_item))
+	if not all_ids.is_empty():
+		JunctionSolver.solve_region(all_ids, self)
 	clear_dirty()
 
 func from_snapshot(snap: Dictionary, as_preview: bool = false) -> void:

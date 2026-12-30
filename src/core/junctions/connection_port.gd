@@ -29,13 +29,26 @@ var align_dst_ref: AlignRef = AlignRef.LEFT_EDGE
 var align_dst_lane_idx: int = -1
 var local_offset_xz: Vector2 = Vector2.ZERO
 
-# Computed solver fields (populated by JunctionSolver in Phase 3)
+# Computed solver fields (unserialized; populated by JunctionSolver)
 var world_pos: Vector3 = Vector3.ZERO
 var out_dir: Vector2 = Vector2.RIGHT
 var right_dir: Vector2 = Vector2.DOWN
 var cutback_dist: float = 0.0
+var natural_cutback_dist: float = 0.0
 var t_cut: float = 0.0
 var lane_anchors: Array[Dictionary] = []
+
+# Derived spill-over & compound-junction fields (unserialized; populated by JunctionSolver)
+var is_compound_internal: bool = false
+var effective_segment_id: String = ""
+var effective_route_port_id: String = ""
+var effective_is_start: bool = true
+var effective_lane_map: Dictionary = {} # orig_lane_index (int) -> effective_seg_lane_index (int)
+var swallowed_segment_ids: Array[String] = []
+var swallowed_node_ids: Array[String] = []
+
+func get_effective_segment_id() -> String:
+	return effective_segment_id if not effective_segment_id.is_empty() else segment_id
 
 func to_dict() -> Dictionary:
 	return {
