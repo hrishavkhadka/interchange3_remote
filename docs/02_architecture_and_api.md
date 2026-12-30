@@ -69,6 +69,20 @@
 
 ---
 
+### `persistence/` (`src/core/persistence/` — Save / Load & Junction Presets)
+
+#### `persistence/network_serializer.gd` (`class_name NetworkSerializer`)
+- Pure static JSON persistence for complete maps stored in `user://saves/*.json` (`SCHEMA_VERSION = 1`).
+- Recursive JSON-safe encoding/decoding for Godot `Vector2` / `Vector3` types inside `RoadGraph.to_snapshot()`, `sim`, and `camera` payloads.
+- Key API: `ensure_dir(dir_path)`, `sanitize_filename(raw_name)`, `encode_graph_snapshot(snap)`, `decode_graph_snapshot(raw)`, `build_payload(graph, name, sim, camera, note)`, `save_to_file(graph, name, sim, camera, note, dir_path)`, `load_from_path(file_path)`, `list_saves(dir_path)`, `delete_save(file_id, dir_path)`, `apply_payload_to_graph(graph, payload)` (clears history, loads snapshot, advances `_next_node_num` / `_next_port_num` / `_next_seg_num` past existing IDs, solves all junctions).
+
+#### `persistence/junction_preset.gd` (`class_name JunctionPreset`)
+- Pure static serializer & matcher for reusable, location-independent junction blueprints stored in `user://presets/*.json` (`PRESET_SCHEMA_VERSION = 1`).
+- Encodes legs in clockwise order by `(in_count, out_count)` and translates port/lane-index connector keys into relative `(from_leg_idx, from_in_rank, to_leg_idx, to_out_rank)` indices so presets transfer cleanly across arbitrary locations, IDs, rotations, flips, and reversed road segments.
+- Key API: `capture_from_node(node, graph, name)`, `find_valid_orientations(preset, node, graph) -> Array[Dictionary]` (`{rotation, mirrored}`), `apply_to_node(preset, node, graph, rotation, mirrored, apply_lanes, apply_controls) -> Dictionary`, `save_preset(...)`, `load_preset_from_path(...)`, `list_presets(...)`, `delete_preset(...)`.
+
+---
+
 ### `traffic/` (`src/core/traffic/` — Phases 5 & 6A–6D)
 
 #### `traffic/traffic_config.gd` (`class_name TrafficConfig`)
@@ -108,11 +122,12 @@
 
 #### Scene-Facing Overlays Currently Under `src/core/traffic/` (`Node3D`)
 - `traffic_renderer.gd` (`class_name TrafficRenderer`): `MultiMeshInstance3D` vehicle rendering + optional reservation/traffic debug lines.
-- `junction_control_overlay.gd` (`class_name JunctionControlOverlay`): `SIGNALS` (`T`) tool UI tray & 3D overlays—road-leg sign badges, roadside signal posts, per-lane stop bars, phase editor, `Enter Blocked: ON/OFF`, and `U-Turns: ON/OFF`.
+- `junction_control_overlay.gd` (`class_name JunctionControlOverlay`): `SIGNALS` (`T`) tool UI tray & 3D overlays—road-leg sign badges, roadside signal posts, per-lane stop bars, phase editor, `Enter Blocked: ON/OFF`, `U-Turns: ON/OFF`, and Reusable Junction Preset controls (`Save`, `Del`, scope selector, `Apply`, live `Rotate`/`Flip` single-step Undo session, `refresh_presets()`, `presets_changed` signal).
 - `segment_rules_overlay.gd` (`class_name SegmentRulesOverlay`): `RULES` (`G`) tool UI panel & 3D overlays for toggling `RoadSegment.allow_lane_changes` and setting `RoadSegment.speed_limit_kmh` (`[30, 50, 70, 90, 110, 130]`, Default button, and 3D speed badges).
 
 ---
 
 ## Scene & Debug Integration (`src/engine/debug/`)
-- `snap_placement_sandbox.gd` / `.tscn`: Primary interactive editor & traffic testbed hosting `OrbitCamera`, minimizable HUD trays, snapping/preview/splitting, `ActiveTool` (`BUILD`, `LANE_DRAG`, `UPGRADE`, `FLIP`, `DEMOLISH`, `CONNECTOR`, `SIGNALS`, `RULES`), Connector Editor (`_conn_panel` with mirrored `Allow U-Turns` `CheckButton`, `Auto-Fill Gaps`, `Reset to Default`), solid white no-lane-change divider rendering, Traffic HUD controls (with focus-safe Spacebar), and `_notify_traffic_graph_changed()` wiring to `TrafficSimulation` + overlays.
-- `orbit_camera.gd`, `debug_sandbox.gd`, `road_placement_test.gd`: Camera and early Phase 0/1 visual test scenes.
+- `snap_placement_sandbox.gd` / `.tscn`: Primary interactive editor & traffic testbed hosting `OrbitCamera`, minimizable HUD trays (including right-side **Map Saves** tray), snapping/preview/splitting, `ActiveTool` (`BUILD`, `LANE_DRAG`, `UPGRADE`, `FLIP`, `DEMOLISH`, `CONNECTOR`, `SIGNALS`, `RULES`), Connector Editor (`_conn_panel` with mirrored `Allow U-Turns` `CheckButton`, `Auto-Fill Gaps`, `Reset to Default`, and Reusable Junction Preset controls with live `Rotate`/`Flip`), solid white no-lane-change divider rendering, Traffic HUD controls, `_consume_text_focus_if_needed()` UI text-box focus guard, and `_notify_traffic_graph_changed()` wiring to `TrafficSimulation` + overlays.
+- `orbit_camera.gd`: Orbit/pan/zoom camera with `_is_text_input_focused()` guard so typing in any `LineEdit`/`TextEdit` never pans/rotates/zooms the camera.
+- `debug_sandbox.gd`, `road_placement_test.gd`: Early Phase 0/1 visual test scenes.

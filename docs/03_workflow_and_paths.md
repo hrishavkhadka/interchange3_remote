@@ -16,7 +16,7 @@
 5. **Strict Typing Always:** Never rely on untyped `:=` inference on Variant returns, dictionary lookups, or `round()`/`clamp()`.
 6. **Step-by-Step Visible Debugging:** Every feature includes both terminal `[TAG]` logs and 3D visual overlays so nothing is black-boxed.
 7. **Proactive Review:** Flag subpar architectural decisions, edge cases, or technical debt early—especially preferring independent per-vehicle local decision making over heavy global orchestration whenever practical.
-8. **Verify File Paths & Read Current Code First:** Before modifying an existing script, confirm exact subfolder names under `src/core/` (`roads/`, `junctions/`, `routing/`, `traffic/`, `persistence/` or `levels/`) and inspect the current code via PowerShell if not in context.
+8. **Verify File Paths & Read Current Code First:** Before modifying an existing script, confirm exact subfolder names under `src/core/` (`roads/`, `junctions/`, `routing/`, `traffic/`, `persistence/`, future `levels/`) and inspect the current code via PowerShell if not in context.
 
 ## Quick PowerShell Inspection Patterns
 Dump specific functions from a long script without pasting the whole file:
@@ -44,10 +44,11 @@ Select-String -Path "src\**\*.gd" -Pattern "to_snapshot" | Select-Object Path, L
 ```
 
 ## Headless Verification Commands (PowerShell)
-Run `godot --headless --import` whenever new `class_name` scripts are added, then run the test suites after core persistence, routing, traffic, or junction control changes:
+Run `godot --headless --import` whenever new `class_name` scripts are added, then run the test suites after core geometry, persistence, routing, traffic, or junction control changes:
 ```powershell
 Set-Location -Path "D:\interchange_versions\interchange3"
 godot --headless --import
+godot --headless --script res://src/tests/test_save_load_presets.gd
 godot --headless --script res://src/tests/test_phase5a_routing.gd
 godot --headless --script res://src/tests/test_phase5b_simulation.gd
 godot --headless --script res://src/tests/test_phase5c_reservations.gd

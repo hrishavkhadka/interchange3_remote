@@ -2,7 +2,7 @@
 
 ## Locked Architectural Decisions
 1. **Engine & Language:** Godot 4.8 + GDScript (strictly typed) with pure `src/core/` logic separated from `src/engine/` rendering/UI. *(Note: `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are `Node3D` presentation scripts currently living under `src/core/traffic/`.)*
-2. **2D-First Geometry:** Keep `Y = 0` planar logic until curves, snapping, offset ports, junction polygons, lane routing, traffic simulation, junction controls, persistence, and build restrictions are solid.
+2. **2D-First Geometry:** Keep `Y = 0` planar logic until curves, snapping, offset/compound junctions, lane routing, traffic simulation, junction controls, persistence, and build restrictions are solid.
 3. **No Global Axis Snapping + Continuous Curve Projection:** All angle and guideline snaps are strictly local-relative to nearby road geometry, first-point guideline (click 2 only), or previous draft leg (clicks 3 & 4). Angle + guideline coexist via 2D ray intersection. `SnapResolver` uses length-adaptive subdivision (`24..96` samples, ~6m chords) with continuous XZ polyline projection (`_closest_point_on_polyline_xz`) so long segments have no snapping dead zones.
 4. **Decoupled Junction Model (`JunctionNode` + `ConnectionPort` + `RoadSegment`):** Separates junction center from leg attachment offsets/tangents, cutbacks, `lane_anchors`, `boundary_polys`, connection pools, manual override diffs, conflict/reservation tables, and persistent Phase 6 control config.
 5. **World-Space Localized Lane-Profile Matching & Turning-Arm Junction Geometry:** Degree-2 `CONTINUATION` vs. `TRANSITION` uses world-space lane positions/directions; short-arm circular-arc Beziers (`h0 = u - (1 - k_arc) * min(u, v)`) + `_untangle_shared_endpoint_curves()` prevent interior merge/diverge crossings; fixed full-pool `JOIN_ROUND` + flush mouth-clipped lane envelopes keep asphalt footprints invariant across connector toggles.
@@ -31,20 +31,21 @@
 	- **Regular Lights (6B):** Instant-`RED` + dilemma grace + `START_BUFFER` (no `YELLOW`); legal waits (`is_signal_held`, `is_stop_dwelling`) suppress `stuck_timer` and deadlock recovery; `control_topology_sig` resets custom plans on core road/connector topology changes while Undo/Redo restores them intact.
 	- **Keep-Clear & No-Lane-Change (6C):** `JunctionNode.allow_enter_blocked` (with Case 3 leader-gap no-telescoping guard) and `RoadSegment.allow_lane_changes` (split/snapshot-persistent, solid white dividers).
 	- **Opt-In U-Turns & Variable Speed Limits (6D):** `JunctionNode.allow_u_turns` (`u_turn_max_speed = 4.2`, `route_u_turn_penalty_sec = 6.0`, mirrored `T` and `C` UI toggles, excluded from `control_topology_sig`, `ENDPOINT` forces `false`, `origin != destination` spawning); `RoadSegment.speed_limit_kmh` (`30..130 km/h` presets + Default, `max_speed = 36.5`, split/snapshot-persistent, multi-track `_sample_effective_speed_limit()` pre-braking for speed drops and downstream mandatory-LC deadlines).
+15. **Versioned JSON Persistence, Location-Independent Junction Presets & Text-Focus Isolation (Complete):**
+	- **Map Save / Load (`NetworkSerializer`):** Versioned JSON (`schema_version = 1`) in `user://saves/*.json` wrapping `RoadGraph.to_snapshot()`, `sim`, and `camera` metadata with typed `Vector2`/`Vector3` JSON encoding, defensive `.get(..., default)` loading, and automatic `_next_*_num` ID counter advancement after load.
+	- **Reusable Junction Presets (`JunctionPreset`):** Saved in `user://presets/*.json` using CW leg signatures `(in_count, out_count)` and relative lane indices `(from_leg_idx, from_in_rank, to_leg_idx, to_out_rank)` so presets rotate, mirror-flip, and survive reversed road segments cleanly with full independence between source and target junctions. Live **Rotate** / **Flip** sessions in `SIGNALS` (`T`) and `CONNECTOR` (`C`) mutate in place over one Undo snapshot until a manual edit occurs.
+	- **Text-Input Focus Guard:** `OrbitCamera._is_text_input_focused()` blocks keyboard camera navigation while typing in any `LineEdit`/`TextEdit`; `snap_placement_sandbox._consume_text_focus_if_needed()` blocks map hotkeys while typing and lets `Escape` or a 3D map click exit text focus cleanly without triggering a tool click.
 
 ## Active Roadmap (Next Phases)
-1. **Save / Load & Built-in Presets (Immediate Next):**
-   - Versioned JSON save format (`schema_version`, `meta`, `graph` via `RoadGraph.to_snapshot()`, optional `sim`/`camera` settings) saved to `user://saves/*.json` with defensive `.get(..., default)` loading.
-   - Built-in starter presets (e.g., 4-way arterial, highway + exit ramp + 4-way, twin-route corridor) loadable from a sandbox HUD tray + headless round-trip serialization test.
+1. **Nearby Node & Close/Compound Junctions (Immediate Next):**
+   - Solve how to handle building a new road or junction near an existing node or junction (user design details & diagrams to guide exact behavior).
+   - Reference baseline principles already discussed: *Continuation Spill-Over* (walking cutbacks past close degree-2 `CONTINUATION` nodes along the exact original curve without warping) and *Non-Destructive Compound/Cluster Junctions* (handling overlapping mouths/stubs while keeping underlying nodes reversible).
 2. **Build Restrictions:**
    - Placement validation layer (pure `src/core/` validator checked during preview & commit): minimum segment length, curvature/self-intersection limits, sharp-angle or overlapping-road guards, and extensible locked/no-build zones for puzzle levels.
-3. **Close-Node & Compound Junctions (Non-Destructive Design Agreed):**
-   - *Continuation Spill-Over:* When a junction's desired cutback reaches within ~4m of a matching degree-2 `CONTINUATION` node, walk the cutback onto the far segment along its exact original curve and collapse the stub segment non-destructively (reversible, zero curve warping).
-   - *Compound / Cluster Junctions:* Compute natural setbacks independently per node (preventing ballooning), detect overlapping inner mouths (`cutback_A + cutback_B > seg.length - min_stub_m`), group connected nodes (capped at ~3–4 nodes), deactivate colliding inner mouths & stub segment non-destructively, and solve unified lane connectors + Lane-Envelope union over the remaining outer mouths. Store compound controls/overrides on a deterministic cluster record keyed by sorted member node IDs so individual nodes restore cleanly when separated.
-4. **Smart Traffic Lights & Congestion-Aware Routing:**
+3. **Smart Traffic Lights & Congestion-Aware Routing:**
    - *Smart Lights (`Smart (Soon)`):* Build atop existing `start_buffer` clearance using O(1) per-leg queue/wait counters (`min_green`, `max_green`, gap-out, max-pressure switching).
    - *Congestion-Aware Routing:* 2.0s EMA-smoothed `_od_dynamic_cache` with deterministic vehicle-ID adoption ratio (tunable % of vehicles, jitter/hysteresis to prevent flapping) tied to puzzle economy.
-5. **Optional & Later (Phase 8+):**
+4. **Optional & Later (Phase 8+):**
    - **Light vs. Heavy Vehicle Classes:** Optional (`4.5m` cars vs. `9.5m` trucks, dual `MultiMeshInstance3D`, scaled merge/spawn clearances).
    - **Roundabout Tool:** 4-arc cubic circle (`h ≈ 0.55228 R`, auto-`YIELD` spokes, no-lane-change ring).
    - **World & Gameplay:** 3D extruded road meshes (`src/engine/`), Move-It node/handle editing, elevation/bridges, and puzzle Levels/Scenarios (`src/core/levels/`).

@@ -2,7 +2,7 @@
 
 > **Purpose:** Fast context restoration for an AI assistant entering or resuming a long development thread. This document is a navigation map and architectural briefing, not a replacement for reading current source code before editing it.
 >
-> **Last updated:** **2026-12-30** (Phase 6D complete + high-speed braking lookahead, early A* lane-change routing, overshoot deadlock fallback, S-curve sharp-turn blocking, Spacebar focus fix, and continuous polyline snapping; all 5 headless tests passing. Next focus: Save/Load & Presets, followed by Build Restrictions and Close-Node/Compound Junctions.)
+> **Last updated:** **2026-12-30** (Phase 6D + Map Save/Load JSON (`NetworkSerializer`), Reusable Junction Presets with live Rotate/Flip (`JunctionPreset`), and UI text-input focus protection complete; all 6 headless test suites passing. Next focus: Nearby Node & Close/Compound Junction handling, followed by Build Restrictions and Smart Lights / Congestion-Aware Routing.)
 
 ---
 
@@ -36,16 +36,17 @@
 
 ### Current implementation status
 
-- **Implemented & Verified (all 5 headless test suites passing):** road graph and edits; cubic Bezier placement; continuous length-adaptive polyline snapping; mid-segment split; lane-envelope junction solving; default lane routing (with S-curve `< 30°` endpoint-tangent blocking); manual connector overrides; conflict detection; lane-level RouteGraph/A* (preferring early spacious-segment merges); direct-lane traffic spawning (filtered by total route lane changes); smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); opt-in U-turns & variable per-road speed limits (`30..130 km/h`) with decoupled multi-junction `RED`/`STOP` lookahead and overshoot/mutual-stall anti-deadlock recovery (6D).
-- **Immediate Next Phase:** **Save / Load JSON & Built-in Presets** (versioned JSON files in `user://saves/` wrapping `RoadGraph.to_snapshot()` + sim/camera metadata + starter presets + headless round-trip test).
-- **Upcoming Roadmap:** **Build Restrictions** (placement validation & future puzzle build zones); **Non-Destructive Continuation Spill-Over & Compound Junctions** (solving close nodes/overlapping junctions cleanly); **Smart Traffic Lights**; **Congestion-Aware Routing**; optional Light/Heavy vehicle classes, Roundabout tool, Move-It, elevation/bridges, 3D road meshes, and puzzle levels.
+- **Implemented & Verified (all 6 headless test suites passing):** road graph and edits; cubic Bezier placement; continuous length-adaptive polyline snapping; mid-segment split; lane-envelope junction solving; default lane routing (with S-curve `< 30°` endpoint-tangent blocking); manual connector overrides; conflict detection; lane-level RouteGraph/A* (preferring early spacious-segment merges); direct-lane traffic spawning (filtered by total route lane changes); smooth lane changes; junction reservations; yield/stop signs (6A); regular traffic lights (6B); segment no-lane-change toggle & junction keep-clear override (6C); opt-in U-turns & variable per-road speed limits (`30..130 km/h`) with decoupled multi-junction `RED`/`STOP` lookahead and overshoot/mutual-stall anti-deadlock recovery (6D); versioned JSON Map Save/Load (`user://saves/`), location-independent Reusable Junction Presets (`user://presets/`) with live Rotate/Flip & single-step Undo in both `T` and `C`, and global text-input focus protection.
+- **Immediate Next Focus:** **Nearby Node & Close/Compound Junction Handling** (what happens when building a new road/junction close to an existing node or junction).
+- **Upcoming Roadmap:** **Build Restrictions** (placement validation & future puzzle build zones); **Smart Traffic Lights**; **Congestion-Aware Routing**; optional Light/Heavy vehicle classes, Roundabout tool, Move-It, elevation/bridges, 3D road meshes, and puzzle levels.
 
 ### Main files to open first when resuming work
 
 | Task | Open these first |
 |---|---|
-| Save / Load & Presets (Next) | `src/core/roads/road_graph.gd`, `road_segment.gd`, `junction_node.gd`, `connection_port.gd`, `src/engine/debug/snap_placement_sandbox.gd` |
+| Nearby Node & Close/Compound Junctions (Next) | `src/core/junctions/junction_solver.gd`, `src/core/roads/road_graph.gd`, `src/core/junctions/junction_node.gd`, `src/core/junctions/connection_port.gd`, `src/engine/debug/snap_placement_sandbox.gd` |
 | Build Restrictions (Upcoming) | `src/core/roads/road_graph.gd`, `bezier_placement.gd`, `geom2d.gd`, `snap_placement_sandbox.gd` |
+| Save / Load & Junction Presets | `src/core/persistence/network_serializer.gd`, `src/core/persistence/junction_preset.gd`, `junction_control_overlay.gd`, `snap_placement_sandbox.gd`, `test_save_load_presets.gd` |
 | Road geometry / junction footprint / U-turns | `src/core/junctions/junction_solver.gd`, `junction_node.gd`, `connection_port.gd`, `road_graph.gd` |
 | Lane connector defaults / manual routing | `src/core/routing/lane_connector_algo.gd`, `junction_solver.gd`, `junction_node.gd` |
 | Conflict / reservation bug | `src/core/routing/conflict_detector.gd`, `src/core/traffic/junction_reservation_manager.gd`, `traffic_simulation.gd` |
@@ -53,7 +54,7 @@
 | Vehicle movement / lane changes / speed limits | `traffic_simulation.gd`, `vehicle_agent.gd`, `vehicle_driver.gd`, `traffic_config.gd`, `lane_track.gd` |
 | Signals / signs / keep-clear / U-turn toggle | `junction_node.gd`, `traffic_signal_controller.gd`, `junction_reservation_manager.gd`, `junction_control_overlay.gd`, `test_phase6_signals.gd`, `test_phase6c_controls.gd` |
 | No-lane-change / segment rules / speed limits | `road_segment.gd`, `route_graph.gd`, `segment_rules_overlay.gd`, `test_phase6c_controls.gd` |
-| Editor input / snapping / connector panel | `snap_placement_sandbox.gd`, `snap_resolver.gd`, `snap_config.gd`, `snap_result.gd` |
+| Editor input / camera / snapping / connector panel | `snap_placement_sandbox.gd`, `orbit_camera.gd`, `snap_resolver.gd`, `snap_config.gd`, `snap_result.gd` |
 
 ---
 
@@ -96,6 +97,9 @@ interchange3_remote-main/
     │   ├── routing/
     │   │   ├── lane_connector_algo.gd
     │   │   └── conflict_detector.gd
+    │   ├── persistence/
+    │   │   ├── network_serializer.gd
+    │   │   └── junction_preset.gd
     │   └── traffic/
     │       ├── traffic_config.gd
     │       ├── lane_track.gd
@@ -117,6 +121,7 @@ interchange3_remote-main/
     │       ├── road_placement_test.gd / .tscn
     │       └── snap_placement_sandbox.gd / .tscn
     └── tests/
+        ├── test_save_load_presets.gd
         ├── test_phase5a_routing.gd
         ├── test_phase5b_simulation.gd
         ├── test_phase5c_reservations.gd
@@ -314,6 +319,21 @@ RoadGraph
 - Uses `_estimate_curve_samples()` (`24..96` subdivisions, ~6m chords), `_sample_bezier_polyline()`, and `_closest_point_on_polyline_xz()` for continuous XZ polyline projection on `SEGMENT`, `LANE`, `road_tan`, and `SEG_PERP_GUIDE` (no dead zones on arbitrarily long segments).
 - Priority: `NODE > LANE > SEGMENT > ANGLE_AND_GUIDELINE > ANGLE / GUIDELINE > FREE`.
 - Angle references are strictly local-relative (no global-axis snap fallback) and coexist with guidelines via 2D ray intersection.
+
+### 3.4 `src/core/persistence/`
+
+#### `network_serializer.gd` — `class_name NetworkSerializer`
+**Purpose:** Versioned JSON map save/load (`schema_version = 1`) in `user://saves/*.json`.
+
+- Recursively encodes/decodes Godot `Vector2`/`Vector3` inside `RoadGraph.to_snapshot()`, `sim` settings, and `camera` framing.
+- Main API: `ensure_dir()`, `sanitize_filename()`, `encode_graph_snapshot()`, `decode_graph_snapshot()`, `save_to_file()`, `load_from_path()`, `list_saves()`, `delete_save()`, `apply_payload_to_graph()`.
+- `apply_payload_to_graph()` clears Undo/Redo history, loads the snapshot, advances `_next_node_num` / `_next_port_num` / `_next_seg_num` past existing IDs to prevent collisions, and solves all junctions.
+
+#### `junction_preset.gd` — `class_name JunctionPreset`
+**Purpose:** Reusable, location-independent junction blueprints stored in `user://presets/*.json`.
+
+- Captures clockwise leg signatures `(in_count, out_count)` and translates port/lane connector keys into relative `(from_leg_idx, from_in_rank, to_leg_idx, to_out_rank)` indices, making presets independent of world position, IDs, and road draw direction.
+- Main API: `capture_from_node()`, `find_valid_orientations()` (returns all matching `{rotation, mirrored}` pairs), `apply_to_node()` (supports `apply_lanes` and `apply_controls` scope flags), `save_preset()`, `load_preset_from_path()`, `list_presets()`, `delete_preset()`.
 
 ---
 
@@ -646,6 +666,9 @@ Important functions (line references):
 - `_draw_no_lane_change_dividers()`: visually show solid lane separators on segments with lane changes disabled.
 - `_set_active_tool()`, `_sync_tool_buttons()`, `_tool_name()`: editor mode lifecycle and labels.
 - `_draw_junction_debug_overlay()`: junction patch, connections, cutback bars, ports and lane-anchor arrows.
+- `_consume_text_focus_if_needed()` (top of `_unhandled_input()`): blocks single-key shortcuts while typing in any `LineEdit`/`TextEdit`, lets `Escape` leave the field, and lets left/right clicks on the 3D map release focus without triggering a tool click.
+- Map Saves tray: `_setup_saves_tray()`, `_set_saves_tray_minimized()`, `_refresh_saves_list()`, `_apply_loaded_map_payload()`, `_on_save_map_pressed()`, `_on_load_map_pressed()`, `_on_delete_map_pressed()`.
+- Connector Tool presets: `_setup_connector_preset_row()`, `_refresh_cp_list()`, `_sync_cp_row()`, `_on_cp_save_pressed()`, `_on_cp_apply_pressed()`, `_on_cp_rotate_pressed()`, `_on_cp_flip_pressed()`, `_on_cp_delete_pressed()` (single-step Undo live Rotate/Flip session).
 
 ### 6.2 `junction_control_overlay.gd` — `class_name JunctionControlOverlay` (1,326 lines)
 **Important location note:** This file is under `src/core/traffic/` but extends `Node3D` and owns UI controls/mesh drawing. It is scene/presentation code, not a pure core model.
@@ -661,6 +684,7 @@ Important functions (line references):
 - Visuals: `sync_live_visuals()`, `_append_edited_junction_overlay()`, `_append_node_traffic_lights_3d()`, `_append_sign_3d()`, polygon/ribbon/disc/quad/post drawing helpers.
 - Selection helpers: `_get_edit_node()`, `_validate_selection()`, `_port_has_incoming_lanes()`, `_compute_port_sign_anchor()`, `_pick_port_sign_badge()`, `_pick_active_connector_key()`, `_find_editable_junction_at()`.
 - `graph_modified` is emitted so sandbox can rebuild derived traffic state after control/topology edits.
+- `presets_changed` signal, `refresh_presets()`, and `_jp_*` preset UI & live single-step Undo `Rotate`/`Flip` session (`Save`, `Del`, `[ok]`/`[x]` compatibility dropdown, `Both` / `Signals Only` / `Lanes Only` scope).
 
 ### 6.3 `segment_rules_overlay.gd` — `class_name SegmentRulesOverlay` (535 lines)
 **Important location note:** Also a `Node3D`/UI/ImmediateMesh presentation script under `src/core/traffic/`.
@@ -696,10 +720,11 @@ Important functions (line references):
 
 ## 7. Automated tests and what they cover
 
-All test scripts extend `SceneTree` and run as headless scripts. The tests are executable source, but **they were not run as part of this archive analysis**.
+All 6 test scripts extend `SceneTree`, run as headless scripts, and are currently passing.
 
 | Test | Main test functions | Coverage |
 |---|---|---|
+| `test_save_load_presets.gd` | `_test_map_round_trip_and_id_continuity`, `_test_missing_optional_keys_compatibility`, `_test_preset_rotation_reversed_road_and_independence`, `_test_preset_mirror_flip_t_junction`, `_test_preset_scope_isolation` | Full map JSON round-trip (rules, overrides, signs, U-turns, keep-clear, signals, sim, camera), ID counter continuity, sim sanity, stripped legacy JSON compatibility, 90° rotated + reversed-road junction preset & independence, mirrored 3-way T-junction, and scope isolation |
 | `test_phase5a_routing.gd` | `_test_basic_two_way_route`, `_test_mirrored_reversed_continuation`, `_test_mandatory_lane_change_to_turn`, `_test_shortest_path_optimality`, `_test_manual_override_reroute_and_dead_end` | Base A* routing, mirrored/reversed continuation mapping, mandatory lane shift routing, route cost, manual connector overrides/dead ends |
 | `test_phase5b_simulation.gd` | `_test_two_way_flow_and_no_overlaps`, `_test_mirrored_continuation_smooth_crossing`, `_test_mandatory_lane_change_completion`, `_test_high_volume_performance_and_live_edit_safety`, `_test_cross_lane_zipper_and_spawn_limit` | Vehicle movement, overlap avoidance, continuation, lane changes, high-volume performance, live graph edits, zipper merge and spawn cap |
 | `test_phase5c_reservations.gd` | `_test_four_way_crossing_zero_collisions_and_drain`, `_test_priority_straight_vs_left_turn_yield`, `_test_early_per_conflict_release_inside_junction`, `_test_spillback_alternate_exit_lane_switch`, `_test_live_edit_safety_with_active_reservations` | Junction collision prevention, priority, early release, exit spillback and active reservation rebuild |
@@ -711,14 +736,13 @@ Commands from the repository's workflow document (Windows PowerShell; run from t
 ```powershell
 Set-Location -Path "D:\interchange_versions\interchange3"
 godot --headless --import
+godot --headless --script res://src/tests/test_save_load_presets.gd
 godot --headless --script res://src/tests/test_phase5a_routing.gd
 godot --headless --script res://src/tests/test_phase5b_simulation.gd
 godot --headless --script res://src/tests/test_phase5c_reservations.gd
 godot --headless --script res://src/tests/test_phase6_signals.gd
 godot --headless --script res://src/tests/test_phase6c_controls.gd
 ```
-
-`test_phase5a_routing.gd` is present even though the stored workflow command list omits it. `test_phase6c_controls.gd` is also present and should be included when validating Phase 6C changes.
 
 ---
 
@@ -739,7 +763,7 @@ godot --headless --script res://src/tests/test_phase6c_controls.gd
 13. **Legal waiting:** RED-held (`is_signal_held`) and STOP-dwelling (`is_stop_dwelling`) vehicles must not become STUCK or trigger anti-deadlock recovery.
 14. **Reservations are physical locks:** Signals/signs affect permission/priority but do not revoke an already committed vehicle; keep conflict-point lock safety in place.
 15. **Performance:** avoid O(N²) global scans inside per-tick code. Preserve occupancy caches and route caches; retain the `max_substep=0.05s` anti-tunnelling behavior.
-16. **Regression tests:** after changing routing, simulation, reservation or controls, run all five headless test suites.
+16. **Regression tests:** after changing geometry, persistence, routing, simulation, reservation or controls, run all six headless test suites.
 
 ---
 
@@ -749,7 +773,7 @@ godot --headless --script res://src/tests/test_phase6c_controls.gd
 - **Folder placement exception:** `traffic_renderer.gd`, `junction_control_overlay.gd`, and `segment_rules_overlay.gd` are under `src/core/traffic/` even though they extend `Node3D` and own rendering/UI work.
 - **Unused legacy stub:** `RouteGraph._get_road_speed_limit()` is unused (`route_graph.gd` reads `seg.get_effective_speed_mps()`).
 - **Historical milestone docs:** `PHASE3_COMPLETION.md`, `PHASE4_COMPLETION.md`, and `PHASE5_COMPLETION.md` are point-in-time milestone logs; use `docs/01`–`05`, `Quick_Context.md`, and current `.gd` source as the authoritative baseline.
-- **Unimplemented planned modules:** Save/Load & Presets (next), Build Restrictions, Continuation Spill-Over & Compound Junctions, Smart Traffic Lights, Congestion-Aware Routing, optional `LIGHT`/`HEAVY` vehicle classes, Roundabout tool, `src/core/levels/`, `src/engine/` 3D road mesh builders, and optional `test_phase6d_controls.gd`.
+- **Unimplemented planned modules:** Nearby Node & Close/Compound Junctions (immediate next), Build Restrictions, Smart Traffic Lights, Congestion-Aware Routing, optional `LIGHT`/`HEAVY` vehicle classes, Roundabout tool, `src/core/levels/`, `src/engine/` 3D road mesh builders, and optional `test_phase6d_controls.gd`.
 
 ---
 
