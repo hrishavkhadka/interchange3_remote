@@ -30,6 +30,10 @@ func _process(delta: float) -> void:
 	if _camera == null:
 		return
 
+	# Skip keyboard camera controls while typing in any text box or SpinBox.
+	if _is_text_input_focused():
+		return
+
 	# Skip all keyboard camera controls while any modifier is held. That
 	# leaves Ctrl+S, Ctrl+O, Shift+X, and similar combos for other systems.
 	if Input.is_key_pressed(KEY_CTRL) or Input.is_key_pressed(KEY_SHIFT) or Input.is_key_pressed(KEY_ALT):
@@ -83,6 +87,14 @@ func _process(delta: float) -> void:
 		var factor: float = 1.0 + KEY_ZOOM_SPEED * delta * zoom_dir
 		_distance = clampf(_distance * factor, min_distance, _effective_max_distance())
 		_apply()
+
+
+func _is_text_input_focused() -> bool:
+	var vp: Viewport = get_viewport()
+	if vp == null:
+		return false
+	var focus_owner: Control = vp.gui_get_focus_owner()
+	return focus_owner != null and (focus_owner is LineEdit or focus_owner is TextEdit)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:

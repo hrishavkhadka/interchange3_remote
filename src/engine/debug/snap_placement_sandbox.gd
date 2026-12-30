@@ -1056,7 +1056,37 @@ func _get_node_polys(node: JunctionNode) -> Array[PackedVector2Array]:
 		return [node.boundary_poly]
 	return []
 
+func _consume_text_focus_if_needed(event: InputEvent) -> bool:
+	var vp: Viewport = get_viewport()
+	if vp == null:
+		return false
+	var focus_owner: Control = vp.gui_get_focus_owner()
+	if focus_owner == null or not (focus_owner is LineEdit or focus_owner is TextEdit):
+		return false
+
+	# Left- or right-clicking the 3D map leaves the active text box cleanly
+	# without accidentally building a road or toggling something on the map.
+	if event is InputEventMouseButton:
+		var mb: InputEventMouseButton = event
+		if mb.pressed and (mb.button_index == MOUSE_BUTTON_LEFT or mb.button_index == MOUSE_BUTTON_RIGHT):
+			focus_owner.release_focus()
+			vp.set_input_as_handled()
+			return true
+		return false
+
+	# While typing, block sandbox key shortcuts (and let Escape leave the field).
+	if event is InputEventKey:
+		var k_event: InputEventKey = event
+		if k_event.pressed and not k_event.echo and k_event.keycode == KEY_ESCAPE:
+			focus_owner.release_focus()
+			vp.set_input_as_handled()
+		return true
+
+	return false
+
 func _unhandled_input(event: InputEvent) -> void:
+	if _consume_text_focus_if_needed(event):
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		var k_event: InputEventKey = event
 		if k_event.ctrl_pressed and k_event.keycode == KEY_Z:
