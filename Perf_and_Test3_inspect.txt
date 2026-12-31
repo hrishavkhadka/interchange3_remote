@@ -1,0 +1,95 @@
+
+
+================ src\core\roads\road_graph.gd ================
+
+--- func solve_dirty_junctions( (line 445) ---
+445: func solve_dirty_junctions() -> void:
+446: 	var seed_ids: Array[String] = []
+447: 	for nid_item in dirty_junctions.keys():
+448: 		seed_ids.append(str(nid_item))
+449: 	if not seed_ids.is_empty():
+450: 		var region_ids: Array[String] = JunctionSolver.expand_region(seed_ids, self)
+451: 		JunctionSolver.solve_region(region_ids, self)
+452: 	clear_dirty()
+453: 
+
+--- func solve_all_junctions( (line 454) ---
+454: func solve_all_junctions() -> void:
+455: 	var all_ids: Array[String] = []
+456: 	for nid_item in nodes.keys():
+457: 		all_ids.append(str(nid_item))
+458: 	if not all_ids.is_empty():
+459: 		JunctionSolver.solve_region(all_ids, self)
+460: 	clear_dirty()
+461: 
+
+--- func from_snapshot( (line 462) ---
+462: func from_snapshot(snap: Dictionary, as_preview: bool = false) -> void:
+463: 	clear()
+464: 	is_preview_graph = as_preview
+465: 	var raw_nodes: Array = snap.get("nodes", [])
+466: 	for n_item in raw_nodes:
+467: 		var n_dict: Dictionary = n_item
+468: 		var n: JunctionNode = JunctionNode.from_dict(n_dict)
+469: 		nodes[n.id] = n
+470: 
+471: 	var raw_ports: Array = snap.get("ports", [])
+472: 	for p_item in raw_ports:
+473: 		var p_dict: Dictionary = p_item
+474: 		var p: ConnectionPort = ConnectionPort.from_dict(p_dict)
+475: 		ports[p.id] = p
+476: 
+477: 	var raw_segs: Array = snap.get("segments", [])
+478: 	for s_item in raw_segs:
+479: 		var s_dict: Dictionary = s_item
+480: 		var s: RoadSegment = RoadSegment.from_dict(s_dict)
+481: 		segments[s.id] = s
+482: 		mark_segment_dirty(s.id)
+483: 
+484: 	_next_node_num = int(snap.get("next_node_num", nodes.size() + 1))
+485: 	_next_port_num = int(snap.get("next_port_num", ports.size() + 1))
+486: 	_next_seg_num = int(snap.get("next_seg_num", segments.size() + 1))
+487: 
+488: 	for n_id_item in nodes.keys():
+489: 		var nid: String = str(n_id_item)
+490: 		_refresh_node_kind(nid)
+491: 		mark_junction_dirty(nid)
+492: 
+493: 	solve_all_junctions()
+
+--- func to_snapshot( (line 359) ---
+359: func to_snapshot() -> Dictionary:
+360: 	var n_arr: Array[Dictionary] = []
+361: 	for n_item in nodes.values():
+362: 		var n: JunctionNode = n_item
+363: 		n_arr.append(n.to_dict())
+364: 	var p_arr: Array[Dictionary] = []
+365: 	for p_item in ports.values():
+366: 		var p: ConnectionPort = p_item
+367: 		p_arr.append(p.to_dict())
+368: 	var s_arr: Array[Dictionary] = []
+369: 	for s_item in segments.values():
+370: 		var s: RoadSegment = s_item
+371: 		s_arr.append(s.to_dict())
+372: 	return {
+373: 		"nodes": n_arr,
+374: 		"ports": p_arr,
+375: 		"segments": s_arr,
+376: 		"next_node_num": _next_node_num,
+377: 		"next_port_num": _next_port_num,
+378: 		"next_seg_num": _next_seg_num
+379: 	}
+380: 
+381: 
+
+================ src\core\traffic\route_graph.gd ================
+
+================ grep: _refresh_live_preview & _rebuild_meshes in sandbox ================
+snap_placement_sandbox.gd:1379: func _refresh_live_preview() -> void:
+snap_placement_sandbox.gd:1411: pgraph.from_snapshot(_graph.to_snapshot(), true)
+snap_placement_sandbox.gd:1468: _refresh_live_preview()
+snap_placement_sandbox.gd:1646: JunctionSolver.solve_junction(node, _graph)
+snap_placement_sandbox.gd:1661: JunctionSolver.solve_junction(node, _graph)
+snap_placement_sandbox.gd:1937: JunctionSolver.solve_junction(node, _graph)
+snap_placement_sandbox.gd:2830: JunctionSolver.solve_junction(node, _graph)
+snap_placement_sandbox.gd:3715: JunctionSolver.solve_junction(node, _graph)

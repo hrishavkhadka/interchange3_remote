@@ -18,6 +18,8 @@ var max_history: int = 64
 
 var is_preview_graph: bool = false
 
+var defer_junction_solve: bool = false
+
 func clear() -> void:
 	nodes.clear()
 	ports.clear()
@@ -443,6 +445,8 @@ func remove_segment(seg_id: String) -> bool:
 	return true
 
 func solve_dirty_junctions() -> void:
+	if defer_junction_solve:
+		return
 	var seed_ids: Array[String] = []
 	for nid_item in dirty_junctions.keys():
 		seed_ids.append(str(nid_item))
@@ -491,3 +495,100 @@ func from_snapshot(snap: Dictionary, as_preview: bool = false) -> void:
 		mark_junction_dirty(nid)
 
 	solve_all_junctions()
+
+func clone_for_preview() -> RoadGraph:
+	var g := RoadGraph.new()
+	g.is_preview_graph = true
+	g.defer_junction_solve = false
+	g._next_node_num = _next_node_num
+	g._next_port_num = _next_port_num
+	g._next_seg_num = _next_seg_num
+
+	for n_item in nodes.values():
+		var src_n: JunctionNode = n_item
+		if src_n == null:
+			continue
+		var n := JunctionNode.new()
+		n.id = src_n.id
+		n.anchor_pos = src_n.anchor_pos
+		n.port_ids.assign(src_n.port_ids)
+		n.has_manual_overrides = src_n.has_manual_overrides
+		n.allow_enter_blocked = src_n.allow_enter_blocked
+		n.allow_u_turns = src_n.allow_u_turns
+		n.lights_enabled = src_n.lights_enabled
+		n.signal_is_smart = src_n.signal_is_smart
+		n.signal_cycle_offset = src_n.signal_cycle_offset
+		n.has_custom_signal_plan = src_n.has_custom_signal_plan
+		n.control_topology_sig = src_n.control_topology_sig
+		n.kind = src_n.kind
+		n.boundary_poly = src_n.boundary_poly.duplicate()
+		n.boundary_polys.assign(src_n.boundary_polys)
+		n.is_degenerate = src_n.is_degenerate
+		n.orphan_entry_count = src_n.orphan_entry_count
+		n.orphan_exit_count = src_n.orphan_exit_count
+		n.is_swallowed_by_junction = src_n.is_swallowed_by_junction
+		n.compound_cluster_id = src_n.compound_cluster_id
+		n.compound_host_id = src_n.compound_host_id
+		n.compound_member_ids.assign(src_n.compound_member_ids)
+		n.compound_internal_segment_ids.assign(src_n.compound_internal_segment_ids)
+		n.effective_port_ids.assign(src_n.effective_port_ids)
+		g.nodes[n.id] = n
+
+	for p_item in ports.values():
+		var src_p: ConnectionPort = p_item
+		if src_p == null:
+			continue
+		var p := ConnectionPort.new()
+		p.id = src_p.id
+		p.node_id = src_p.node_id
+		p.segment_id = src_p.segment_id
+		p.is_start = src_p.is_start
+		p.offset_mode = src_p.offset_mode
+		p.lateral_offset = src_p.lateral_offset
+		p.align_target_port_id = src_p.align_target_port_id
+		p.align_src_ref = src_p.align_src_ref
+		p.align_src_lane_idx = src_p.align_src_lane_idx
+		p.align_dst_ref = src_p.align_dst_ref
+		p.align_dst_lane_idx = src_p.align_dst_lane_idx
+		p.local_offset_xz = src_p.local_offset_xz
+		p.world_pos = src_p.world_pos
+		p.out_dir = src_p.out_dir
+		p.right_dir = src_p.right_dir
+		p.cutback_dist = src_p.cutback_dist
+		p.natural_cutback_dist = src_p.natural_cutback_dist
+		p.t_cut = src_p.t_cut
+		p.lane_anchors.assign(src_p.lane_anchors)
+		p.is_compound_internal = src_p.is_compound_internal
+		p.effective_segment_id = src_p.effective_segment_id
+		p.effective_route_port_id = src_p.effective_route_port_id
+		p.effective_is_start = src_p.effective_is_start
+		p.effective_lane_map = src_p.effective_lane_map.duplicate()
+		p.swallowed_segment_ids.assign(src_p.swallowed_segment_ids)
+		p.swallowed_node_ids.assign(src_p.swallowed_node_ids)
+		g.ports[p.id] = p
+
+	for s_item in segments.values():
+		var src_s: RoadSegment = s_item
+		if src_s == null:
+			continue
+		var s := RoadSegment.new()
+		s.id = src_s.id
+		s.road_type = src_s.road_type
+		s.p0 = src_s.p0
+		s.p1 = src_s.p1
+		s.p2 = src_s.p2
+		s.p3 = src_s.p3
+		s.start_port_id = src_s.start_port_id
+		s.end_port_id = src_s.end_port_id
+		s.lut = src_s.lut
+		s.t_cut_start = src_s.t_cut_start
+		s.t_cut_end = src_s.t_cut_end
+		s.tangent_lock_start = src_s.tangent_lock_start
+		s.tangent_lock_end = src_s.tangent_lock_end
+		s.allow_lane_changes = src_s.allow_lane_changes
+		s.speed_limit_kmh = src_s.speed_limit_kmh
+		s.is_swallowed_by_junction = src_s.is_swallowed_by_junction
+		s.swallowed_by_node_id = src_s.swallowed_by_node_id
+		g.segments[s.id] = s
+
+	return g

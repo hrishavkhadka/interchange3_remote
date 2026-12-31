@@ -1,0 +1,827 @@
+
+================ ALL .port_ids references in src/ ================
+src\core\junctions\junction_node.gd:476: n.port_ids.append(str(pid_item))
+src\core\junctions\junction_solver.gd:197: if other_node == null or other_node.port_ids.size() <= 1 or other_node.kind == JunctionNode.NodeKind.CONTINUATION:
+src\core\junctions\junction_solver.gd:1525: for npid in exit_node.port_ids:
+src\core\junctions\junction_solver.gd:1772: for pid in node.port_ids:
+src\core\junctions\junction_solver.gd:2441: for pid in cur_node.port_ids:
+src\core\junctions\junction_solver.gd:2508: for pid in node.port_ids:
+src\core\junctions\junction_solver.gd:2552: for pid in node.port_ids:
+src\core\persistence\junction_preset.gd:26: for pid in node.port_ids:
+src\core\roads\road_edit_ops.gd:82: if node.port_ids.size() == 1:
+src\core\roads\road_graph.gd:98: start_node.port_ids.append(start_port_id)
+src\core\roads\road_graph.gd:116: end_node.port_ids.append(end_port_id)
+src\core\roads\road_graph.gd:144: for pid in node.port_ids:
+src\core\roads\road_graph.gd:222: mid_node.port_ids.append(mid_left_pid)
+src\core\roads\road_graph.gd:235: mid_node.port_ids.append(mid_right_pid)
+src\core\roads\road_graph.gd:302: var deg: int = node.port_ids.size()
+src\core\roads\road_graph.gd:308: var p_a: ConnectionPort = ports.get(node.port_ids[0])
+src\core\roads\road_graph.gd:309: var p_b: ConnectionPort = ports.get(node.port_ids[1])
+src\core\roads\road_graph.gd:427: node.port_ids.erase(pid)
+src\core\roads\road_graph.gd:438: if node.port_ids.is_empty():
+src\core\roads\road_graph.gd:514: n.port_ids.assign(src_n.port_ids)
+src\core\routing\lane_connector_algo.gd:497: for pid in node.port_ids:
+src\engine\debug\snap_placement_sandbox.gd:752: if node.port_ids.size() == 1:
+src\engine\debug\snap_placement_sandbox.gd:753: var port: ConnectionPort = graph.ports.get(node.port_ids[0])
+src\tests\test_milestone_a_spillover.gd:41: for pid in node.port_ids:
+src\tests\test_milestone_b_compound.gd:42: for pid in node.port_ids:
+src\tests\test_phase6c_controls.gd:67: n_start.port_ids.append(ps.id)
+src\tests\test_phase6c_controls.gd:78: n_end.port_ids.append(pe.id)
+src\tests\test_phase6c_controls.gd:96: var deg: int = n.port_ids.size()
+src\tests\test_phase6_signals.gd:188: for pid in center_node.port_ids:
+src\tests\test_save_load_presets.gd:82: for pid in node.port_ids:
+src\tests\test_save_load_presets.gd:430: for pid in node_b.port_ids:
+
+================ Preset scripts under src/ ================
+
+--- FILE: src\core\persistence\junction_preset.gd ---
+1: class_name JunctionPreset
+2: extends RefCounted
+3: 
+4: const SCHEMA_VERSION: int = 1
+5: const DEFAULT_PRESETS_DIR: String = "user://presets"
+6: 
+7: 
+8: # ------------------------------------------------------------------
+9: # Logical Layout Inspection (Clockwise Legs + Driver-View Lanes)
+10: # ------------------------------------------------------------------
+11: 
+12: # Builds a location-independent ordered list of legs for a junction:
+13: #   legs[leg_idx] = {
+14: #     "port_id": String,
+15: #     "in_lanes": Array[int],   # raw lane_index values sorted left-to-right from driver view
+16: #     "out_lanes": Array[int],  # raw lane_index values sorted left-to-right from driver view
+17: #     "in_count": int,
+18: #     "out_count": int
+19: #   }
+20: static func describe_junction_layout(node: JunctionNode, graph: RoadGraph) -> Array[Dictionary]:
+21: 	var out: Array[Dictionary] = []
+22: 	if node == null or graph == null:
+23: 		return out
+24: 
+25: 	var entries: Array[Dictionary] = []
+26: 	for pid in node.port_ids:
+27: 		var port: ConnectionPort = graph.ports.get(pid)
+28: 		if port == null:
+29: 			continue
+30: 		var pos_2d: Vector2 = Geom2D.xz(port.world_pos)
+31: 		var out_dir: Vector2 = port.out_dir
+32: 		if out_dir.length_squared() < 1e-6:
+33: 			out_dir = Vector2.RIGHT
+34: 		else:
+35: 			out_dir = out_dir.normalized()
+36: 		entries.append({
+37: 			"port": port,
+38: 			"port_id": pid,
+39: 			"pos_2d": pos_2d,
+40: 			"out_dir": out_dir,
+41: 			"sort_key": 0.0
+42: 		})
+43: 
+44: 	var n: int = entries.size()
+45: 	if n == 0:
+46: 		return out
+47: 
+48: 	if n > 1:
+49: 		var centroid: Vector2 = Vector2.ZERO
+50: 		for entry in entries:
+51: 			centroid += entry["pos_2d"] as Vector2
+52: 		centroid /= float(n)
+53: 
+54: 		var r_ports: float = 0.0
+55: 		for entry in entries:
+56: 			var d: float = (entry["pos_2d"] as Vector2).distance_to(centroid)
+57: 			if d > r_ports:
+58: 				r_ports = d
+59: 
+60: 		var probe_dist: float = r_ports + 4.0
+61: 		for entry in entries:
+62: 			var probe: Vector2 = (entry["pos_2d"] as Vector2) + (entry["out_dir"] as Vector2) * probe_dist
+63: 			var rel: Vector2 = probe - centroid
+64: 			entry["sort_key"] = fposmod(atan2(rel.y, rel.x), TAU)
+65: 
+66: 		entries.sort_custom(Callable(JunctionPreset, "_cmp_sort_key"))
+67: 
+68: 	for entry in entries:
+69: 		var port: ConnectionPort = entry["port"]
+70: 		var in_lanes: Array[int] = _sorted_driver_lanes(port, true)
+71: 		var out_lanes: Array[int] = _sorted_driver_lanes(port, false)
+72: 		out.append({
+73: 			"port_id": str(entry["port_id"]),
+74: 			"in_lanes": in_lanes,
+75: 			"out_lanes": out_lanes,
+76: 			"in_count": in_lanes.size(),
+77: 			"out_count": out_lanes.size()
+78: 		})
+79: 
+80: 	return out
+81: 
+82: 
+83: static func _sorted_driver_lanes(port: ConnectionPort, want_incoming: bool) -> Array[int]:
+84: 	var out_dir: Vector2 = port.out_dir
+85: 	if out_dir.length_squared() < 1e-6:
+86: 		out_dir = Vector2.RIGHT
+87: 	else:
+88: 		out_dir = out_dir.normalized()
+89: 
+90: 	var origin_2d: Vector2 = Geom2D.xz(port.world_pos)
+91: 	var travel_ref: Vector2 = -out_dir if want_incoming else out_dir
+92: 	var driver_right: Vector2 = Geom2D.right_normal(travel_ref)
+93: 
+94: 	var items: Array[Dictionary] = []
+95: 	for a_item in port.lane_anchors:
+96: 		var a_dict: Dictionary = a_item
+97: 		if bool(a_dict.get("is_incoming", false)) != want_incoming:
+98: 			continue
+99: 		var pos_2d: Vector2 = a_dict.get("pos", Vector2.ZERO)
+100: 		var lat_key: float = (pos_2d - origin_2d).dot(driver_right)
+101: 		items.append({
+102: 			"lane_index": int(a_dict.get("lane_index", 0)),
+103: 			"lat_key": lat_key
+104: 		})
+105: 
+106: 	items.sort_custom(Callable(JunctionPreset, "_cmp_lat_key"))
+107: 
+108: 	var indices: Array[int] = []
+109: 	for item in items:
+110: 		indices.append(int(item["lane_index"]))
+111: 	return indices
+112: 
+113: 
+114: static func format_signature(legs_sig: Array) -> String:
+115: 	if legs_sig.is_empty():
+116: 		return "0 legs"
+117: 	var parts: Array[String] = []
+118: 	for leg_item in legs_sig:
+119: 		var leg: Dictionary = leg_item
+120: 		parts.append("%d/%d" % [int(leg.get("in", 0)), int(leg.get("out", 0))])
+121: 	return "%d legs [%s]" % [legs_sig.size(), ", ".join(parts)]
+122: 
+123: 
+124: # ------------------------------------------------------------------
+125: # Capture (Save Junction -> Location-Independent Blueprint)
+126: # ------------------------------------------------------------------
+127: 
+128: static func capture_from_node(
+129: 	node: JunctionNode,
+130: 	graph: RoadGraph,
+131: 	preset_name: String,
+132: 	description: String = ""
+133: ) -> Dictionary:
+134: 	if node == null or graph == null:
+135: 		return {}
+136: 
+137: 	var layout: Array[Dictionary] = describe_junction_layout(node, graph)
+138: 	if layout.size() < 2:
+139: 		return {}
+140: 
+141: 	# Build reverse lookup maps: port_id -> leg_idx, and raw lane_index -> driver-view slot index
+142: 	var port_to_leg: Dictionary = {}
+143: 	var port_in_slot: Dictionary = {}
+144: 	var port_out_slot: Dictionary = {}
+145: 	var legs_sig: Array[Dictionary] = []
+146: 
+147: 	for leg_idx in range(layout.size()):
+148: 		var leg: Dictionary = layout[leg_idx]
+149: 		var pid: String = str(leg["port_id"])
+150: 		port_to_leg[pid] = leg_idx
+151: 
+152: 		var in_map: Dictionary = {}
+153: 		var in_lanes: Array[int] = leg["in_lanes"]
+154: 		for slot_idx in range(in_lanes.size()):
+155: 			in_map[in_lanes[slot_idx]] = slot_idx
+156: 		port_in_slot[pid] = in_map
+157: 
+158: 		var out_map: Dictionary = {}
+159: 		var out_lanes: Array[int] = leg["out_lanes"]
+160: 		for slot_idx in range(out_lanes.size()):
+161: 			out_map[out_lanes[slot_idx]] = slot_idx
+162: 		port_out_slot[pid] = out_map
+163: 
+164: 		legs_sig.append({
+165: 			"in": in_lanes.size(),
+166: 			"out": out_lanes.size()
+167: 		})
+168: 
+169: 	# Active lane connections stored in relative [from_leg, from_in_slot, to_leg, to_out_slot] form
+170: 	var active_rel_conns: Array[Array] = []
+171: 	var seen_rel: Dictionary = {}
+172: 	for conn_item in node.active_lane_connections:
+173: 		var conn: Dictionary = conn_item
+174: 		var ckey: String = _extract_conn_key(conn)
+175: 		var rel: Array[int] = _conn_key_to_relative(ckey, port_to_leg, port_in_slot, port_out_slot)
+176: 		if rel.is_empty():
+177: 			continue
+178: 		var rtag: String = _rel_tag(rel)
+179: 		if seen_rel.has(rtag):
+180: 			continue
+181: 		seen_rel[rtag] = true
+182: 		active_rel_conns.append(rel)
+183: 
+184: 	# Port signs stored by relative leg index
+185: 	var rel_signs: Dictionary = {}
+186: 	for leg_idx in range(layout.size()):
+187: 		var pid: String = str(layout[leg_idx]["port_id"])
+188: 		var st: int = node.get_port_sign(pid)
+189: 		if st != JunctionNode.SignType.NONE:
+190: 			rel_signs[str(leg_idx)] = st
+191: 
+192: 	# Always Green connectors stored in relative form
+193: 	var rel_always_green: Array[Array] = []
+194: 	for ckey in node.always_green_conns:
+195: 		var rel: Array[int] = _conn_key_to_relative(ckey, port_to_leg, port_in_slot, port_out_slot)
+196: 		if not rel.is_empty():
+197: 			rel_always_green.append(rel)
+198: 
+199: 	# Signal phases stored in relative form
+200: 	var rel_phases: Array[Dictionary] = []
+201: 	for phase in node.signal_phases:
+202: 		var phase_rel_conns: Array[Array] = []
+203: 		var raw_conns: Array = phase.get("active_conns", [])
+204: 		for c_item in raw_conns:
+205: 			var rel: Array[int] = _conn_key_to_relative(str(c_item), port_to_leg, port_in_slot, port_out_slot)
+206: 			if not rel.is_empty():
+207: 				phase_rel_conns.append(rel)
+208: 		rel_phases.append({
+209: 			"name": str(phase.get("name", "Phase")),
+210: 			"start_buffer": maxf(0.0, float(phase.get("start_buffer", JunctionNode.DEFAULT_PHASE_START_BUFFER))),
+211: 			"phase_duration": maxf(0.1, float(phase.get("phase_duration", JunctionNode.DEFAULT_PHASE_DURATION))),
+212: 			"conns": phase_rel_conns
+213: 		})
+214: 
+215: 	var now_utc: String = Time.get_datetime_string_from_system(true)
+216: 	return {
+217: 		"schema_version": SCHEMA_VERSION,
+218: 		"meta": {
+219: 			"name": preset_name.strip_edges(),
+220: 			"description": description,
+221: 			"created_utc": now_utc,
+222: 			"modified_utc": now_utc,
+223: 			"signature_text": format_signature(legs_sig)
+224: 		},
+225: 		"layout": {
+226: 			"leg_count": legs_sig.size(),
+227: 			"legs": legs_sig
+228: 		},
+229: 		"lanes": {
+230: 			"allow_u_turns": node.allow_u_turns,
+231: 			"active_conns": active_rel_conns
+232: 		},
+233: 		"controls": {
+234: 			"port_signs": rel_signs,
+235: 			"allow_enter_blocked": node.allow_enter_blocked,
+236: 			"lights_enabled": node.lights_enabled,
+237: 			"signal_is_smart": node.signal_is_smart,
+238: 			"signal_cycle_offset": node.signal_cycle_offset,
+239: 			"has_custom_signal_plan": node.has_custom_signal_plan,
+240: 			"always_green": rel_always_green,
+241: 			"signal_phases": rel_phases
+242: 		}
+243: 	}
+244: 
+245: 
+246: # ------------------------------------------------------------------
+247: # Orientation Matching (Rotation + Mirroring)
+248: # ------------------------------------------------------------------
+249: 
+250: # Checks if the preset matches the target junction at a specific rotation and mirror state.
+251: # Rotation shifts source leg i -> (i + rotation) mod N.
+252: # Mirroring flips clockwise order: source leg i -> (rotation - i) mod N,
+253: # and mirrors left-to-right lane slots on every leg.
+254: static func orientation_matches(
+255: 	preset: Dictionary,
+256: 	target_layout: Array[Dictionary],
+257: 	rotation: int,
+258: 	mirrored: bool
+259: ) -> bool:
+260: 	var layout_dict: Dictionary = preset.get("layout", {}) if typeof(preset.get("layout", {})) == TYPE_DICTIONARY else {}
+261: 	var preset_legs: Array = layout_dict.get("legs", [])
+262: 	var n: int = preset_legs.size()
+263: 	if n < 2 or target_layout.size() != n:
+264: 		return false
+265: 
+266: 	for src_leg in range(n):
+267: 		var dst_leg: int = _map_leg_index(src_leg, n, rotation, mirrored)
+268: 		var p_leg: Dictionary = preset_legs[src_leg]
+269: 		var t_leg: Dictionary = target_layout[dst_leg]
+270: 		if int(p_leg.get("in", 0)) != int(t_leg.get("in_count", 0)):
+271: 			return false
+272: 		if int(p_leg.get("out", 0)) != int(t_leg.get("out_count", 0)):
+273: 			return false
+274: 	return true
+275: 
+276: 
+277: # Returns all valid orientations for this preset on the target junction:
+278: #   Array of { "rotation": int, "mirrored": bool }
+279: # Non-mirrored rotations come first, followed by mirrored rotations.
+280: static func find_valid_orientations(
+281: 	preset: Dictionary,
+282: 	node: JunctionNode,
+283: 	graph: RoadGraph
+284: ) -> Array[Dictionary]:
+285: 	var valid: Array[Dictionary] = []
+286: 	if node == null or graph == null or preset.is_empty():
+287: 		return valid
+288: 	var target_layout: Array[Dictionary] = describe_junction_layout(node, graph)
+289: 	var n: int = target_layout.size()
+290: 	if n < 2:
+291: 		return valid
+292: 
+293: 	for mirrored_int in [0, 1]:
+294: 		var mirrored: bool = (mirrored_int == 1)
+295: 		for rot in range(n):
+296: 			if orientation_matches(preset, target_layout, rot, mirrored):
+297: 				valid.append({
+298: 					"rotation": rot,
+299: 					"mirrored": mirrored
+300: 				})
+301: 	return valid
+302: 
+303: 
+304: # ------------------------------------------------------------------
+305: # Apply Preset to Target Junction (Independent Deep Instantiation)
+306: # ------------------------------------------------------------------
+307: 
+308: static func apply_to_node(
+309: 	preset: Dictionary,
+310: 	node: JunctionNode,
+311: 	graph: RoadGraph,
+312: 	rotation: int = 0,
+313: 	mirrored: bool = false,
+314: 	apply_lanes: bool = true,
+315: 	apply_controls: bool = true
+316: ) -> Dictionary:
+317: 	if node == null or graph == null or preset.is_empty():
+318: 		return {"ok": false, "error": "Missing preset, node, or graph"}
+319: 	if not apply_lanes and not apply_controls:
+320: 		return {"ok": false, "error": "Nothing selected to apply"}
+321: 
+322: 	var target_layout: Array[Dictionary] = describe_junction_layout(node, graph)
+323: 	var n: int = target_layout.size()
+324: 	if not orientation_matches(preset, target_layout, rotation, mirrored):
+325: 		var layout_dict: Dictionary = preset.get("layout", {}) if typeof(preset.get("layout", {})) == TYPE_DICTIONARY else {}
+326: 		var sig_text: String = format_signature(layout_dict.get("legs", []))
+327: 		return {
+328: 			"ok": false,
+329: 			"error": "Junction layout does not match preset (%s) at rot=%d mirrored=%s" % [sig_text, rotation, str(mirrored)]
+330: 		}
+331: 
+332: 	var lanes_section: Dictionary = preset.get("lanes", {}) if typeof(preset.get("lanes", {})) == TYPE_DICTIONARY else {}
+333: 	var controls_section: Dictionary = preset.get("controls", {}) if typeof(preset.get("controls", {})) == TYPE_DICTIONARY else {}
+334: 
+335: 	# 1. Apply Lane Connectors (independent of source junction defaults)
+336: 	if apply_lanes:
+337: 		var want_uturns: bool = bool(lanes_section.get("allow_u_turns", false))
+338: 		node.allow_u_turns = want_uturns if n >= 2 else false
+339: 		node.reset_to_default_connections()
+340: 		# First solve ensures all_lane_connections (including U-turns if enabled) and defaults are fresh
+341: 		JunctionSolver.solve_junction(node, graph)
+342: 
+343: 		var desired_keys: Dictionary = {}
+344: 		var raw_active: Array = lanes_section.get("active_conns", [])
+345: 		for rel_item in raw_active:
+346: 			var mapped_key: String = _relative_to_conn_key(rel_item, target_layout, rotation, mirrored)
+347: 			if not mapped_key.is_empty():
+348: 				desired_keys[mapped_key] = true
+349: 
+350: 		for conn_item in node.all_lane_connections:
+351: 			var conn: Dictionary = conn_item
+352: 			var ckey: String = _extract_conn_key(conn)
+353: 			if ckey.is_empty():
+354: 				continue
+355: 			var is_def: bool = bool(conn.get("is_default_active", false))
+356: 			var want_active: bool = desired_keys.has(ckey)
+357: 			node.set_connection_override(ckey, want_active, is_def)
+358: 
+359: 		JunctionSolver.solve_junction(node, graph)
+360: 
+361: 	# 2. Apply Signs, Keep-Clear, and Traffic Lights (independent fresh copies)
+362: 	var dropped_signal_conns: int = 0
+363: 	if apply_controls:
+364: 		# Build fast set of currently active connector keys on the target junction
+365: 		var active_key_set: Dictionary = {}
+366: 		for conn_item in node.active_lane_connections:
+367: 			var ckey: String = _extract_conn_key(conn_item as Dictionary)
+368: 			if not ckey.is_empty():
+369: 				active_key_set[ckey] = true
+370: 
+371: 		# Port signs
+372: 		node.port_signs.clear()
+373: 		var raw_signs: Dictionary = controls_section.get("port_signs", {}) if typeof(controls_section.get("port_signs", {})) == TYPE_DICTIONARY else {}
+374: 		for k_item in raw_signs.keys():
+375: 			var src_leg: int = int(str(k_item))
+376: 			if src_leg < 0 or src_leg >= n:
+377: 				continue
+378: 			var dst_leg: int = _map_leg_index(src_leg, n, rotation, mirrored)
+379: 			var dst_pid: String = str(target_layout[dst_leg]["port_id"])
+380: 			var st: int = clampi(int(raw_signs[k_item]), JunctionNode.SignType.NONE, JunctionNode.SignType.STOP)
+381: 			if st != JunctionNode.SignType.NONE:
+382: 				node.set_port_sign(dst_pid, st)
+383: 
+384: 		node.allow_enter_blocked = bool(controls_section.get("allow_enter_blocked", false))
+385: 		node.lights_enabled = bool(controls_section.get("lights_enabled", false))
+386: 		node.signal_is_smart = bool(controls_section.get("signal_is_smart", false))
+387: 		node.signal_cycle_offset = maxf(0.0, float(controls_section.get("signal_cycle_offset", 0.0)))
+388: 		node.has_custom_signal_plan = bool(controls_section.get("has_custom_signal_plan", false))
+389: 
+390: 		# Always Green connectors
+391: 		var new_ag: Array[String] = []
+392: 		var ag_seen: Dictionary = {}
+393: 		var raw_ag: Array = controls_section.get("always_green", [])
+394: 		for rel_item in raw_ag:
+395: 			var mapped_key: String = _relative_to_conn_key(rel_item, target_layout, rotation, mirrored)
+396: 			if mapped_key.is_empty():
+397: 				continue
+398: 			if active_key_set.has(mapped_key):
+399: 				if not ag_seen.has(mapped_key):
+400: 					ag_seen[mapped_key] = true
+401: 					new_ag.append(mapped_key)
+402: 			else:
+403: 				dropped_signal_conns += 1
+404: 		node.always_green_conns = new_ag
+405: 
+406: 		# Signal phases
+407: 		var new_phases: Array[Dictionary] = []
+408: 		var raw_phases: Array = controls_section.get("signal_phases", [])
+409: 		for p_item in raw_phases:
+410: 			if typeof(p_item) != TYPE_DICTIONARY:
+411: 				continue
+412: 			var p: Dictionary = p_item
+413: 			var p_conns: Array[String] = []
+414: 			var p_seen: Dictionary = {}
+415: 			var raw_p_conns: Array = p.get("conns", [])
+416: 			for rel_item in raw_p_conns:
+417: 				var mapped_key: String = _relative_to_conn_key(rel_item, target_layout, rotation, mirrored)
+418: 				if mapped_key.is_empty():
+419: 					continue
+420: 				if active_key_set.has(mapped_key):
+421: 					if not p_seen.has(mapped_key):
+422: 						p_seen[mapped_key] = true
+423: 						p_conns.append(mapped_key)
+424: 				else:
+425: 					dropped_signal_conns += 1
+426: 			new_phases.append({
+427: 				"name": str(p.get("name", "Phase")),
+428: 				"active_conns": p_conns,
+429: 				"start_buffer": maxf(0.0, float(p.get("start_buffer", JunctionNode.DEFAULT_PHASE_START_BUFFER))),
+430: 				"phase_duration": maxf(0.1, float(p.get("phase_duration", JunctionNode.DEFAULT_PHASE_DURATION)))
+431: 			})
+432: 		node.signal_phases = new_phases
+433: 
+434: 		# Ensure lights plan is valid and pruned cleanly
+435: 		node.prune_control_config()
+436: 
+437: 	var preset_meta: Dictionary = preset.get("meta", {}) if typeof(preset.get("meta", {})) == TYPE_DICTIONARY else {}
+438: 	print("[PRESET] Applied '", str(preset_meta.get("name", "")), "' to ", node.id,
+439: 		" (rot=", rotation, ", mirrored=", mirrored,
+440: 		", lanes=", apply_lanes, ", controls=", apply_controls,
+441: 		", skipped_inactive_signal_conns=", dropped_signal_conns, ")")
+442: 
+443: 	return {
+444: 		"ok": true,
+445: 		"error": "",
+446: 		"rotation": rotation,
+447: 		"mirrored": mirrored,
+448: 		"skipped_signal_conns": dropped_signal_conns
+449: 	}
+450: 
+451: 
+452: # ------------------------------------------------------------------
+453: # Disk Persistence (user://presets/*.json)
+454: # ------------------------------------------------------------------
+455: 
+456: static func save_preset(
+457: 	preset: Dictionary,
+458: 	preset_name: String,
+459: 	dir_path: String = DEFAULT_PRESETS_DIR
+460: ) -> Dictionary:
+461: 	if preset.is_empty():
+462: 		return {"ok": false, "error": "Preset data is empty", "path": ""}
+463: 	var safe: String = NetworkSerializer.sanitize_name(preset_name)
+464: 	if safe.is_empty():
+465: 		return {"ok": false, "error": "Preset name is empty or invalid", "path": ""}
+466: 	if not NetworkSerializer.ensure_dir(dir_path):
+467: 		return {"ok": false, "error": "Could not create presets directory: %s" % dir_path, "path": ""}
+468: 
+469: 	var path: String = "%s/%s.json" % [dir_path, safe]
+470: 	var copy_data: Dictionary = preset.duplicate(true)
+471: 	var meta: Dictionary = copy_data.get("meta", {}) if typeof(copy_data.get("meta", {})) == TYPE_DICTIONARY else {}
+472: 	meta["name"] = preset_name.strip_edges()
+473: 	meta["modified_utc"] = Time.get_datetime_string_from_system(true)
+474: 	copy_data["meta"] = meta
+475: 
+476: 	var f: FileAccess = FileAccess.open(path, FileAccess.WRITE)
+477: 	if f == null:
+478: 		return {"ok": false, "error": "Failed to write preset file: %s" % path, "path": path}
+479: 	f.store_string(JSON.stringify(copy_data, "\t"))
+480: 	f.close()
+481: 
+482: 	print("[PRESET] Saved junction preset '", safe, "' -> ", path)
+483: 	return {"ok": true, "error": "", "file_id": safe, "path": path, "preset": copy_data}
+484: 
+485: 
+486: static func load_preset(preset_name: String, dir_path: String = DEFAULT_PRESETS_DIR) -> Dictionary:
+487: 	var safe: String = NetworkSerializer.sanitize_name(preset_name)
+488: 	if safe.is_empty():
+489: 		return {"ok": false, "error": "Preset name is empty or invalid", "path": "", "preset": {}}
+490: 	return load_preset_from_path("%s/%s.json" % [dir_path, safe])
+491: 
+492: 
+493: static func load_preset_from_path(path: String) -> Dictionary:
+494: 	if not FileAccess.file_exists(path):
+495: 		return {"ok": false, "error": "Preset file not found: %s" % path, "path": path, "preset": {}}
+496: 	var f: FileAccess = FileAccess.open(path, FileAccess.READ)
+497: 	if f == null:
+498: 		return {"ok": false, "error": "Failed to open preset file: %s" % path, "path": path, "preset": {}}
+499: 	var parsed: Variant = JSON.parse_string(f.get_as_text())
+500: 	f.close()
+501: 	if typeof(parsed) != TYPE_DICTIONARY:
+502: 		return {"ok": false, "error": "Invalid JSON in preset file: %s" % path, "path": path, "preset": {}}
+503: 
+504: 	var normalized: Dictionary = _normalize_preset(parsed as Dictionary, path.get_file().get_basename())
+505: 	return {"ok": true, "error": "", "path": path, "preset": normalized}
+506: 
+507: 
+508: static func list_presets(dir_path: String = DEFAULT_PRESETS_DIR) -> Array[Dictionary]:
+509: 	var out: Array[Dictionary] = []
+510: 	if not DirAccess.dir_exists_absolute(dir_path):
+511: 		return out
+512: 	var dir: DirAccess = DirAccess.open(dir_path)
+513: 	if dir == null:
+514: 		return out
+515: 
+516: 	dir.list_dir_begin()
+517: 	var fname: String = dir.get_next()
+518: 	while not fname.is_empty():
+519: 		if not dir.current_is_dir() and fname.to_lower().ends_with(".json"):
+520: 			var full_path: String = "%s/%s" % [dir_path, fname]
+521: 			var loaded: Dictionary = load_preset_from_path(full_path)
+522: 			if bool(loaded.get("ok", false)):
+523: 				var p: Dictionary = loaded.get("preset", {})
+524: 				var meta: Dictionary = p.get("meta", {})
+525: 				var layout_d: Dictionary = p.get("layout", {})
+526: 				out.append({
+527: 					"file_id": fname.get_basename(),
+528: 					"name": str(meta.get("name", fname.get_basename())),
+529: 					"path": full_path,
+530: 					"leg_count": int(layout_d.get("leg_count", 0)),
+531: 					"signature_text": str(meta.get("signature_text", "")),
+532: 					"preset": p
+533: 				})
+534: 		fname = dir.get_next()
+535: 	dir.list_dir_end()
+536: 
+537: 	out.sort_custom(Callable(JunctionPreset, "_cmp_preset_entry"))
+538: 	return out
+539: 
+540: 
+541: static func delete_preset(preset_name: String, dir_path: String = DEFAULT_PRESETS_DIR) -> Dictionary:
+542: 	var safe: String = NetworkSerializer.sanitize_name(preset_name)
+543: 	var path: String = "%s/%s.json" % [dir_path, safe]
+544: 	if safe.is_empty() or not FileAccess.file_exists(path):
+545: 		return {"ok": false, "error": "Preset file not found", "path": path}
+546: 	var err: Error = DirAccess.remove_absolute(path)
+547: 	if err != OK:
+548: 		return {"ok": false, "error": "Failed to delete preset: %s" % path, "path": path}
+549: 	print("[PRESET] Deleted junction preset: ", path)
+550: 	return {"ok": true, "error": "", "path": path}
+551: 
+552: 
+553: # ------------------------------------------------------------------
+554: # Internal Helpers
+555: # ------------------------------------------------------------------
+556: 
+557: static func _map_leg_index(src_leg: int, leg_count: int, rotation: int, mirrored: bool) -> int:
+558: 	if mirrored:
+559: 		return posmod(rotation - src_leg, leg_count)
+560: 	return posmod(src_leg + rotation, leg_count)
+561: 
+562: 
+563: static func _map_lane_slot(src_slot: int, lane_count: int, mirrored: bool) -> int:
+564: 	if mirrored:
+565: 		return (lane_count - 1) - src_slot
+566: 	return src_slot
+567: 
+568: 
+569: static func _extract_conn_key(conn: Dictionary) -> String:
+570: 	var direct: String = str(conn.get("key", ""))
+571: 	if not direct.is_empty():
+572: 		return direct
+573: 	var alt: String = str(conn.get("conn_key", ""))
+574: 	if not alt.is_empty():
+575: 		return alt
+576: 	var fp: String = str(conn.get("from_port_id", ""))
+577: 	var tp: String = str(conn.get("to_port_id", ""))
+578: 	if not fp.is_empty() and not tp.is_empty():
+579: 		return LaneConnectorAlgo.make_connection_key(
+580: 			fp,
+581: 			int(conn.get("from_lane", 0)),
+582: 			tp,
+583: 			int(conn.get("to_lane", 0))
+584: 		)
+585: 	return ""
+586: 
+587: 
+588: static func _conn_key_to_relative(
+589: 	ckey: String,
+590: 	port_to_leg: Dictionary,
+591: 	port_in_slot: Dictionary,
+592: 	port_out_slot: Dictionary
+593: ) -> Array[int]:
+594: 	var parts: PackedStringArray = ckey.split("|")
+595: 	if parts.size() != 4:
+596: 		return []
+597: 	var from_pid: String = parts[0]
+598: 	var from_lane: int = int(parts[1])
+599: 	var to_pid: String = parts[2]
+600: 	var to_lane: int = int(parts[3])
+601: 
+602: 	if not port_to_leg.has(from_pid) or not port_to_leg.has(to_pid):
+603: 		return []
+604: 	var in_map: Dictionary = port_in_slot.get(from_pid, {})
+605: 	var out_map: Dictionary = port_out_slot.get(to_pid, {})
+606: 	if not in_map.has(from_lane) or not out_map.has(to_lane):
+607: 		return []
+608: 
+609: 	var out_arr: Array[int] = [
+610: 		int(port_to_leg[from_pid]),
+611: 		int(in_map[from_lane]),
+612: 		int(port_to_leg[to_pid]),
+613: 		int(out_map[to_lane])
+614: 	]
+615: 	return out_arr
+616: 
+617: 
+618: static func _relative_to_conn_key(
+619: 	rel_item: Variant,
+620: 	target_layout: Array[Dictionary],
+621: 	rotation: int,
+622: 	mirrored: bool
+623: ) -> String:
+624: 	if not (rel_item is Array):
+625: 		return ""
+626: 	var rel: Array = rel_item
+627: 	if rel.size() != 4:
+628: 		return ""
+629: 
+630: 	var n: int = target_layout.size()
+631: 	var src_from_leg: int = int(rel[0])
+632: 	var src_from_slot: int = int(rel[1])
+633: 	var src_to_leg: int = int(rel[2])
+634: 	var src_to_slot: int = int(rel[3])
+635: 
+636: 	if src_from_leg < 0 or src_from_leg >= n or src_to_leg < 0 or src_to_leg >= n:
+637: 		return ""
+638: 
+639: 	var dst_from_leg: int = _map_leg_index(src_from_leg, n, rotation, mirrored)
+640: 	var dst_to_leg: int = _map_leg_index(src_to_leg, n, rotation, mirrored)
+641: 
+642: 	var from_leg_dict: Dictionary = target_layout[dst_from_leg]
+643: 	var to_leg_dict: Dictionary = target_layout[dst_to_leg]
+644: 	var from_in_lanes: Array[int] = from_leg_dict["in_lanes"]
+645: 	var to_out_lanes: Array[int] = to_leg_dict["out_lanes"]
+646: 
+647: 	if src_from_slot < 0 or src_from_slot >= from_in_lanes.size():
+648: 		return ""
+649: 	if src_to_slot < 0 or src_to_slot >= to_out_lanes.size():
+650: 		return ""
+651: 
+652: 	var dst_from_slot: int = _map_lane_slot(src_from_slot, from_in_lanes.size(), mirrored)
+653: 	var dst_to_slot: int = _map_lane_slot(src_to_slot, to_out_lanes.size(), mirrored)
+654: 
+655: 	return LaneConnectorAlgo.make_connection_key(
+656: 		str(from_leg_dict["port_id"]),
+657: 		from_in_lanes[dst_from_slot],
+658: 		str(to_leg_dict["port_id"]),
+659: 		to_out_lanes[dst_to_slot]
+660: 	)
+661: 
+662: 
+663: static func _normalize_preset(raw: Dictionary, fallback_name: String) -> Dictionary:
+664: 	var meta_raw: Dictionary = raw.get("meta", {}) if typeof(raw.get("meta", {})) == TYPE_DICTIONARY else {}
+665: 	var layout_raw: Dictionary = raw.get("layout", {}) if typeof(raw.get("layout", {})) == TYPE_DICTIONARY else {}
+666: 	var lanes_raw: Dictionary = raw.get("lanes", {}) if typeof(raw.get("lanes", {})) == TYPE_DICTIONARY else {}
+667: 	var controls_raw: Dictionary = raw.get("controls", {}) if typeof(raw.get("controls", {})) == TYPE_DICTIONARY else {}
+668: 
+669: 	var legs_clean: Array[Dictionary] = []
+670: 	var raw_legs: Array = layout_raw.get("legs", [])
+671: 	for l_item in raw_legs:
+672: 		if typeof(l_item) != TYPE_DICTIONARY:
+673: 			continue
+674: 		var ld: Dictionary = l_item
+675: 		legs_clean.append({
+676: 			"in": maxi(0, int(ld.get("in", 0))),
+677: 			"out": maxi(0, int(ld.get("out", 0)))
+678: 		})
+679: 
+680: 	var active_clean: Array[Array] = []
+681: 	for c_item in lanes_raw.get("active_conns", []):
+682: 		var quad: Array[int] = _to_int_quad(c_item)
+683: 		if not quad.is_empty():
+684: 			active_clean.append(quad)
+685: 
+686: 	var signs_clean: Dictionary = {}
+687: 	var raw_signs: Dictionary = controls_raw.get("port_signs", {}) if typeof(controls_raw.get("port_signs", {})) == TYPE_DICTIONARY else {}
+688: 	for k_item in raw_signs.keys():
+689: 		var st: int = clampi(int(raw_signs[k_item]), JunctionNode.SignType.NONE, JunctionNode.SignType.STOP)
+690: 		if st != JunctionNode.SignType.NONE:
+691: 			signs_clean[str(int(str(k_item)))] = st
+692: 
+693: 	var ag_clean: Array[Array] = []
+694: 	for c_item in controls_raw.get("always_green", []):
+695: 		var quad: Array[int] = _to_int_quad(c_item)
+696: 		if not quad.is_empty():
+697: 			ag_clean.append(quad)
+698: 
+699: 	var phases_clean: Array[Dictionary] = []
+700: 	for p_item in controls_raw.get("signal_phases", []):
+701: 		if typeof(p_item) != TYPE_DICTIONARY:
+702: 			continue
+703: 		var pd: Dictionary = p_item
+704: 		var p_conns: Array[Array] = []
+705: 		for c_item in pd.get("conns", []):
+706: 			var quad: Array[int] = _to_int_quad(c_item)
+707: 			if not quad.is_empty():
+708: 				p_conns.append(quad)
+709: 		phases_clean.append({
+710: 			"name": str(pd.get("name", "Phase")),
+711: 			"start_buffer": maxf(0.0, float(pd.get("start_buffer", JunctionNode.DEFAULT_PHASE_START_BUFFER))),
+712: 			"phase_duration": maxf(0.1, float(pd.get("phase_duration", JunctionNode.DEFAULT_PHASE_DURATION))),
+713: 			"conns": p_conns
+714: 		})
+715: 
+716: 	var nm: String = str(meta_raw.get("name", fallback_name)).strip_edges()
+717: 	if nm.is_empty():
+718: 		nm = fallback_name
+719: 
+720: 	return {
+721: 		"schema_version": int(raw.get("schema_version", SCHEMA_VERSION)),
+722: 		"meta": {
+723: 			"name": nm,
+724: 			"description": str(meta_raw.get("description", "")),
+725: 			"created_utc": str(meta_raw.get("created_utc", "")),
+726: 			"modified_utc": str(meta_raw.get("modified_utc", "")),
+727: 			"signature_text": format_signature(legs_clean)
+728: 		},
+729: 		"layout": {
+730: 			"leg_count": legs_clean.size(),
+731: 			"legs": legs_clean
+732: 		},
+733: 		"lanes": {
+734: 			"allow_u_turns": bool(lanes_raw.get("allow_u_turns", false)),
+735: 			"active_conns": active_clean
+736: 		},
+737: 		"controls": {
+738: 			"port_signs": signs_clean,
+739: 			"allow_enter_blocked": bool(controls_raw.get("allow_enter_blocked", false)),
+740: 			"lights_enabled": bool(controls_raw.get("lights_enabled", false)),
+741: 			"signal_is_smart": bool(controls_raw.get("signal_is_smart", false)),
+742: 			"signal_cycle_offset": maxf(0.0, float(controls_raw.get("signal_cycle_offset", 0.0))),
+743: 			"has_custom_signal_plan": bool(controls_raw.get("has_custom_signal_plan", false)),
+744: 			"always_green": ag_clean,
+745: 			"signal_phases": phases_clean
+746: 		}
+747: 	}
+748: 
+749: 
+750: static func _to_int_quad(raw_item: Variant) -> Array[int]:
+751: 	if not (raw_item is Array):
+752: 		return []
+753: 	var a: Array = raw_item
+754: 	if a.size() != 4:
+755: 		return []
+756: 	return [int(a[0]), int(a[1]), int(a[2]), int(a[3])]
+757: 
+758: 
+759: static func _rel_tag(rel: Array[int]) -> String:
+760: 	return "%d|%d|%d|%d" % [rel[0], rel[1], rel[2], rel[3]]
+761: 
+762: 
+763: static func _cmp_sort_key(a: Dictionary, b: Dictionary) -> bool:
+764: 	return float(a["sort_key"]) < float(b["sort_key"])
+765: 
+766: 
+767: static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
+768: 	return float(a["lat_key"]) < float(b["lat_key"])
+769: 
+770: 
+771: static func _cmp_preset_entry(a: Dictionary, b: Dictionary) -> bool:
+772: 	return str(a.get("name", "")).to_lower() < str(b.get("name", "")).to_lower()
+
+================ Sandbox preview/mesh rebuild triggers ================
+26: var _preview_graph: RoadGraph = null
+660: _preview_graph = null
+1401: if cache_key == _preview_cache_key and _preview_graph != null:
+1425: _preview_graph = null
+1441: _preview_graph = null
+1447: _preview_graph = pgraph
+1476: var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
+1513: if has_live_preview and _preview_graph.segments.has(seg.id):
+1514: draw_seg = _preview_graph.segments.get(seg.id)
+1521: var eseg: RoadSegment = _preview_graph.segments.get(esid)
+1546: var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
+1553: var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
+1614: _rebuild_junction_polygons()
+2657: func _rebuild_junction_polygons() -> void:
+2662: var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
+2701: var pnode: JunctionNode = _preview_graph.nodes.get(pnid)

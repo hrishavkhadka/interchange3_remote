@@ -1407,8 +1407,8 @@ func _refresh_live_preview() -> void:
 	_preview_replaced_segs.clear()
 	_preview_extra_segs.clear()
 
-	var pgraph := RoadGraph.new()
-	pgraph.from_snapshot(_graph.to_snapshot(), true)
+	var pgraph: RoadGraph = _graph.clone_for_preview()
+	pgraph.defer_junction_solve = true
 
 	var preview_pts: Array[Vector3] = []
 	for dp in _draft_points:
@@ -1421,6 +1421,7 @@ func _refresh_live_preview() -> void:
 	var start_id: String = str(start_attach.get("node_id", ""))
 	var end_id: String = str(end_attach.get("node_id", ""))
 	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
+		pgraph.defer_junction_solve = false
 		_preview_graph = null
 		return
 
@@ -1436,8 +1437,12 @@ func _refresh_live_preview() -> void:
 
 	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
 	if pseg == null:
+		pgraph.defer_junction_solve = false
 		_preview_graph = null
 		return
+
+	pgraph.defer_junction_solve = false
+	pgraph.solve_dirty_junctions()
 
 	_preview_graph = pgraph
 	_preview_seg_id = pseg.id

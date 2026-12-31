@@ -4,7 +4,3 @@
 
 [node name="Node3D" type="Node3D" unique_id=432029862]
 script = ExtResource("1_vpbgn")
-road_pattern = null
-lane_width = null
-placement_mode = null
-bend_offset = null

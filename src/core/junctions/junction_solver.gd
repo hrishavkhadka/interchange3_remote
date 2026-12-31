@@ -874,10 +874,13 @@ static func _merge_two_if_overlapping(a: PackedVector2Array, b: PackedVector2Arr
 static func _build_lane_envelope_polygons(
 	connections: Array[Dictionary],
 	leg_entries: Array[Dictionary],
-	mouth_data: Array[Dictionary]
+	mouth_data: Array[Dictionary],
+	is_preview: bool = false
 ) -> Array[PackedVector2Array]:
 	var stream_polys: Dictionary = {} # stream_id -> Array[PackedVector2Array]
 	var stream_curves: Dictionary = {} # stream_id -> Dictionary[Vector2i, Dictionary]
+	var curve_steps: int = 6 if is_preview else 12
+	var inner_steps: int = 5 if is_preview else 10
 
 	for conn in connections:
 		# Opt-in U-turns stay inside the junction and never bloat the asphalt polygon
@@ -890,7 +893,7 @@ static func _build_lane_envelope_polygons(
 		var lw: float = float(conn.get("width", 3.5))
 
 		# Straight 0.35m tangent tails + JOIN_ROUND guarantee orthogonal, miter-spike-free mouths
-		var ribbon_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 12, 0.35)
+		var ribbon_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, curve_steps, 0.35)
 		if ribbon_pts.size() < 2:
 			continue
 
@@ -910,7 +913,7 @@ static func _build_lane_envelope_polygons(
 					rp.reverse()
 				sp_arr.append(rp)
 
-		var inner_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 10, 0.0)
+		var inner_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, inner_steps, 0.0)
 		var key := Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0)))
 		sc_map[key] = {"pts": inner_pts, "lw": lw}
 
@@ -2299,13 +2302,18 @@ static func _solve_node_geometry_and_controls(
 	leg_entries: Array[Dictionary],
 	corner_gaps: PackedFloat32Array,
 	final_max: PackedFloat32Array,
-	center_2d: Vector2
+	center_2d: Vector2,
+	cached_cutback_res: Dictionary = {}
 ) -> void:
 	var n_legs: int = leg_entries.size()
 	if n_legs < 2:
 		return
 
-	var final_res: Dictionary = _compute_cutbacks_for_node(node, leg_entries, corner_gaps, final_max, center_2d)
+	var final_res: Dictionary = (
+		cached_cutback_res
+		if not cached_cutback_res.is_empty()
+		else _compute_cutbacks_for_node(node, leg_entries, corner_gaps, final_max, center_2d)
+	)
 	var final_cuts: PackedFloat32Array = final_res["cutbacks"]
 	var pair_meta: Array[Dictionary] = final_res["pair_meta"]
 
@@ -2348,7 +2356,7 @@ static func _solve_node_geometry_and_controls(
 	# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
 	if not node.all_lane_connections.is_empty():
 		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
-			node.all_lane_connections, leg_entries, mouth_data
+			node.all_lane_connections, leg_entries, mouth_data, graph.is_preview_graph
 		)
 		var valid_env: Array[PackedVector2Array] = []
 		for ep in env_polys:
@@ -2571,6 +2579,7 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 	var probe_cuts_by_node: Dictionary = {}
 	var probe_max_by_node: Dictionary = {}
 	var probe_mouths_by_node: Dictionary = {}
+	var probe_res_by_node: Dictionary = {}
 	var probe_hulls_by_node: Dictionary = {}
 
 	for nid in active_ids:
@@ -2606,6 +2615,7 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 		probe_cuts_by_node[nid] = probe_cuts
 		probe_max_by_node[nid] = probe_max
 		probe_mouths_by_node[nid] = probe_mouths
+		probe_res_by_node[nid] = probe_res
 		probe_hulls_by_node[nid] = _build_provisional_footprint(node, probe_mouths)
 
 		for i in range(n_legs):
@@ -2721,7 +2731,21 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 				var far_cut: float = far_port.cutback_dist if far_port != null else 0.0
 				final_max[i] = minf(MAX_CUTBACK_METERS, maxf(0.0, total_len - far_cut - MIN_REMAINING_SEGMENT_BODY))
 
-		_solve_node_geometry_and_controls(node, graph, leg_entries, corner_gaps, final_max, center_2d)
+		var cached_res: Dictionary = {}
+		if not is_compound and probe_res_by_node.has(nid):
+			var p_cuts: PackedFloat32Array = probe_cuts_by_node[nid]
+			var p_max: PackedFloat32Array = probe_max_by_node[nid]
+			var can_reuse: bool = (p_cuts.size() == n_legs and p_max.size() == n_legs)
+			if can_reuse:
+				for i in range(n_legs):
+					var eff_cap: float = minf(p_max[i], final_max[i])
+					if p_cuts[i] >= eff_cap - 0.02 and absf(final_max[i] - p_max[i]) > 0.001:
+						can_reuse = false
+						break
+			if can_reuse:
+				cached_res = probe_res_by_node[nid]
+
+		_solve_node_geometry_and_controls(node, graph, leg_entries, corner_gaps, final_max, center_2d, cached_res)
 
 	# --- Finalize ORPHAN / ENDPOINT / CONTINUATION nodes (preserving swallowed state) ---
 	for nid in inactive_ids:

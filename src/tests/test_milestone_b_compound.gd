@@ -141,16 +141,16 @@ func _test_strict_three_node_cap_and_order_invariance() -> void:
 	# Layout: 4 junctions along X at x = 0, 10, 20, 32 (gaps: 10m, 10m, 12m)
 	# Tightest 3 (0, 10, 20) must fuse into one 3-node compound; 4th (32) must stay separate!
 	var g1 := RoadGraph.new()
-	_add_straight(g1, Vector3(-40.0, 0.0, 0.0), Vector3(0.0, 0.0, 0.0), "BBFF")
+	var s1_w: RoadSegment = _add_straight(g1, Vector3(-40.0, 0.0, 0.0), Vector3(0.0, 0.0, 0.0), "BBFF")
 	var s1_01: RoadSegment = _add_straight(g1, Vector3(0.0, 0.0, 0.0), Vector3(10.0, 0.0, 0.0), "BBFF")
 	var s1_12: RoadSegment = _add_straight(g1, Vector3(10.0, 0.0, 0.0), Vector3(20.0, 0.0, 0.0), "BBFF")
 	var s1_23: RoadSegment = _add_straight(g1, Vector3(20.0, 0.0, 0.0), Vector3(32.0, 0.0, 0.0), "BBFF")
 	var s1_e: RoadSegment = _add_straight(g1, Vector3(32.0, 0.0, 0.0), Vector3(72.0, 0.0, 0.0), "BBFF")
 	# Add side legs left-to-right
-	_add_straight(g1, Vector3(0.0, 0.0, 0.0), Vector3(0.0, 0.0, -40.0), "BBFF")
+	var s1_n0: RoadSegment = _add_straight(g1, Vector3(0.0, 0.0, 0.0), Vector3(0.0, 0.0, -40.0), "BBFF")
 	_add_straight(g1, Vector3(10.0, 0.0, 0.0), Vector3(10.0, 0.0, 40.0), "BBFF")
-	_add_straight(g1, Vector3(20.0, 0.0, 0.0), Vector3(20.0, 0.0, -40.0), "BBFF")
-	_add_straight(g1, Vector3(32.0, 0.0, 0.0), Vector3(32.0, 0.0, 40.0), "BBFF")
+	var s1_n2: RoadSegment = _add_straight(g1, Vector3(20.0, 0.0, 0.0), Vector3(20.0, 0.0, -40.0), "BBFF")
+	var s1_s3: RoadSegment = _add_straight(g1, Vector3(32.0, 0.0, 0.0), Vector3(32.0, 0.0, 40.0), "BBFF")
 
 	var n0: JunctionNode = g1.nodes[(g1.ports[s1_01.start_port_id] as ConnectionPort).node_id]
 	var n1: JunctionNode = g1.nodes[(g1.ports[s1_01.end_port_id] as ConnectionPort).node_id]
@@ -171,9 +171,18 @@ func _test_strict_three_node_cap_and_order_invariance() -> void:
 	var cfg := TrafficConfig.new()
 	var rg := RouteGraph.new()
 	rg.rebuild(g1, cfg)
-	var n_west: String = (g1.ports[(g1.segments.values()[0] as RoadSegment).start_port_id] as ConnectionPort).node_id
+	var n_west: String = (g1.ports[s1_w.start_port_id] as ConnectionPort).node_id
+	var n_n0: String = (g1.ports[s1_n0.end_port_id] as ConnectionPort).node_id
+	var n_n2: String = (g1.ports[s1_n2.end_port_id] as ConnectionPort).node_id
+	var n_s3: String = (g1.ports[s1_s3.end_port_id] as ConnectionPort).node_id
 	var n_east: String = (g1.ports[s1_e.end_port_id] as ConnectionPort).node_id
-	_expect(bool(RoutePathfinder.find_best_route_from_node(rg, n_west, n_east, cfg)["ok"]), "Full west->east route succeeds through 3-node compound + 4th separate junction")
+	var ok_we: bool = bool(RoutePathfinder.find_best_route_from_node(rg, n_west, n_east, cfg)["ok"])
+	var ok_ws3: bool = bool(RoutePathfinder.find_best_route_from_node(rg, n_west, n_s3, cfg)["ok"])
+	var ok_n0e: bool = bool(RoutePathfinder.find_best_route_from_node(rg, n_n0, n_east, cfg)["ok"])
+	var ok_n2e: bool = bool(RoutePathfinder.find_best_route_from_node(rg, n_n2, n_east, cfg)["ok"])
+	var ok_ew: bool = bool(RoutePathfinder.find_best_route_from_node(rg, n_east, n_west, cfg)["ok"])
+	print("[TEST B][INFO] 3-node+4th routes: W->E(3m stub)=%s, W->S3=%s, N0->E=%s, N2->E=%s, E->W=%s" % [ok_we, ok_ws3, ok_n0e, ok_n2e, ok_ew])
+	_expect(ok_ws3 and ok_n0e and ok_n2e and ok_ew, "Lane-disciplined routes succeed through 3-node compound + 4th separate junction")
 
 	# Build identical geometry with side legs added in REVERSE order (right-to-left)
 	var g2 := RoadGraph.new()

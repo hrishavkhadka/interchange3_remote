@@ -1,0 +1,91 @@
+
+================ road_graph.gd: solve_dirty_junctions call sites ================
+135: solve_dirty_junctions()
+283: solve_dirty_junctions()
+442: solve_dirty_junctions()
+445: func solve_dirty_junctions() -> void:
+454: func solve_all_junctions() -> void:
+493: solve_all_junctions()
+
+================ src\core\roads\road_segment.gd (var declarations) ================
+4: var id: String = ""
+5: var road_type: RoadType = null
+6: var p0: Vector3 = Vector3.ZERO
+7: var p1: Vector3 = Vector3.ZERO
+8: var p2: Vector3 = Vector3.ZERO
+9: var p3: Vector3 = Vector3.ZERO
+10: var start_port_id: String = ""
+11: var end_port_id: String = ""
+12: var lut: ArcLengthLUT = ArcLengthLUT.new()
+13: var t_cut_start: float = 0.0
+14: var t_cut_end: float = 1.0
+15: var tangent_lock_start: bool = false
+16: var tangent_lock_end: bool = false
+17: var allow_lane_changes: bool = true
+18: var speed_limit_kmh: int = 0 # 0 = road default from TrafficConfig
+21: var is_swallowed_by_junction: bool = false
+22: var swallowed_by_node_id: String = ""
+
+================ src\core\junctions\connection_port.gd (var declarations) ================
+19: var id: String = ""
+20: var node_id: String = ""
+21: var segment_id: String = ""
+22: var is_start: bool = true
+23: var offset_mode: OffsetMode = OffsetMode.CENTER
+24: var lateral_offset: float = 0.0
+25: var align_target_port_id: String = ""
+26: var align_src_ref: AlignRef = AlignRef.LEFT_EDGE
+27: var align_src_lane_idx: int = -1
+28: var align_dst_ref: AlignRef = AlignRef.LEFT_EDGE
+29: var align_dst_lane_idx: int = -1
+30: var local_offset_xz: Vector2 = Vector2.ZERO
+33: var world_pos: Vector3 = Vector3.ZERO
+34: var out_dir: Vector2 = Vector2.RIGHT
+35: var right_dir: Vector2 = Vector2.DOWN
+36: var cutback_dist: float = 0.0
+37: var natural_cutback_dist: float = 0.0
+38: var t_cut: float = 0.0
+39: var lane_anchors: Array[Dictionary] = []
+42: var is_compound_internal: bool = false
+43: var effective_segment_id: String = ""
+44: var effective_route_port_id: String = ""
+45: var effective_is_start: bool = true
+46: var effective_lane_map: Dictionary = {} # orig_lane_index (int) -> effective_seg_lane_index (int)
+47: var swallowed_segment_ids: Array[String] = []
+48: var swallowed_node_ids: Array[String] = []
+
+================ src\core\junctions\junction_node.gd (var declarations) ================
+27: var id: String = ""
+28: var anchor_pos: Vector3 = Vector3.ZERO
+29: var port_ids: Array[String] = []
+30: var has_manual_overrides: bool = false
+31: var manual_overrides: Dictionary = {} # conn_key ("from_port|from_lane|to_port|to_lane") -> bool
+34: var port_signs: Dictionary = {}           # port_id (String) -> SignType (int); absent == NONE
+35: var allow_enter_blocked: bool = false
+36: var allow_u_turns: bool = false
+37: var lights_enabled: bool = false
+38: var signal_is_smart: bool = false         # Placeholder for future Smart Traffic Lights tier
+39: var signal_cycle_offset: float = 0.0
+40: var has_custom_signal_plan: bool = false
+41: var control_topology_sig: String = ""
+42: var always_green_conns: Array[String] = [] # Active conn_keys that stay green across all phases
+43: var signal_phases: Array[Dictionary] = []  # [{name, active_conns: Array[String], start_buffer, phase_duration}]
+46: var kind: NodeKind = NodeKind.ORPHAN
+47: var boundary_poly: PackedVector2Array = PackedVector2Array()
+48: var boundary_polys: Array[PackedVector2Array] = []
+49: var corner_records: Array[Dictionary] = []
+50: var is_degenerate: bool = false
+51: var all_lane_connections: Array[Dictionary] = []
+52: var default_lane_connections: Array[Dictionary] = []
+53: var active_lane_connections: Array[Dictionary] = []
+54: var orphan_entry_count: int = 0
+55: var orphan_exit_count: int = 0
+58: var lane_conflicts: Array[Dictionary] = []
+59: var connector_conflicts: Dictionary = {} # conn_key -> Array[Dictionary] (sorted by my_s_enter)
+60: var connector_lengths: Dictionary = {}   # conn_key -> float (meters)
+63: var is_swallowed_by_junction: bool = false
+64: var compound_cluster_id: String = ""
+65: var compound_host_id: String = ""
+66: var compound_member_ids: Array[String] = []
+67: var compound_internal_segment_ids: Array[String] = []
+68: var effective_port_ids: Array[String] = []
