@@ -1,0 +1,720 @@
+
+================ ALL solve_junction( calls in src/ ================
+src\core\junctions\junction_solver.gd:2483: static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
+src\core\persistence\junction_preset.gd:341: JunctionSolver.solve_junction(node, graph)
+src\core\persistence\junction_preset.gd:359: JunctionSolver.solve_junction(node, graph)
+src\core\traffic\junction_control_overlay.gd:313: JunctionSolver.solve_junction(node, _graph)
+src\core\traffic\junction_control_overlay.gd:1637: JunctionSolver.solve_junction(node, _graph)
+src\engine\debug\snap_placement_sandbox.gd:1651: JunctionSolver.solve_junction(node, _graph)
+src\engine\debug\snap_placement_sandbox.gd:1666: JunctionSolver.solve_junction(node, _graph)
+src\engine\debug\snap_placement_sandbox.gd:1942: JunctionSolver.solve_junction(node, _graph)
+src\engine\debug\snap_placement_sandbox.gd:2835: JunctionSolver.solve_junction(node, _graph)
+src\engine\debug\snap_placement_sandbox.gd:3720: JunctionSolver.solve_junction(node, _graph)
+src\tests\test_phase5c_reservations.gd:216: JunctionSolver.solve_junction(j_node, g)
+src\tests\test_phase6_signals.gd:95: JunctionSolver.solve_junction(center_node, g)
+src\tests\test_save_load_presets.gd:122: JunctionSolver.solve_junction(node, g)
+src\tests\test_save_load_presets.gd:143: JunctionSolver.solve_junction(node, g)
+src\tests\test_save_load_presets.gd:293: JunctionSolver.solve_junction(node_a, g)
+src\tests\test_save_load_presets.gd:315: JunctionSolver.solve_junction(node_a, g)
+src\tests\test_save_load_presets.gd:390: JunctionSolver.solve_junction(node_a, g)
+src\tests\test_save_load_presets.gd:446: JunctionSolver.solve_junction(node_a, g)
+
+--- src\core\junctions\junction_solver.gd around line 2483 ---
+2481: 	return out
+2482: 
+2483: static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
+2484: 	if node == null or graph == null:
+2485: 		return
+2486: 	var region_ids: Array[String] = expand_region([node.id], graph)
+2487: 	solve_region(region_ids, graph)
+2488: 
+2489: static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> void:
+2490: 	if graph == null or region_node_ids.is_empty():
+2491: 		return
+2492: 
+2493: 	var sorted_ids: Array[String] = []
+2494: 	var region_set: Dictionary = {}
+2495: 	for raw_id in region_node_ids:
+2496: 		var nid: String = str(raw_id)
+2497: 		if not nid.is_empty() and graph.nodes.has(nid) and not region_set.has(nid):
+2498: 			region_set[nid] = true
+2499: 			sorted_ids.append(nid)
+2500: 	if sorted_ids.is_empty():
+2501: 		return
+2502: 	sorted_ids.sort_custom(Callable(JunctionSolver, "_cmp_node_id_numeric"))
+2503: 
+2504: 	# --- Step 0: Non-destructive reset of region segments, ports, and derived node state ---
+2505: 	var segs_to_reset: Dictionary = {}
+2506: 	for nid in sorted_ids:
+2507: 		var node: JunctionNode = graph.nodes[nid]
+2508: 		for isid in node.compound_internal_segment_ids:
+
+--- src\engine\debug\snap_placement_sandbox.gd around line 1646 ---
+1636: 	)
+1637: 	if not is_editable:
+1638: 		_edit_junction_id = ""
+1639: 		_cancel_connector_drag()
+1640: 	_hover_lane_node.clear()
+1641: 	_hover_connector.clear()
+1642: 
+1643: func _on_conn_reset_pressed() -> void:
+1644: 	if _edit_junction_id.is_empty():
+1645: 		return
+1646: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+1647: 	if node == null or not node.has_manual_overrides:
+1648: 		return
+1649: 	_graph.push_undo_snapshot()
+1650: 	node.reset_to_default_connections()
+1651: 	JunctionSolver.solve_junction(node, _graph)
+1652: 	_hover_connector.clear()
+1653: 	_sync_connector_panel()
+1654: 	_notify_traffic_graph_changed()
+1655: 	print("[CONNECTOR] Reset ", node.id, " to default (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+1656: 	_rebuild_visuals()
+1657: 
+1658: func _on_conn_uturn_toggled(enabled: bool) -> void:
+
+--- src\engine\debug\snap_placement_sandbox.gd around line 1661 ---
+1651: 	JunctionSolver.solve_junction(node, _graph)
+1652: 	_hover_connector.clear()
+1653: 	_sync_connector_panel()
+1654: 	_notify_traffic_graph_changed()
+1655: 	print("[CONNECTOR] Reset ", node.id, " to default (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+1656: 	_rebuild_visuals()
+1657: 
+1658: func _on_conn_uturn_toggled(enabled: bool) -> void:
+1659: 	if _edit_junction_id.is_empty():
+1660: 		return
+1661: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+1662: 	if node == null or node.allow_u_turns == enabled:
+1663: 		return
+1664: 	_graph.push_undo_snapshot()
+1665: 	node.allow_u_turns = enabled
+1666: 	JunctionSolver.solve_junction(node, _graph)
+1667: 	_hover_connector.clear()
+1668: 	_cancel_connector_drag()
+1669: 	_sync_connector_panel()
+1670: 	_notify_traffic_graph_changed()
+1671: 	print("[CONNECTOR] ", node.id, " allow_u_turns => ", enabled,
+1672: 		" (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+1673: 	_rebuild_visuals()
+
+--- src\engine\debug\snap_placement_sandbox.gd around line 1937 ---
+1927: 			print("[CONNECTOR] Deselected junction")
+1928: 		else:
+1929: 			print("[CONNECTOR] Editing ", _edit_junction_id)
+1930: 
+1931: func _toggle_junction_connection(
+1932: 	node: JunctionNode,
+1933: 	from_port_id: String,
+1934: 	from_lane: int,
+1935: 	to_port_id: String,
+1936: 	to_lane: int
+1937: ) -> void:
+1938: 	if node == null:
+1939: 		return
+1940: 	_graph.push_undo_snapshot()
+1941: 	var now_active: bool = node.toggle_manual_lane_connection(from_port_id, from_lane, to_port_id, to_lane)
+1942: 	JunctionSolver.solve_junction(node, _graph)
+1943: 	_hover_connector.clear()
+1944: 	_sync_connector_panel()
+1945: 	_notify_traffic_graph_changed()
+1946: 	print("[CONNECTOR] ", node.id, " ", from_port_id, ":L", from_lane, " -> ", to_port_id, ":L", to_lane,
+1947: 		" => ", ("ACTIVE" if now_active else "INACTIVE"),
+1948: 		" (", node.active_lane_connections.size(), "/", node.all_lane_connections.size(), ")")
+1949: 
+
+--- src\engine\debug\snap_placement_sandbox.gd around line 2830 ---
+2820: 		return
+2821: 
+2822: 	var def_lookup: Dictionary = {}
+2823: 	for conn in node.all_lane_connections:
+2824: 		var ckey: String = LaneConnectorAlgo.make_connection_key(
+2825: 			str(conn["from_port_id"]),
+2826: 			int(conn["from_lane"]),
+2827: 			str(conn["to_port_id"]),
+2828: 			int(conn["to_lane"])
+2829: 		)
+2830: 		def_lookup[ckey] = bool(conn.get("is_default_active", false))
+2831: 
+2832: 	_graph.push_undo_snapshot()
+2833: 	for ckey in added_keys:
+2834: 		node.set_connection_override(ckey, true, bool(def_lookup.get(ckey, false)))
+2835: 	JunctionSolver.solve_junction(node, _graph)
+2836: 	_hover_connector.clear()
+2837: 	_sync_connector_panel()
+2838: 	_notify_traffic_graph_changed()
+2839: 	print("[CONNECTOR] Auto-filled ", added_keys.size(), " gap(s) on ", node.id,
+2840: 		" (remaining orphans=", node.orphan_entry_count + node.orphan_exit_count, ")")
+2841: 	_rebuild_visuals()
+2842: 
+
+--- src\engine\debug\snap_placement_sandbox.gd around line 3715 ---
+3705: 		return
+3706: 	var restored: JunctionNode = JunctionNode.from_dict(pre_dict)
+3707: 	var uturn_changed: bool = (node.allow_u_turns != restored.allow_u_turns)
+3708: 	node.manual_overrides = restored.manual_overrides.duplicate(true)
+3709: 	node.has_manual_overrides = restored.has_manual_overrides
+3710: 	node.port_signs = restored.port_signs.duplicate(true)
+3711: 	node.allow_enter_blocked = restored.allow_enter_blocked
+3712: 	node.allow_u_turns = restored.allow_u_turns
+3713: 	node.lights_enabled = restored.lights_enabled
+3714: 	node.signal_is_smart = restored.signal_is_smart
+3715: 	node.signal_cycle_offset = restored.signal_cycle_offset
+3716: 	node.has_custom_signal_plan = restored.has_custom_signal_plan
+3717: 	node.always_green_conns = restored.always_green_conns.duplicate()
+3718: 	node.signal_phases = restored.signal_phases.duplicate(true)
+3719: 	if solve_if_uturn_changed and uturn_changed:
+3720: 		JunctionSolver.solve_junction(node, _graph)
+3721: 
+3722: 
+3723: func _on_cp_save_pressed() -> void:
+3724: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+3725: 	if node == null:
+3726: 		return
+3727: 	if node.get_effective_port_ids().size() < 2:
+
+================ src\core\persistence\network_serializer.gd ================
+1: class_name NetworkSerializer
+2: extends RefCounted
+3: 
+4: const SCHEMA_VERSION: int = 1
+5: const DEFAULT_SAVES_DIR: String = "user://saves"
+6: 
+7: 
+8: static func ensure_dir(dir_path: String = DEFAULT_SAVES_DIR) -> bool:
+9: 	var err: Error = DirAccess.make_dir_recursive_absolute(dir_path)
+10: 	return err == OK or DirAccess.dir_exists_absolute(dir_path)
+11: 
+12: 
+13: static func sanitize_name(raw_name: String) -> String:
+14: 	var trimmed: String = raw_name.strip_edges()
+15: 	if trimmed.is_empty():
+16: 		return ""
+17: 	var out: String = ""
+18: 	for i in range(trimmed.length()):
+19: 		var ch: String = trimmed.substr(i, 1)
+20: 		var code: int = ch.unicode_at(0)
+21: 		var is_alpha: bool = (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+22: 		var is_digit: bool = (code >= 48 and code <= 57)
+23: 		if is_alpha or is_digit or ch == "_" or ch == "-":
+24: 			out += ch
+25: 		elif ch == " ":
+26: 			out += "_"
+27: 	while out.contains("__"):
+28: 		out = out.replace("__", "_")
+29: 	out = out.strip_edges()
+30: 	while out.begins_with("_"):
+31: 		out = out.substr(1)
+32: 	while out.ends_with("_"):
+33: 		out = out.substr(0, out.length() - 1)
+34: 	return out
+35: 
+36: 
+37: static func build_save_path(raw_name: String, dir_path: String = DEFAULT_SAVES_DIR) -> String:
+38: 	var safe: String = sanitize_name(raw_name)
+39: 	if safe.is_empty():
+40: 		return ""
+41: 	return "%s/%s.json" % [dir_path, safe]
+42: 
+43: 
+44: static func build_payload(
+45: 	graph: RoadGraph,
+46: 	save_name: String,
+47: 	sim_settings: Dictionary = {},
+48: 	camera_state: Dictionary = {},
+49: 	description: String = ""
+50: ) -> Dictionary:
+51: 	var now_utc: String = Time.get_datetime_string_from_system(true)
+52: 	var snap: Dictionary = graph.to_snapshot() if graph != null else {}
+53: 	return {
+54: 		"schema_version": SCHEMA_VERSION,
+55: 		"meta": {
+56: 			"name": save_name.strip_edges(),
+57: 			"description": description,
+58: 			"created_utc": now_utc,
+59: 			"modified_utc": now_utc
+60: 		},
+61: 		"graph": encode_graph_snapshot(snap),
+62: 		"sim": _encode_sim_settings(sim_settings),
+63: 		"camera": _encode_camera_state(camera_state)
+64: 	}
+65: 
+66: 
+67: static func save_to_file(
+68: 	graph: RoadGraph,
+69: 	save_name: String,
+70: 	sim_settings: Dictionary = {},
+71: 	camera_state: Dictionary = {},
+72: 	description: String = "",
+73: 	dir_path: String = DEFAULT_SAVES_DIR
+74: ) -> Dictionary:
+75: 	if graph == null:
+76: 		return {"ok": false, "error": "RoadGraph is null", "path": "", "payload": {}}
+77: 	var safe: String = sanitize_name(save_name)
+78: 	if safe.is_empty():
+79: 		return {"ok": false, "error": "Save name is empty or invalid", "path": "", "payload": {}}
+80: 	if not ensure_dir(dir_path):
+81: 		return {"ok": false, "error": "Could not create saves directory: %s" % dir_path, "path": "", "payload": {}}
+82: 
+83: 	var path: String = "%s/%s.json" % [dir_path, safe]
+84: 	var payload: Dictionary = build_payload(graph, save_name.strip_edges(), sim_settings, camera_state, description)
+85: 
+86: 	# Preserve original created_utc if overwriting an existing save
+87: 	if FileAccess.file_exists(path):
+88: 		var existing: Dictionary = load_from_path(path)
+89: 		if bool(existing.get("ok", false)):
+90: 			var old_payload: Dictionary = existing.get("payload", {})
+91: 			var old_meta: Dictionary = old_payload.get("meta", {})
+92: 			var old_created: String = str(old_meta.get("created_utc", ""))
+93: 			if not old_created.is_empty():
+94: 				var new_meta: Dictionary = payload.get("meta", {})
+95: 				new_meta["created_utc"] = old_created
+96: 
+97: 	var json_text: String = JSON.stringify(payload, "\t")
+98: 	var f: FileAccess = FileAccess.open(path, FileAccess.WRITE)
+99: 	if f == null:
+100: 		return {"ok": false, "error": "Failed to open file for writing: %s" % path, "path": path, "payload": {}}
+101: 	f.store_string(json_text)
+102: 	f.close()
+103: 
+104: 	print("[SAVE] Saved network '", safe, "' -> ", path)
+105: 	return {"ok": true, "error": "", "path": path, "name": safe, "payload": payload}
+106: 
+107: 
+108: static func load_from_file(save_name: String, dir_path: String = DEFAULT_SAVES_DIR) -> Dictionary:
+109: 	var path: String = build_save_path(save_name, dir_path)
+110: 	if path.is_empty():
+111: 		return {"ok": false, "error": "Save name is empty or invalid", "path": "", "payload": {}}
+112: 	return load_from_path(path)
+113: 
+114: 
+115: static func load_from_path(path: String) -> Dictionary:
+116: 	if not FileAccess.file_exists(path):
+117: 		return {"ok": false, "error": "Save file not found: %s" % path, "path": path, "payload": {}}
+118: 	var f: FileAccess = FileAccess.open(path, FileAccess.READ)
+119: 	if f == null:
+120: 		return {"ok": false, "error": "Failed to open save file: %s" % path, "path": path, "payload": {}}
+121: 	var raw_text: String = f.get_as_text()
+122: 	f.close()
+123: 
+124: 	var parsed: Variant = JSON.parse_string(raw_text)
+125: 	if typeof(parsed) != TYPE_DICTIONARY:
+126: 		return {"ok": false, "error": "Invalid JSON format in: %s" % path, "path": path, "payload": {}}
+127: 
+128: 	var data: Dictionary = parsed
+129: 	var version: int = int(data.get("schema_version", 1))
+130: 	if version > SCHEMA_VERSION:
+131: 		print("[LOAD] Warning: save file uses newer schema_version=", version, " (current=", SCHEMA_VERSION, "); loading best-effort")
+132: 
+133: 	var raw_graph: Dictionary = {}
+134: 	if data.has("graph") and typeof(data["graph"]) == TYPE_DICTIONARY:
+135: 		raw_graph = data["graph"]
+136: 	elif data.has("nodes") and data.has("segments"):
+137: 		# Allow loading a bare graph snapshot if needed
+138: 		raw_graph = data
+139: 
+140: 	var decoded_graph: Dictionary = decode_graph_snapshot(raw_graph)
+141: 	var meta: Dictionary = data.get("meta", {}) if typeof(data.get("meta", {})) == TYPE_DICTIONARY else {}
+142: 	var sim_raw: Dictionary = data.get("sim", {}) if typeof(data.get("sim", {})) == TYPE_DICTIONARY else {}
+143: 	var cam_raw: Dictionary = data.get("camera", {}) if typeof(data.get("camera", {})) == TYPE_DICTIONARY else {}
+144: 
+145: 	var payload: Dictionary = {
+146: 		"schema_version": version,
+147: 		"meta": {
+148: 			"name": str(meta.get("name", path.get_file().get_basename())),
+149: 			"description": str(meta.get("description", "")),
+150: 			"created_utc": str(meta.get("created_utc", "")),
+151: 			"modified_utc": str(meta.get("modified_utc", ""))
+152: 		},
+153: 		"graph": decoded_graph,
+154: 		"sim": _decode_sim_settings(sim_raw),
+155: 		"camera": _decode_camera_state(cam_raw)
+156: 	}
+157: 	return {"ok": true, "error": "", "path": path, "payload": payload}
+158: 
+159: 
+160: static func apply_payload_to_graph(graph: RoadGraph, payload: Dictionary) -> bool:
+161: 	if graph == null:
+162: 		return false
+163: 	var graph_snap: Dictionary = payload.get("graph", {}) if typeof(payload.get("graph", {})) == TYPE_DICTIONARY else {}
+164: 	if graph_snap.is_empty():
+165: 		return false
+166: 	graph.clear_history()
+167: 	graph.from_snapshot(graph_snap, false)
+168: 	return true
+169: 
+170: 
+171: static func list_saves(dir_path: String = DEFAULT_SAVES_DIR) -> Array[Dictionary]:
+172: 	var out: Array[Dictionary] = []
+173: 	if not DirAccess.dir_exists_absolute(dir_path):
+174: 		return out
+175: 	var dir: DirAccess = DirAccess.open(dir_path)
+176: 	if dir == null:
+177: 		return out
+178: 
+179: 	dir.list_dir_begin()
+180: 	var fname: String = dir.get_next()
+181: 	while not fname.is_empty():
+182: 		if not dir.current_is_dir() and fname.to_lower().ends_with(".json"):
+183: 			var full_path: String = "%s/%s" % [dir_path, fname]
+184: 			var base_name: String = fname.get_basename()
+185: 			var display_name: String = base_name
+186: 			var modified_utc: String = ""
+187: 			var f: FileAccess = FileAccess.open(full_path, FileAccess.READ)
+188: 			if f != null:
+189: 				var parsed: Variant = JSON.parse_string(f.get_as_text())
+190: 				f.close()
+191: 				if typeof(parsed) == TYPE_DICTIONARY:
+192: 					var d: Dictionary = parsed
+193: 					var meta: Dictionary = d.get("meta", {}) if typeof(d.get("meta", {})) == TYPE_DICTIONARY else {}
+194: 					var nm: String = str(meta.get("name", "")).strip_edges()
+195: 					if not nm.is_empty():
+196: 						display_name = nm
+197: 					modified_utc = str(meta.get("modified_utc", ""))
+198: 			out.append({
+199: 				"file_id": base_name,
+200: 				"name": display_name,
+201: 				"path": full_path,
+202: 				"modified_utc": modified_utc
+203: 			})
+204: 		fname = dir.get_next()
+205: 	dir.list_dir_end()
+206: 
+207: 	out.sort_custom(Callable(NetworkSerializer, "_cmp_save_entry"))
+208: 	return out
+209: 
+210: 
+211: static func delete_save(save_name: String, dir_path: String = DEFAULT_SAVES_DIR) -> Dictionary:
+212: 	var path: String = build_save_path(save_name, dir_path)
+213: 	if path.is_empty() or not FileAccess.file_exists(path):
+214: 		return {"ok": false, "error": "Save file not found", "path": path}
+215: 	var err: Error = DirAccess.remove_absolute(path)
+216: 	if err != OK:
+217: 		return {"ok": false, "error": "Failed to delete file: %s" % path, "path": path}
+218: 	print("[SAVE] Deleted save: ", path)
+219: 	return {"ok": true, "error": "", "path": path}
+220: 
+221: 
+222: static func encode_graph_snapshot(snap: Dictionary) -> Dictionary:
+223: 	var enc_nodes: Array[Dictionary] = []
+224: 	var raw_nodes: Array = snap.get("nodes", [])
+225: 	for n_item in raw_nodes:
+226: 		var nd: Dictionary = (n_item as Dictionary).duplicate(true)
+227: 		nd["anchor_pos"] = _v3_to_arr(nd.get("anchor_pos", Vector3.ZERO))
+228: 		enc_nodes.append(nd)
+229: 
+230: 	var enc_ports: Array[Dictionary] = []
+231: 	var raw_ports: Array = snap.get("ports", [])
+232: 	for p_item in raw_ports:
+233: 		var pd: Dictionary = (p_item as Dictionary).duplicate(true)
+234: 		pd["local_offset_xz"] = _v2_to_arr(pd.get("local_offset_xz", Vector2.ZERO))
+235: 		pd["world_pos"] = _v3_to_arr(pd.get("world_pos", Vector3.ZERO))
+236: 		enc_ports.append(pd)
+237: 
+238: 	var enc_segs: Array[Dictionary] = []
+239: 	var raw_segs: Array = snap.get("segments", [])
+240: 	for s_item in raw_segs:
+241: 		var sd: Dictionary = (s_item as Dictionary).duplicate(true)
+242: 		sd["p0"] = _v3_to_arr(sd.get("p0", Vector3.ZERO))
+243: 		sd["p1"] = _v3_to_arr(sd.get("p1", Vector3.ZERO))
+244: 		sd["p2"] = _v3_to_arr(sd.get("p2", Vector3.ZERO))
+245: 		sd["p3"] = _v3_to_arr(sd.get("p3", Vector3.ZERO))
+246: 		enc_segs.append(sd)
+247: 
+248: 	return {
+249: 		"nodes": enc_nodes,
+250: 		"ports": enc_ports,
+251: 		"segments": enc_segs,
+252: 		"next_node_num": int(snap.get("next_node_num", enc_nodes.size() + 1)),
+253: 		"next_port_num": int(snap.get("next_port_num", enc_ports.size() + 1)),
+254: 		"next_seg_num": int(snap.get("next_seg_num", enc_segs.size() + 1))
+255: 	}
+256: 
+257: 
+258: static func decode_graph_snapshot(raw_snap: Dictionary) -> Dictionary:
+259: 	var max_node_num: int = 0
+260: 	var dec_nodes: Array[Dictionary] = []
+261: 	var raw_nodes: Array = raw_snap.get("nodes", [])
+262: 	for n_item in raw_nodes:
+263: 		if typeof(n_item) != TYPE_DICTIONARY:
+264: 			continue
+265: 		var nd: Dictionary = (n_item as Dictionary).duplicate(true)
+266: 		nd["anchor_pos"] = _arr_to_v3(nd.get("anchor_pos", Vector3.ZERO))
+267: 		var nid: String = str(nd.get("id", ""))
+268: 		max_node_num = maxi(max_node_num, _extract_trailing_int(nid))
+269: 		dec_nodes.append(nd)
+270: 
+271: 	var max_port_num: int = 0
+272: 	var dec_ports: Array[Dictionary] = []
+273: 	var raw_ports: Array = raw_snap.get("ports", [])
+274: 	for p_item in raw_ports:
+275: 		if typeof(p_item) != TYPE_DICTIONARY:
+276: 			continue
+277: 		var pd: Dictionary = (p_item as Dictionary).duplicate(true)
+278: 		pd["local_offset_xz"] = _arr_to_v2(pd.get("local_offset_xz", Vector2.ZERO))
+279: 		pd["world_pos"] = _arr_to_v3(pd.get("world_pos", Vector3.ZERO))
+280: 		var pid: String = str(pd.get("id", ""))
+281: 		max_port_num = maxi(max_port_num, _extract_trailing_int(pid))
+282: 		dec_ports.append(pd)
+283: 
+284: 	var max_seg_num: int = 0
+285: 	var dec_segs: Array[Dictionary] = []
+286: 	var raw_segs: Array = raw_snap.get("segments", [])
+287: 	for s_item in raw_segs:
+288: 		if typeof(s_item) != TYPE_DICTIONARY:
+289: 			continue
+290: 		var sd: Dictionary = (s_item as Dictionary).duplicate(true)
+291: 		sd["p0"] = _arr_to_v3(sd.get("p0", Vector3.ZERO))
+292: 		sd["p1"] = _arr_to_v3(sd.get("p1", Vector3.ZERO))
+293: 		sd["p2"] = _arr_to_v3(sd.get("p2", Vector3.ZERO))
+294: 		sd["p3"] = _arr_to_v3(sd.get("p3", Vector3.ZERO))
+295: 		var sid: String = str(sd.get("id", ""))
+296: 		max_seg_num = maxi(max_seg_num, _extract_trailing_int(sid))
+297: 		dec_segs.append(sd)
+298: 
+299: 	var stored_n: int = int(raw_snap.get("next_node_num", dec_nodes.size() + 1))
+300: 	var stored_p: int = int(raw_snap.get("next_port_num", dec_ports.size() + 1))
+301: 	var stored_s: int = int(raw_snap.get("next_seg_num", dec_segs.size() + 1))
+302: 
+303: 	return {
+304: 		"nodes": dec_nodes,
+305: 		"ports": dec_ports,
+306: 		"segments": dec_segs,
+307: 		"next_node_num": maxi(stored_n, maxi(max_node_num + 1, dec_nodes.size() + 1)),
+308: 		"next_port_num": maxi(stored_p, maxi(max_port_num + 1, dec_ports.size() + 1)),
+309: 		"next_seg_num": maxi(stored_s, maxi(max_seg_num + 1, dec_segs.size() + 1))
+310: 	}
+311: 
+312: 
+313: static func _encode_sim_settings(sim: Dictionary) -> Dictionary:
+314: 	if sim.is_empty():
+315: 		return {}
+316: 	return {
+317: 		"spawn_rate_per_sec": float(sim.get("spawn_rate_per_sec", 2.0)),
+318: 		"max_total_spawns": int(sim.get("max_total_spawns", 0)),
+319: 		"speed_multiplier": float(sim.get("speed_multiplier", 1.0))
+320: 	}
+321: 
+322: 
+323: static func _decode_sim_settings(raw: Dictionary) -> Dictionary:
+324: 	if raw.is_empty():
+325: 		return {}
+326: 	return {
+327: 		"spawn_rate_per_sec": maxf(0.0, float(raw.get("spawn_rate_per_sec", 2.0))),
+328: 		"max_total_spawns": maxi(0, int(raw.get("max_total_spawns", 0))),
+329: 		"speed_multiplier": clampf(float(raw.get("speed_multiplier", 1.0)), 0.1, 20.0)
+330: 	}
+331: 
+332: 
+333: static func _encode_camera_state(cam: Dictionary) -> Dictionary:
+334: 	if cam.is_empty():
+335: 		return {}
+336: 	return {
+337: 		"pivot": _v3_to_arr(cam.get("pivot", Vector3.ZERO)),
+338: 		"yaw": float(cam.get("yaw", 0.6)),
+339: 		"pitch": float(cam.get("pitch", -0.9)),
+340: 		"distance": float(cam.get("distance", 120.0))
+341: 	}
+342: 
+343: 
+344: static func _decode_camera_state(raw: Dictionary) -> Dictionary:
+345: 	if raw.is_empty():
+346: 		return {}
+347: 	return {
+348: 		"pivot": _arr_to_v3(raw.get("pivot", Vector3.ZERO)),
+349: 		"yaw": float(raw.get("yaw", 0.6)),
+350: 		"pitch": float(raw.get("pitch", -0.9)),
+351: 		"distance": maxf(1.0, float(raw.get("distance", 120.0)))
+352: 	}
+353: 
+354: 
+355: static func _v3_to_arr(v: Variant) -> Array[float]:
+356: 	if v is Vector3:
+357: 		var v3: Vector3 = v
+358: 		return [v3.x, v3.y, v3.z]
+359: 	if v is Array:
+360: 		var a: Array = v
+361: 		if a.size() >= 3:
+362: 			return [float(a[0]), float(a[1]), float(a[2])]
+363: 	return [0.0, 0.0, 0.0]
+364: 
+365: 
+366: static func _arr_to_v3(v: Variant) -> Vector3:
+367: 	if v is Vector3:
+368: 		return v
+369: 	if v is Array:
+370: 		var a: Array = v
+371: 		if a.size() >= 3:
+372: 			return Vector3(float(a[0]), float(a[1]), float(a[2]))
+373: 	return Vector3.ZERO
+374: 
+375: 
+376: static func _v2_to_arr(v: Variant) -> Array[float]:
+377: 	if v is Vector2:
+378: 		var v2: Vector2 = v
+379: 		return [v2.x, v2.y]
+380: 	if v is Array:
+381: 		var a: Array = v
+382: 		if a.size() >= 2:
+383: 			return [float(a[0]), float(a[1])]
+384: 	return [0.0, 0.0]
+385: 
+386: 
+387: static func _arr_to_v2(v: Variant) -> Vector2:
+388: 	if v is Vector2:
+389: 		return v
+390: 	if v is Array:
+391: 		var a: Array = v
+392: 		if a.size() >= 2:
+393: 			return Vector2(float(a[0]), float(a[1]))
+394: 	return Vector2.ZERO
+395: 
+396: 
+397: static func _extract_trailing_int(id_str: String) -> int:
+398: 	if id_str.is_empty():
+399: 		return 0
+400: 	var digits: String = ""
+401: 	var i: int = id_str.length() - 1
+402: 	while i >= 0:
+403: 		var ch: String = id_str.substr(i, 1)
+404: 		var code: int = ch.unicode_at(0)
+405: 		if code >= 48 and code <= 57:
+406: 			digits = ch + digits
+407: 			i -= 1
+408: 		else:
+409: 			break
+410: 	return int(digits) if not digits.is_empty() else 0
+411: 
+412: 
+413: static func _cmp_save_entry(a: Dictionary, b: Dictionary) -> bool:
+414: 	return str(a.get("name", "")).to_lower() < str(b.get("name", "")).to_lower()
+
+================ lane_connector_algo.gd (func list + default assignment) ================
+8: static func make_connection_key(
+16: static func make_stream_key(from_port_id: String, to_port_id: String) -> String:
+19: static func get_sorted_port_lanes(
+47: static func _cmp_lat_key(a: Dictionary, b: Dictionary) -> bool:
+51: static func _step_lane_index(commit_idx: int, num_lanes: int, num_commits: int) -> int:
+66: static func compute_default_connections(
+432: static func _is_better_first_point(
+457: static func _is_better_second_point(
+484: static func compute_auto_fill_gap_keys(node: JunctionNode, graph: RoadGraph) -> Array[String]:
+588: static func _pick_best_gap_candidate(
+
+--- src\core\routing\lane_connector_algo.gd around line 66 ---
+64: #   "matrix": Array[PackedInt32Array]
+65: # }
+66: static func compute_default_connections(
+67: 	leg_entries: Array[Dictionary],
+68: 	mouth_data: Array[Dictionary],
+69: 	sharp_arm_angle_deg: float = DEFAULT_SHARP_ARM_ANGLE_DEG
+70: ) -> Dictionary:
+71: 	var active_keys: Dictionary = {}
+72: 	var sharp_blocked_streams: Dictionary = {}
+73: 	var n_legs: int = leg_entries.size()
+74: 	if n_legs < 2 or mouth_data.size() != n_legs:
+75: 		return {
+76: 			"active_keys": active_keys,
+77: 			"sharp_blocked_streams": sharp_blocked_streams,
+78: 			"matrix": []
+79: 		}
+80: 
+81: 	# Collect Entries (E) and Exits (X) in CW leg order.
+82: 	# Entry lanes are sorted left-to-right (anticlockwise around junction = PDF lanes 1..L).
+83: 	# Exit lanes are sorted left-to-right (clockwise around junction = PDF lanes 1..L).
+84: 	var entries: Array[Dictionary] = []
+85: 	var exits: Array[Dictionary] = []
+86: 	var leg_to_e_idx: Dictionary = {}
+87: 	var leg_to_x_idx: Dictionary = {}
+88: 
+89: 	for leg_i in range(n_legs):
+90: 		var port: ConnectionPort = leg_entries[leg_i]["port"]
+91: 		var mouth: Dictionary = mouth_data[leg_i]
+92: 		var out_cut: Vector2 = mouth["out_cut"]
+93: 		var out_port_raw: Vector2 = leg_entries[leg_i].get("out_dir", port.out_dir)
+94: 		var out_port: Vector2 = out_port_raw.normalized() if out_port_raw.length_squared() > 0.000001 else out_cut
+95: 
+96: 		var in_lanes: Array[Dictionary] = get_sorted_port_lanes(port, mouth, true)
+97: 		if not in_lanes.is_empty():
+98: 			var e_idx: int = entries.size()
+99: 			leg_to_e_idx[leg_i] = e_idx
+100: 			entries.append({
+101: 				"e_idx": e_idx,
+102: 				"leg_idx": leg_i,
+103: 				"port_id": port.id,
+104: 				"out_cut": out_cut,
+105: 				"out_port": out_port,
+106: 				"lanes": in_lanes,
+107: 				"num_lanes": in_lanes.size(),
+108: 				"commits": 0
+109: 			})
+110: 
+111: 		var out_lanes: Array[Dictionary] = get_sorted_port_lanes(port, mouth, false)
+112: 		if not out_lanes.is_empty():
+113: 			var x_idx: int = exits.size()
+114: 			leg_to_x_idx[leg_i] = x_idx
+115: 			exits.append({
+116: 				"x_idx": x_idx,
+117: 				"leg_idx": leg_i,
+118: 				"port_id": port.id,
+119: 				"out_cut": out_cut,
+120: 				"out_port": out_port,
+121: 				"lanes": out_lanes,
+122: 				"num_lanes": out_lanes.size(),
+123: 				"commits": 0
+124: 			})
+125: 
+126: 	var n_e: int = entries.size()
+127: 	var n_x: int = exits.size()
+128: 	if n_e == 0 or n_x == 0:
+129: 		return {
+130: 			"active_keys": active_keys,
+131: 			"sharp_blocked_streams": sharp_blocked_streams,
+132: 			"matrix": []
+133: 		}
+134: 
+135: 	# --- Stage 1: Initialize Promise Matrix (-1 same-leg U-turn, -2 sharp arm angle) ---
+136: 	var matrix: Array[PackedInt32Array] = []
+137: 	matrix.resize(n_e)
+138: 	for e_i in range(n_e):
+139: 		var row := PackedInt32Array()
+140: 		row.resize(n_x)
+141: 		row.fill(0)
+142: 		matrix[e_i] = row
+143: 
+144: 	for e_i in range(n_e):
+145: 		var e_rec: Dictionary = entries[e_i]
+146: 		var e_leg: int = int(e_rec["leg_idx"])
+147: 		var out_e_cut: Vector2 = e_rec["out_cut"]
+148: 		var out_e_port: Vector2 = e_rec["out_port"]
+149: 		var e_pid: String = str(e_rec["port_id"])
+150: 
+151: 		for x_i in range(n_x):
+152: 			var x_rec: Dictionary = exits[x_i]
+153: 			var x_leg: int = int(x_rec["leg_idx"])
+154: 			if e_leg == x_leg:
+155: 				matrix[e_i][x_i] = -1
+156: 				continue
+
+================ route_graph.gd (lane-change config & edges) ================
+32: var lane_change_link_count: int = 0
+51: lane_change_link_count = 0
+110: if seg.allow_lane_changes:
+111: _build_segment_lane_change_links(seg_ids, config)
+146: func can_reach_node(track_id: int, target_node_id: String, allow_lane_changes: bool = true) -> bool:
+151: var cache: Dictionary = _reachability_with_lc if allow_lane_changes else _reachability_no_lc
+160: func get_valid_od_pairs(allow_lane_changes: bool = true) -> Array[Dictionary]:
+169: if can_reach_node(tid, dst_id, allow_lane_changes):
+183: allow_lane_changes: bool = true
+212: if can_reach_node(cand_exit_id, target_node_id, allow_lane_changes):
+223: lane_change_link_count,
+232: func _build_segment_lane_change_links(seg_ids: Array[int], config: TrafficConfig) -> void:
+237: if tr_a.length < config.min_segment_len_for_lane_change:
+241: if tr_b.length < config.min_segment_len_for_lane_change:
+247: tr_a.lane_change_neighbor_ids.append(tr_b.id)
+248: tr_b.lane_change_neighbor_ids.append(tr_a.id)
+249: lane_change_link_count += 2
+369: func _run_reverse_bfs(target_node_id: String, include_lane_changes: bool) -> PackedByteArray:
+391: if include_lane_changes:
+392: for nb_id in cur_tr.lane_change_neighbor_ids:

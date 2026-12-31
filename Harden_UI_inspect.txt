@@ -1,0 +1,158 @@
+
+
+--- src\engine\debug\snap_placement_sandbox.gd around line 1630 ---
+1615: 	
+1616: 	
+1617: # --- Phase 4B: Live Lane-Connector Editor ---
+1618: 
+1619: static func _eval_cubic_2d(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+1620: 	var u: float = 1.0 - t
+1621: 	return (u * u * u) * p0 + (3.0 * u * u * t) * p1 + (3.0 * u * t * t) * p2 + (t * t * t) * p3
+1622: 
+1623: func _cancel_connector_drag() -> void:
+1624: 	_dragging_connector = false
+1625: 	_drag_src_node.clear()
+1626: 	_drag_snap_dst_node.clear()
+1627: 
+1628: func _validate_edit_junction() -> void:
+1629: 	if _edit_junction_id.is_empty():
+1630: 		return
+1631: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+1632: 	var is_editable: bool = node != null and (
+1633: 		node.kind == JunctionNode.NodeKind.JUNCTION
+1634: 		or node.kind == JunctionNode.NodeKind.TRANSITION
+1635: 		or (node.kind == JunctionNode.NodeKind.ENDPOINT and not node.all_lane_connections.is_empty())
+1636: 	)
+1637: 	if not is_editable:
+1638: 		_edit_junction_id = ""
+1639: 		_cancel_connector_drag()
+1640: 	_hover_lane_node.clear()
+1641: 	_hover_connector.clear()
+1642: 
+1643: func _on_conn_reset_pressed() -> void:
+1644: 	if _edit_junction_id.is_empty():
+1645: 		return
+
+--- src\core\traffic\junction_control_overlay.gd around line 1167 ---
+1155: # Picking & Geometry Helpers
+1156: # =============================================================================
+1157: 
+1158: func _get_edit_node() -> JunctionNode:
+1159: 	if _graph == null or _edit_junction_id.is_empty():
+1160: 		return null
+1161: 	return _graph.nodes.get(_edit_junction_id)
+1162: 
+1163: func _validate_selection() -> void:
+1164: 	if _edit_junction_id.is_empty() or _graph == null:
+1165: 		return
+1166: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+1167: 	if (
+1168: 		node == null
+1169: 		or node.is_swallowed_by_junction
+1170: 		or node.is_compound_secondary()
+1171: 		or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION)
+1172: 	):
+1173: 		_edit_junction_id = ""
+1174: 		_hover_port_id = ""
+1175: 		_hover_conn_key = ""
+1176: 
+1177: func _port_has_incoming_lanes(port_id: String) -> bool:
+1178: 	var port: ConnectionPort = _graph.ports.get(port_id)
+1179: 	if port == null:
+1180: 		return false
+1181: 	for a_item in port.lane_anchors:
+1182: 		if bool((a_item as Dictionary).get("is_incoming", false)):
+1183: 			return true
+1184: 	return false
+1185: 
+1186: func _compute_port_sign_anchor(port_id: String) -> Dictionary:
+1187: 	var port: ConnectionPort = _graph.ports.get(port_id)
+
+--- src\core\traffic\junction_control_overlay.gd around line 1158 ---
+1156: # =============================================================================
+1157: 
+1158: func _get_edit_node() -> JunctionNode:
+1159: 	if _graph == null or _edit_junction_id.is_empty():
+1160: 		return null
+1161: 	return _graph.nodes.get(_edit_junction_id)
+1162: 
+1163: func _validate_selection() -> void:
+1164: 	if _edit_junction_id.is_empty() or _graph == null:
+1165: 		return
+1166: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+1167: 	if (
+1168: 		node == null
+1169: 		or node.is_swallowed_by_junction
+1170: 		or node.is_compound_secondary()
+1171: 		or (node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION)
+1172: 	):
+1173: 		_edit_junction_id = ""
+1174: 		_hover_port_id = ""
+1175: 		_hover_conn_key = ""
+1176: 
+
+--- src\core\junctions\junction_node.gd around line 514 ---
+512: 	return n
+513: 
+514: func to_dict() -> Dictionary:
+515: 	var pids: Array[String] = []
+516: 	for pid in port_ids:
+517: 		pids.append(pid)
+518: 	var overrides_copy: Dictionary = {}
+519: 	for k_item in manual_overrides.keys():
+520: 		overrides_copy[str(k_item)] = bool(manual_overrides[k_item])
+521: 
+522: 	var signs_copy: Dictionary = {}
+523: 	for s_item in port_signs.keys():
+524: 		var st: int = int(port_signs[s_item])
+525: 		if st != SignType.NONE:
+526: 			signs_copy[str(s_item)] = st
+527: 
+528: 	var ag_copy: Array[String] = []
+529: 	for ckey in always_green_conns:
+530: 		ag_copy.append(ckey)
+531: 
+532: 	var phases_copy: Array[Dictionary] = []
+533: 	for phase in signal_phases:
+534: 		var conns_copy: Array[String] = []
+535: 		var raw_conns: Array = phase.get("active_conns", [])
+536: 		for c_item in raw_conns:
+537: 			conns_copy.append(str(c_item))
+538: 		phases_copy.append({
+539: 			"name": str(phase.get("name", "Phase")),
+540: 			"active_conns": conns_copy,
+541: 			"start_buffer": maxf(0.0, float(phase.get("start_buffer", DEFAULT_PHASE_START_BUFFER))),
+542: 			"phase_duration": maxf(0.1, float(phase.get("phase_duration", DEFAULT_PHASE_DURATION)))
+543: 		})
+544: 
+545: 	return {
+546: 		"id": id,
+547: 		"anchor_pos": anchor_pos,
+548: 		"port_ids": pids,
+549: 		"has_manual_overrides": has_manual_overrides,
+550: 		"manual_overrides": overrides_copy,
+551: 		"port_signs": signs_copy,
+552: 		"allow_enter_blocked": allow_enter_blocked,
+553: 		"allow_u_turns": allow_u_turns,
+554: 		"lights_enabled": lights_enabled,
+555: 		"signal_is_smart": signal_is_smart,
+556: 		"signal_cycle_offset": signal_cycle_offset,
+557: 		"has_custom_signal_plan": has_custom_signal_plan,
+558: 		"always_green_conns": ag_copy,
+559: 		"signal_phases": phases_copy
+560: 	}
+561: 
+562: func reset_signals_to_default_preset() -> void:
+563: 	always_green_conns.clear()
+564: 	signal_phases.clear()
+565: 	has_custom_signal_plan = false
+566: 	if not lights_enabled:
+567: 		return
+568: 	var in_ports: Dictionary = {}
+569: 	var out_ports: Dictionary = {}
+570: 	for conn in active_lane_connections:
+571: 		in_ports[str(conn["from_port_id"])] = true
+572: 		out_ports[str(conn["to_port_id"])] = true
+573: 	var preset: int = SignalPreset.CYCLE_ENTRIES if in_ports.size() <= out_ports.size() else SignalPreset.CYCLE_EXITS
+574: 	apply_signal_preset(preset)
+575: 	has_custom_signal_plan = false

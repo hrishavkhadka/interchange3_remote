@@ -5,6 +5,10 @@
 - **Primary Branch:** `main`
 - **Shell:** Windows PowerShell
 - **Engine:** Godot 4.8-stable (GDScript)
+- **PowerShell `godot` Alias (Required Once Per Session):**
+  ```powershell
+  Set-Alias godot 'D:\Godot_v4.8-stable_win64.exe\Godot_v4.8-stable_win64_console.exe'
+  ```
 
 ## Established Collaboration Rules
 1. **PowerShell Only:** All shell commands must work natively in Windows PowerShell (`Set-Location`, `New-Item -ItemType Directory -Force`, etc.).

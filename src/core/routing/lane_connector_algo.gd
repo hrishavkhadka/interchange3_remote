@@ -494,7 +494,7 @@ static func compute_auto_fill_gap_keys(node: JunctionNode, graph: RoadGraph) -> 
 	var port_out_counts: Dictionary = {}
 	var anchor_dirs: Dictionary = {}  # "pid|lane" -> Vector2
 
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var port: ConnectionPort = graph.ports.get(pid)
 		if port == null:
 			continue

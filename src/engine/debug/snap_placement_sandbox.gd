@@ -1629,10 +1629,19 @@ func _validate_edit_junction() -> void:
 	if _edit_junction_id.is_empty():
 		return
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
-	var is_editable: bool = node != null and (
-		node.kind == JunctionNode.NodeKind.JUNCTION
-		or node.kind == JunctionNode.NodeKind.TRANSITION
-		or (node.kind == JunctionNode.NodeKind.ENDPOINT and not node.all_lane_connections.is_empty())
+	if node != null and node.is_compound_secondary() and not node.compound_host_id.is_empty():
+		_edit_junction_id = node.compound_host_id
+		node = _graph.nodes.get(_edit_junction_id)
+		_cancel_connector_drag()
+	var is_editable: bool = (
+		node != null
+		and not node.is_swallowed_by_junction
+		and not node.is_compound_secondary()
+		and (
+			node.kind == JunctionNode.NodeKind.JUNCTION
+			or node.kind == JunctionNode.NodeKind.TRANSITION
+			or (node.kind == JunctionNode.NodeKind.ENDPOINT and not node.all_lane_connections.is_empty())
+		)
 	)
 	if not is_editable:
 		_edit_junction_id = ""

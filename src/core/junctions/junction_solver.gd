@@ -2330,45 +2330,46 @@ static func _solve_node_geometry_and_controls(
 
 	node.effective_port_ids = eff_pids
 
-	# Step 4A: Generate cross-port lane connections + opt-in same-port U-turns
-	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)
-
+	# Full lane connections + Clipper lane-envelope patch run on real graphs only;
+	# live drag previews jump straight to the fast curb-fillet polygon (Step 4C).
 	if not graph.is_preview_graph:
+		# Step 4A: Generate cross-port lane connections + opt-in same-port U-turns
+		node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)
 		_resolve_lane_connection_states(node, leg_entries, mouth_data)
 
-	for i in range(n_legs):
-		var j: int = (i + 1) % n_legs
-		var ma: Dictionary = mouth_data[i]
-		var mb: Dictionary = mouth_data[j]
-		node.corner_records.append({
-			"leg_a": i,
-			"leg_b": j,
-			"corner_type": "LANE_ENVELOPE",
-			"has_apex": false,
-			"apex": Vector2.ZERO,
-			"r0_a": ma["r_cut"],
-			"l0_b": mb["l_cut"],
-			"l_cut_a": ma["l_cut"],
-			"r_cut_a": ma["r_cut"],
-			"l_cut_b": mb["l_cut"]
-		})
+		for i in range(n_legs):
+			var j: int = (i + 1) % n_legs
+			var ma: Dictionary = mouth_data[i]
+			var mb: Dictionary = mouth_data[j]
+			node.corner_records.append({
+				"leg_a": i,
+				"leg_b": j,
+				"corner_type": "LANE_ENVELOPE",
+				"has_apex": false,
+				"apex": Vector2.ZERO,
+				"r0_a": ma["r_cut"],
+				"l0_b": mb["l_cut"],
+				"l_cut_a": ma["l_cut"],
+				"r_cut_a": ma["r_cut"],
+				"l_cut_b": mb["l_cut"]
+			})
 
-	# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
-	if not node.all_lane_connections.is_empty():
-		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
-			node.all_lane_connections, leg_entries, mouth_data, graph.is_preview_graph
-		)
-		var valid_env: Array[PackedVector2Array] = []
-		for ep in env_polys:
-			if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
-				valid_env.append(ep)
-		if not valid_env.is_empty():
-			node.boundary_polys = valid_env
-			node.boundary_poly = valid_env[0]
-			node.is_degenerate = false
-			return
+		# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
+		if not node.all_lane_connections.is_empty():
+			var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
+				node.all_lane_connections, leg_entries, mouth_data, false
+			)
+			var valid_env: Array[PackedVector2Array] = []
+			for ep in env_polys:
+				if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
+					valid_env.append(ep)
+			if not valid_env.is_empty():
+				node.boundary_polys = valid_env
+				node.boundary_poly = valid_env[0]
+				node.is_degenerate = false
+				return
 
-	# Step 4C: Curb-based fallback
+	# Step 4C: Fast curb-based polygon (used for live drag previews and fallback)
 	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
 	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
 
@@ -2385,7 +2386,8 @@ static func _solve_node_geometry_and_controls(
 		node.boundary_poly = clean_poly
 		if not clean_poly.is_empty():
 			node.boundary_polys = [clean_poly]
-		print("[WARN] Junction ", node.id, " has <3 boundary vertices")
+		if not graph.is_preview_graph:
+			print("[WARN] Junction ", node.id, " has <3 boundary vertices")
 		return
 
 	var has_cross: bool = Geom2D.has_self_intersection(clean_poly)
@@ -2395,7 +2397,8 @@ static func _solve_node_geometry_and_controls(
 		var hull: PackedVector2Array = Geometry2D.convex_hull(clean_poly)
 		node.boundary_poly = hull
 		node.boundary_polys = [hull]
-		print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
+		if not graph.is_preview_graph:
+			print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
 	else:
 		node.is_degenerate = false
 		node.boundary_poly = clean_poly

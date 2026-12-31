@@ -1164,6 +1164,11 @@ func _validate_selection() -> void:
 	if _edit_junction_id.is_empty() or _graph == null:
 		return
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id)
+	if node != null and node.is_compound_secondary() and not node.compound_host_id.is_empty():
+		_edit_junction_id = node.compound_host_id
+		node = _graph.nodes.get(_edit_junction_id)
+		_hover_port_id = ""
+		_hover_conn_key = ""
 	if (
 		node == null
 		or node.is_swallowed_by_junction

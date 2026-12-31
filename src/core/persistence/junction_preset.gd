@@ -23,7 +23,7 @@ static func describe_junction_layout(node: JunctionNode, graph: RoadGraph) -> Ar
 		return out
 
 	var entries: Array[Dictionary] = []
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var port: ConnectionPort = graph.ports.get(pid)
 		if port == null:
 			continue
