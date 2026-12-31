@@ -404,7 +404,7 @@ func _pick_valid_exit_lane_node(
 		return {}
 	var best: Dictionary = {}
 	var best_d: float = hit_radius
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var port: ConnectionPort = _graph.ports.get(pid)
 		if port == null:
 			continue
@@ -1539,12 +1539,12 @@ func _rebuild_visuals() -> void:
 		if has_live_preview:
 			for pnid in _preview_affected_nodes:
 				var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
-				if pnode != null and pnode.boundary_poly.size() >= 3:
-					var pp: PackedVector2Array = pnode.boundary_poly
+				if pnode != null and not pnode.is_compound_secondary() and pnode.boundary_poly.size() >= 3:
 					var poutline: Color = Color(1.0, 0.2, 0.2, 1.0) if pnode.is_degenerate else Color(0.3, 1.0, 0.78, 1.0)
-					for pi in range(pp.size()):
-						_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
-
+					for pp in _get_node_polys(pnode):
+						for pi in range(pp.size()):
+							_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
+							
 			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
 			if pseg != null and pseg.road_type != null and not pseg.is_swallowed_by_junction and pseg.t_cut_end > pseg.t_cut_start + 0.001:
 				var phw: float = pseg.road_type.total_width * 0.5
@@ -1692,7 +1692,7 @@ func _pick_junction_lane_node(
 		return {}
 	var best: Dictionary = {}
 	var best_d: float = hit_radius
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		if not exclude_port_id.is_empty() and pid == exclude_port_id:
 			continue
 		var port: ConnectionPort = _graph.ports.get(pid)
@@ -2245,7 +2245,7 @@ func _append_connector_editor_tris(
 	var drag_s_pid: String = str(_drag_src_node.get("port_id", ""))
 	var drag_s_idx: int = int(_drag_src_node.get("lane_index", -1))
 
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var port: ConnectionPort = _graph.ports.get(pid)
 		if port == null:
 			continue
@@ -2787,15 +2787,16 @@ func _sync_connector_panel() -> void:
 		int(c_stats.get("diverge", 0))
 	]
 
-	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d%s)%s%s" % [
-		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, uturn_tag, conflict_tag, orphan_tag
+	var comp_suffix: String = " [Compound x%d]" % node.compound_member_ids.size() if node.is_compound_host() else ""
+	_conn_info_label.text = "%s%s [%s] | Active: %d / %d (Sharp -2: %d%s)%s%s" % [
+		node.id, comp_suffix, mode_tag, active_cnt, total_cnt, sharp_cnt, uturn_tag, conflict_tag, orphan_tag
 	]
 	_btn_conn_reset.disabled = not node.has_manual_overrides
 	if _btn_conn_autofill != null:
 		_btn_conn_autofill.disabled = (orphan_cnt == 0 or node.all_lane_connections.is_empty())
 	if _btn_conn_uturn != null:
 		_btn_conn_uturn.set_pressed_no_signal(node.allow_u_turns)
-		_btn_conn_uturn.disabled = (node.port_ids.size() < 2)
+		_btn_conn_uturn.disabled = (node.get_effective_port_ids().size() < 2)
 
 	if _cp_box != null:
 		_cp_box.visible = true
@@ -3232,7 +3233,7 @@ func _draw_junction_debug_overlay(node: JunctionNode) -> void:
 			_add_cross(apex_3, 0.45, Color(1.0, 0.2, 0.2, 1.0))
 
 	# Ports (purple diamonds) and lane anchor arrows
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var port: ConnectionPort = _graph.ports.get(pid)
 		if port == null:
 			continue
@@ -3718,7 +3719,7 @@ func _on_cp_save_pressed() -> void:
 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
 	if node == null:
 		return
-	if node.port_ids.size() < 2:
+	if node.get_effective_port_ids().size() < 2:
 		_cp_status_text = "Need 2+ legs"
 		_sync_cp_row(node)
 		return

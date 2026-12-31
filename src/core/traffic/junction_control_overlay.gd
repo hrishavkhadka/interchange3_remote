@@ -688,7 +688,9 @@ func _sync_panel_full() -> void:
 	if _jp_session_active and _jp_session_node_id != node.id:
 		_clear_jp_session()
 
-	_header_label.text = "Control: %s (%d legs)" % [node.id, node.port_ids.size()]
+	var eff_ports: Array[String] = node.get_effective_port_ids()
+	var comp_tag: String = " [Compound x%d]" % node.compound_member_ids.size() if node.is_compound_host() else ""
+	_header_label.text = "Control: %s (%d legs)%s" % [node.id, eff_ports.size(), comp_tag]
 	_btn_lights_toggle.visible = true
 	_btn_smart_placeholder.visible = true
 	_btn_enter_blocked.visible = true
@@ -704,7 +706,7 @@ func _sync_panel_full() -> void:
 	# Rebuild port sign quick buttons (only incoming ports)
 	_clear_container_children(_port_signs_row)
 	var p_num: int = 1
-	for pid in node.port_ids:
+	for pid in eff_ports:
 		if not _port_has_incoming_lanes(pid):
 			continue
 		var st: int = node.get_port_sign(pid)
@@ -919,7 +921,7 @@ func sync_live_visuals() -> void:
 			_append_node_border_tris(node, tri_verts, tri_cols, Color(0.28, 0.92, 0.72, 0.85), 0.14, 0.082)
 
 		# 2. Always-visible Port Signs (plus clickable empty slots on the edited junction)
-		for pid in node.port_ids:
+		for pid in node.get_effective_port_ids():
 			var st: int = node.get_port_sign(pid)
 			var is_hov_port: bool = is_edited and (pid == _hover_port_id)
 			if st == JunctionNode.SignType.NONE and not is_edited:
@@ -1062,7 +1064,7 @@ func _append_node_traffic_lights_3d(
 	var col_red := Color(1.0, 0.16, 0.16, 0.96)
 	var col_housing := Color(0.10, 0.11, 0.14, 0.96)
 
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var port: ConnectionPort = _graph.ports.get(pid)
 		if port == null:
 			continue
@@ -1202,7 +1204,7 @@ func _compute_port_sign_anchor(port_id: String) -> Dictionary:
 func _pick_port_sign_badge(node: JunctionNode, pos_2d: Vector2, max_dist: float) -> String:
 	var best_pid: String = ""
 	var best_d: float = max_dist
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		var info: Dictionary = _compute_port_sign_anchor(pid)
 		if not bool(info.get("valid", false)):
 			continue
@@ -1639,7 +1641,7 @@ func _on_jp_save_pressed() -> void:
 	var node: JunctionNode = _get_edit_node()
 	if node == null or _graph == null:
 		return
-	if node.port_ids.size() < 2:
+	if node.get_effective_port_ids().size() < 2:
 		_jp_status_text = "Need 2+ legs"
 		_sync_jp_row(node)
 		return

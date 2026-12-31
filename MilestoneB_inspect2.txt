@@ -1,0 +1,704 @@
+
+
+================ src\core\junctions\junction_solver.gd ================
+
+--- static func _clip_polygons_to_mouths( (line 2481) ---
+2481: static func _clip_polygons_to_mouths(
+2482: 	polys: Array[PackedVector2Array],
+2483: 	leg_entries: Array[Dictionary],
+2484: 	mouth_data: Array[Dictionary]
+2485: ) -> Array[PackedVector2Array]:
+2486: 	if polys.is_empty() or leg_entries.size() != mouth_data.size():
+2487: 		return polys
+2488: 
+2489: 	var current: Array[PackedVector2Array] = []
+2490: 	for p in polys:
+2491: 		var cp: PackedVector2Array = p
+2492: 		if Geometry2D.is_polygon_clockwise(cp):
+2493: 			cp.reverse()
+2494: 		current.append(cp)
+2495: 
+2496: 	for i in range(leg_entries.size()):
+2497: 		var m: Dictionary = mouth_data[i]
+2498: 		var c_cut: Vector2 = m["c_cut"]
+2499: 		var out_cut: Vector2 = m["out_cut"]
+2500: 		var right_cut: Vector2 = m["right_cut"]
+2501: 		var half_w: float = float(leg_entries[i]["half_w"]) + 0.08
+2502: 		var depth_out: float = 0.85
+2503: 
+2504: 		var cutter := PackedVector2Array([
+2505: 			c_cut - right_cut * half_w,
+2506: 			c_cut + right_cut * half_w,
+2507: 			c_cut + right_cut * half_w + out_cut * depth_out,
+2508: 			c_cut - right_cut * half_w + out_cut * depth_out
+2509: 		])
+2510: 		if Geometry2D.is_polygon_clockwise(cutter):
+2511: 			cutter.reverse()
+2512: 
+2513: 		var next_polys: Array[PackedVector2Array] = []
+2514: 		for poly in current:
+2515: 			var pieces: Array[PackedVector2Array] = Geometry2D.clip_polygons(poly, cutter)
+2516: 			for piece in pieces:
+2517: 				if piece.size() >= 3 and not Geometry2D.is_polygon_clockwise(piece):
+2518: 					if absf(Geom2D.signed_area(piece)) > 0.05:
+2519: 						next_polys.append(piece)
+2520: 
+2521: 		if not next_polys.is_empty():
+2522: 			current = next_polys
+2523: 
+2524: 	var scored: Array[Dictionary] = []
+2525: 	for p in current:
+2526: 		var cleaned: PackedVector2Array = _simplify_collinear_polygon(Geom2D.clean_polygon(p, 0.04), 0.015)
+2527: 		if cleaned.size() >= 3:
+2528: 			scored.append({"poly": cleaned, "area": absf(Geom2D.signed_area(cleaned))})
+2529: 
+2530: 	if scored.is_empty():
+2531: 		return polys
+2532: 
+2533: 	scored.sort_custom(Callable(JunctionSolver, "_cmp_poly_area_desc"))
+2534: 	var out: Array[PackedVector2Array] = []
+2535: 	for item in scored:
+2536: 		out.append(item["poly"])
+2537: 	return out
+2538: 
+
+--- static func _enforce_forward_facing_corners( (line 202) ---
+202: static func _enforce_forward_facing_corners(
+203: 	mouth_data: Array[Dictionary],
+204: 	pair_meta: Array[Dictionary],
+205: 	cutbacks: PackedFloat32Array,
+206: 	max_cutbacks: PackedFloat32Array
+207: ) -> bool:
+208: 	var changed: bool = false
+209: 	var n_legs: int = mouth_data.size()
+210: 	var min_check_rad: float = deg_to_rad(ACUTE_GORE_DEG)
+211: 	var max_check_rad: float = deg_to_rad(154.0)
+212: 
+213: 	for i in range(n_legs):
+214: 		var j: int = (i + 1) % n_legs
+215: 		var pm: Dictionary = pair_meta[i]
+216: 		var gap_rad: float = float(pm.get("gap_rad", PI * 0.5))
+217: 		if gap_rad < min_check_rad or gap_rad > max_check_rad:
+218: 			continue
+219: 
+220: 		var ma: Dictionary = mouth_data[i]
+221: 		var mb: Dictionary = mouth_data[j]
+222: 		var r_a: Vector2 = ma["r_cut"]
+223: 		var in_a: Vector2 = -ma["out_cut"]
+224: 		var l_b: Vector2 = mb["l_cut"]
+225: 		var in_b: Vector2 = -mb["out_cut"]
+226: 
+227: 		var ix: Dictionary = Geom2D.line_line_intersect(r_a, in_a, l_b, in_b)
+228: 		if not bool(ix.get("hit", false)):
+229: 			continue
+230: 
+231: 		var u_in: float = float(ix.get("u", 0.0))
+232: 		var v_in: float = float(ix.get("v", 0.0))
+233: 		var compatible: bool = bool(pm.get("compatible", true))
+234: 		var min_arm: float = _desired_fillet_arm(gap_rad, compatible)
+235: 
+236: 		if v_in < min_arm - 0.05 and cutbacks[j] + 0.02 < max_cutbacks[j]:
+237: 			var step_b: float = minf(min_arm - v_in, 6.0)
+238: 			cutbacks[j] = minf(cutbacks[j] + step_b, max_cutbacks[j])
+239: 			changed = true
+240: 
+241: 		if u_in < min_arm - 0.05 and cutbacks[i] + 0.02 < max_cutbacks[i]:
+242: 			var step_a: float = minf(min_arm - u_in, 6.0)
+243: 			cutbacks[i] = minf(cutbacks[i] + step_a, max_cutbacks[i])
+244: 			changed = true
+245: 
+246: 	return changed
+247: 
+
+--- static func _align_parallel_sibling_mouths( (line 248) ---
+248: static func _align_parallel_sibling_mouths(
+249: 	leg_entries: Array[Dictionary],
+250: 	anchor_2d: Vector2,
+251: 	cutbacks: PackedFloat32Array,
+252: 	max_cutbacks: PackedFloat32Array
+253: ) -> bool:
+254: 	var changed: bool = false
+255: 	var n_legs: int = leg_entries.size()
+256: 	var sync_rad: float = deg_to_rad(14.0)
+257: 
+258: 	for i in range(n_legs):
+259: 		for j in range(i + 1, n_legs):
+260: 			var a: Dictionary = leg_entries[i]
+261: 			var b: Dictionary = leg_entries[j]
+262: 			var out_a: Vector2 = a["out_dir"]
+263: 			var out_b: Vector2 = b["out_dir"]
+264: 			var ang_ij: float = acos(clampf(out_a.dot(out_b), -1.0, 1.0))
+265: 			if ang_ij > sync_rad:
+266: 				continue
+267: 
+268: 			var avg_out: Vector2 = out_a + out_b
+269: 			if avg_out.length_squared() < 0.00001:
+270: 				continue
+271: 			avg_out = avg_out.normalized()
+272: 
+273: 			var pos_a: Vector2 = a["pos_2d"]
+274: 			var pos_b: Vector2 = b["pos_2d"]
+275: 			var proj_a: float = (pos_a - anchor_2d).dot(avg_out) + cutbacks[i] * out_a.dot(avg_out)
+276: 			var proj_b: float = (pos_b - anchor_2d).dot(avg_out) + cutbacks[j] * out_b.dot(avg_out)
+277: 			var target_proj: float = maxf(proj_a, proj_b)
+278: 
+279: 			if target_proj - proj_a > 0.08 and cutbacks[i] + 0.01 < max_cutbacks[i]:
+280: 				var denom_a: float = maxf(0.5, out_a.dot(avg_out))
+281: 				cutbacks[i] = minf(cutbacks[i] + (target_proj - proj_a) / denom_a, max_cutbacks[i])
+282: 				changed = true
+283: 
+284: 			if target_proj - proj_b > 0.08 and cutbacks[j] + 0.01 < max_cutbacks[j]:
+285: 				var denom_b: float = maxf(0.5, out_b.dot(avg_out))
+286: 				cutbacks[j] = minf(cutbacks[j] + (target_proj - proj_b) / denom_b, max_cutbacks[j])
+287: 				changed = true
+288: 
+289: 	return changed
+290: 
+
+================ src\core\routing\lane_connector_algo.gd ================
+
+--- static func compute_default_connections( (line 66) ---
+66: static func compute_default_connections(
+67: 	leg_entries: Array[Dictionary],
+68: 	mouth_data: Array[Dictionary],
+69: 	sharp_arm_angle_deg: float = DEFAULT_SHARP_ARM_ANGLE_DEG
+70: ) -> Dictionary:
+71: 	var active_keys: Dictionary = {}
+72: 	var sharp_blocked_streams: Dictionary = {}
+73: 	var n_legs: int = leg_entries.size()
+74: 	if n_legs < 2 or mouth_data.size() != n_legs:
+75: 		return {
+76: 			"active_keys": active_keys,
+77: 			"sharp_blocked_streams": sharp_blocked_streams,
+78: 			"matrix": []
+79: 		}
+80: 
+81: 	# Collect Entries (E) and Exits (X) in CW leg order.
+82: 	# Entry lanes are sorted left-to-right (anticlockwise around junction = PDF lanes 1..L).
+83: 	# Exit lanes are sorted left-to-right (clockwise around junction = PDF lanes 1..L).
+84: 	var entries: Array[Dictionary] = []
+85: 	var exits: Array[Dictionary] = []
+86: 	var leg_to_e_idx: Dictionary = {}
+87: 	var leg_to_x_idx: Dictionary = {}
+88: 
+89: 	for leg_i in range(n_legs):
+90: 		var port: ConnectionPort = leg_entries[leg_i]["port"]
+91: 		var mouth: Dictionary = mouth_data[leg_i]
+92: 		var out_cut: Vector2 = mouth["out_cut"]
+93: 		var out_port_raw: Vector2 = leg_entries[leg_i].get("out_dir", port.out_dir)
+94: 		var out_port: Vector2 = out_port_raw.normalized() if out_port_raw.length_squared() > 0.000001 else out_cut
+95: 
+96: 		var in_lanes: Array[Dictionary] = get_sorted_port_lanes(port, mouth, true)
+97: 		if not in_lanes.is_empty():
+98: 			var e_idx: int = entries.size()
+99: 			leg_to_e_idx[leg_i] = e_idx
+100: 			entries.append({
+101: 				"e_idx": e_idx,
+102: 				"leg_idx": leg_i,
+103: 				"port_id": port.id,
+104: 				"out_cut": out_cut,
+105: 				"out_port": out_port,
+106: 				"lanes": in_lanes,
+107: 				"num_lanes": in_lanes.size(),
+108: 				"commits": 0
+109: 			})
+110: 
+111: 		var out_lanes: Array[Dictionary] = get_sorted_port_lanes(port, mouth, false)
+112: 		if not out_lanes.is_empty():
+113: 			var x_idx: int = exits.size()
+114: 			leg_to_x_idx[leg_i] = x_idx
+115: 			exits.append({
+116: 				"x_idx": x_idx,
+117: 				"leg_idx": leg_i,
+118: 				"port_id": port.id,
+119: 				"out_cut": out_cut,
+120: 				"out_port": out_port,
+121: 				"lanes": out_lanes,
+122: 				"num_lanes": out_lanes.size(),
+123: 				"commits": 0
+124: 			})
+125: 
+126: 	var n_e: int = entries.size()
+127: 	var n_x: int = exits.size()
+128: 	if n_e == 0 or n_x == 0:
+129: 		return {
+130: 			"active_keys": active_keys,
+131: 			"sharp_blocked_streams": sharp_blocked_streams,
+132: 			"matrix": []
+133: 		}
+134: 
+135: 	# --- Stage 1: Initialize Promise Matrix (-1 same-leg U-turn, -2 sharp arm angle) ---
+136: 	var matrix: Array[PackedInt32Array] = []
+137: 	matrix.resize(n_e)
+138: 	for e_i in range(n_e):
+139: 		var row := PackedInt32Array()
+140: 		row.resize(n_x)
+141: 		row.fill(0)
+142: 		matrix[e_i] = row
+143: 
+144: 	for e_i in range(n_e):
+145: 		var e_rec: Dictionary = entries[e_i]
+146: 		var e_leg: int = int(e_rec["leg_idx"])
+147: 		var out_e_cut: Vector2 = e_rec["out_cut"]
+148: 		var out_e_port: Vector2 = e_rec["out_port"]
+149: 		var e_pid: String = str(e_rec["port_id"])
+150: 
+151: 		for x_i in range(n_x):
+152: 			var x_rec: Dictionary = exits[x_i]
+153: 			var x_leg: int = int(x_rec["leg_idx"])
+154: 			if e_leg == x_leg:
+155: 				matrix[e_i][x_i] = -1
+156: 				continue
+157: 
+158: 			if n_legs >= 3:
+159: 				var out_x_cut: Vector2 = x_rec["out_cut"]
+160: 				var out_x_port: Vector2 = x_rec["out_port"]
+161: 				var cut_deg: float = rad_to_deg(acos(clampf(out_e_cut.dot(out_x_cut), -1.0, 1.0)))
+162: 				var port_deg: float = rad_to_deg(acos(clampf(out_e_port.dot(out_x_port), -1.0, 1.0)))
+163: 				var arm_deg: float = minf(cut_deg, port_deg)
+164: 				if arm_deg < sharp_arm_angle_deg:
+165: 					matrix[e_i][x_i] = -2
+166: 					sharp_blocked_streams[make_stream_key(e_pid, str(x_rec["port_id"]))] = true
+167: 
+168: 	# Starvation guard: never allow -2 to leave an entry or exit with zero allowed partners
+169: 	for e_i in range(n_e):
+170: 		var has_allowed: bool = false
+171: 		var best_x: int = -1
+172: 		var best_dot: float = 2.0 # lower dot = wider arm angle
+173: 		var out_e_cut: Vector2 = entries[e_i]["out_cut"]
+174: 		var out_e_port: Vector2 = entries[e_i]["out_port"]
+175: 		for x_i in range(n_x):
+176: 			var cell: int = matrix[e_i][x_i]
+177: 			if cell == 0:
+178: 				has_allowed = true
+179: 				break
+180: 			elif cell == -2:
+181: 				var out_x_cut: Vector2 = exits[x_i]["out_cut"]
+182: 				var out_x_port: Vector2 = exits[x_i]["out_port"]
+183: 				var d: float = maxf(out_e_cut.dot(out_x_cut), out_e_port.dot(out_x_port))
+184: 				if d < best_dot:
+185: 					best_dot = d
+186: 					best_x = x_i
+187: 		if not has_allowed and best_x != -1:
+188: 			matrix[e_i][best_x] = 0
+189: 			var sk: String = make_stream_key(str(entries[e_i]["port_id"]), str(exits[best_x]["port_id"]))
+190: 			sharp_blocked_streams.erase(sk)
+191: 
+192: 	for x_i in range(n_x):
+193: 		var has_allowed: bool = false
+194: 		var best_e: int = -1
+195: 		var best_dot: float = 2.0
+196: 		var out_x_cut: Vector2 = exits[x_i]["out_cut"]
+197: 		var out_x_port: Vector2 = exits[x_i]["out_port"]
+198: 		for e_i in range(n_e):
+199: 			var cell: int = matrix[e_i][x_i]
+200: 			if cell == 0:
+201: 				has_allowed = true
+202: 				break
+203: 			elif cell == -2:
+204: 				var out_e_cut: Vector2 = entries[e_i]["out_cut"]
+205: 				var out_e_port: Vector2 = entries[e_i]["out_port"]
+206: 				var d: float = maxf(out_e_cut.dot(out_x_cut), out_e_port.dot(out_x_port))
+207: 				if d < best_dot:
+208: 					best_dot = d
+209: 					best_e = e_i
+210: 		if not has_allowed and best_e != -1:
+211: 			matrix[best_e][x_i] = 0
+212: 			var sk: String = make_stream_key(str(entries[best_e]["port_id"]), str(exits[x_i]["port_id"]))
+213: 			sharp_blocked_streams.erase(sk)
+214: 
+215: 	# Initial update: connect each entry to each allowed exit with 1 commitment
+216: 	var total_lanes: int = 0
+217: 	for e_i in range(n_e):
+218: 		total_lanes += int(entries[e_i]["num_lanes"])
+219: 	for x_i in range(n_x):
+220: 		total_lanes += int(exits[x_i]["num_lanes"])
+221: 
+222: 	for e_i in range(n_e):
+223: 		for x_i in range(n_x):
+224: 			if matrix[e_i][x_i] == 0:
+225: 				matrix[e_i][x_i] = 1
+226: 				entries[e_i]["commits"] = int(entries[e_i]["commits"]) + 1
+227: 				exits[x_i]["commits"] = int(exits[x_i]["commits"]) + 1
+228: 
+229: 	# --- Stage 2: Iterate and Complete the Promise Matrix ---
+230: 	var max_iters: int = total_lanes * 4 + 64
+231: 	for _iter in range(max_iters):
+232: 		# Choose First Point among all Entries and Exits with surplus > 0 and >= 1 valid partner
+233: 		var first_is_entry: bool = true
+234: 		var first_idx: int = -1
+235: 		var best_surplus: int = 0
+236: 		var best_ratio: float = -1.0
+237: 		var best_lanes: int = -1
+238: 		var best_leg: int = 999999
+239: 
+240: 		for e_i in range(n_e):
+241: 			var commits: int = int(entries[e_i]["commits"])
+242: 			var lanes: int = int(entries[e_i]["num_lanes"])
+243: 			var surplus: int = lanes - commits
+244: 			if commits <= 0 or surplus <= 0:
+245: 				continue
+246: 			var ratio: float = float(lanes) / float(commits)
+247: 			var leg_i: int = int(entries[e_i]["leg_idx"])
+248: 			if _is_better_first_point(
+249: 				surplus, ratio, lanes, true, leg_i,
+250: 				best_surplus, best_ratio, best_lanes, first_is_entry, best_leg, first_idx == -1
+251: 			):
+252: 				first_is_entry = true
+253: 				first_idx = e_i
+254: 				best_surplus = surplus
+255: 				best_ratio = ratio
+256: 				best_lanes = lanes
+257: 				best_leg = leg_i
+258: 
+259: 		for x_i in range(n_x):
+260: 			var commits: int = int(exits[x_i]["commits"])
+261: 			var lanes: int = int(exits[x_i]["num_lanes"])
+262: 			var surplus: int = lanes - commits
+263: 			if commits <= 0 or surplus <= 0:
+264: 				continue
+265: 			var ratio: float = float(lanes) / float(commits)
+266: 			var leg_i: int = int(exits[x_i]["leg_idx"])
+267: 			if _is_better_first_point(
+268: 				surplus, ratio, lanes, false, leg_i,
+269: 				best_surplus, best_ratio, best_lanes, first_is_entry, best_leg, first_idx == -1
+270: 			):
+271: 				first_is_entry = false
+272: 				first_idx = x_i
+273: 				best_surplus = surplus
+274: 				best_ratio = ratio
+275: 				best_lanes = lanes
+276: 				best_leg = leg_i
+277: 
+278: 		if first_idx == -1:
+279: 			break
+280: 
+281: 		# Choose Second Point from opposite set (excluding -1 and -2)
+282: 		var second_idx: int = -1
+283: 		var sec_surplus: int = -999999
+284: 		var sec_ratio: float = -1.0
+285: 		var sec_lanes: int = -1
+286: 		var sec_align: float = -2.0
+287: 		var sec_leg: int = 999999
+288: 
+289: 		if first_is_entry:
+290: 			var out_e: Vector2 = entries[first_idx]["out_cut"]
+291: 			for x_i in range(n_x):
+292: 				if matrix[first_idx][x_i] < 0:
+293: 					continue
+294: 				var commits: int = int(exits[x_i]["commits"])
+295: 				if commits <= 0:
+296: 					continue
+297: 				var lanes: int = int(exits[x_i]["num_lanes"])
+298: 				var surplus: int = lanes - commits
+299: 				var ratio: float = float(lanes) / float(commits)
+300: 				var out_x: Vector2 = exits[x_i]["out_cut"]
+301: 				var align: float = (-out_e).dot(out_x)
+302: 				var leg_i: int = int(exits[x_i]["leg_idx"])
+303: 				if _is_better_second_point(
+304: 					surplus, ratio, lanes, align, leg_i,
+305: 					sec_surplus, sec_ratio, sec_lanes, sec_align, sec_leg, second_idx == -1
+306: 				):
+307: 					second_idx = x_i
+308: 					sec_surplus = surplus
+309: 					sec_ratio = ratio
+310: 					sec_lanes = lanes
+311: 					sec_align = align
+312: 					sec_leg = leg_i
+313: 
+314: 			if second_idx == -1:
+315: 				break
+316: 			matrix[first_idx][second_idx] += 1
+317: 			entries[first_idx]["commits"] = int(entries[first_idx]["commits"]) + 1
+318: 			exits[second_idx]["commits"] = int(exits[second_idx]["commits"]) + 1
+319: 		else:
+320: 			var out_x: Vector2 = exits[first_idx]["out_cut"]
+321: 			for e_i in range(n_e):
+322: 				if matrix[e_i][first_idx] < 0:
+323: 					continue
+324: 				var commits: int = int(entries[e_i]["commits"])
+325: 				if commits <= 0:
+326: 					continue
+327: 				var lanes: int = int(entries[e_i]["num_lanes"])
+328: 				var surplus: int = lanes - commits
+329: 				var ratio: float = float(lanes) / float(commits)
+330: 				var out_e: Vector2 = entries[e_i]["out_cut"]
+331: 				var align: float = (-out_e).dot(out_x)
+332: 				var leg_i: int = int(entries[e_i]["leg_idx"])
+333: 				if _is_better_second_point(
+334: 					surplus, ratio, lanes, align, leg_i,
+335: 					sec_surplus, sec_ratio, sec_lanes, sec_align, sec_leg, second_idx == -1
+336: 				):
+337: 					second_idx = e_i
+338: 					sec_surplus = surplus
+339: 					sec_ratio = ratio
+340: 					sec_lanes = lanes
+341: 					sec_align = align
+342: 					sec_leg = leg_i
+343: 
+344: 			if second_idx == -1:
+345: 				break
+346: 			matrix[second_idx][first_idx] += 1
+347: 			entries[second_idx]["commits"] = int(entries[second_idx]["commits"]) + 1
+348: 			exits[first_idx]["commits"] = int(exits[first_idx]["commits"]) + 1
+349: 
+350: 	# --- Stage 3: Circular Sweep Sub-Commit Lane Tables ---
+351: 	# Entries parse exits CLOCKWISE; Exits parse entries COUNTER-CLOCKWISE.
+352: 	var entry_sub_commits: Array[Dictionary] = []
+353: 	for e_i in range(n_e):
+354: 		var e_rec: Dictionary = entries[e_i]
+355: 		var num_lanes: int = int(e_rec["num_lanes"])
+356: 		var num_commits: int = int(e_rec["commits"])
+357: 		if num_commits <= 0:
+358: 			continue
+359: 		var e_leg: int = int(e_rec["leg_idx"])
+360: 		var k: int = 0
+361: 		for step in range(1, n_legs):
+362: 			var x_leg: int = (e_leg + step) % n_legs
+363: 			if not leg_to_x_idx.has(x_leg):
+364: 				continue
+365: 			var x_i: int = int(leg_to_x_idx[x_leg])
+366: 			var cnt: int = matrix[e_i][x_i]
+367: 			if cnt <= 0:
+368: 				continue
+369: 			for sub in range(cnt):
+370: 				var src_local: int = _step_lane_index(k, num_lanes, num_commits)
+371: 				entry_sub_commits.append({
+372: 					"e_idx": e_i,
+373: 					"x_idx": x_i,
+374: 					"sub": sub,
+375: 					"src_local": src_local
+376: 				})
+377: 				k += 1
+378: 
+379: 	var exit_sub_lookup: Dictionary = {} # "e_idx|x_idx|sub" -> dst_local
+380: 	for x_i in range(n_x):
+381: 		var x_rec: Dictionary = exits[x_i]
+382: 		var num_lanes: int = int(x_rec["num_lanes"])
+383: 		var num_commits: int = int(x_rec["commits"])
+384: 		if num_commits <= 0:
+385: 			continue
+386: 		var x_leg: int = int(x_rec["leg_idx"])
+387: 		var k: int = 0
+388: 		for step in range(1, n_legs):
+389: 			var e_leg: int = (x_leg - step + n_legs) % n_legs
+390: 			if not leg_to_e_idx.has(e_leg):
+391: 				continue
+392: 			var e_i: int = int(leg_to_e_idx[e_leg])
+393: 			var cnt: int = matrix[e_i][x_i]
+394: 			if cnt <= 0:
+395: 				continue
+396: 			for sub in range(cnt):
+397: 				var dst_local: int = _step_lane_index(k, num_lanes, num_commits)
+398: 				var sub_key: String = "%d|%d|%d" % [e_i, x_i, sub]
+399: 				exit_sub_lookup[sub_key] = dst_local
+400: 				k += 1
+401: 
+402: 	# --- Stage 4: Match Entry & Exit Sub-Indices ---
+403: 	for item in entry_sub_commits:
+404: 		var e_i: int = int(item["e_idx"])
+405: 		var x_i: int = int(item["x_idx"])
+406: 		var sub: int = int(item["sub"])
+407: 		var sub_key: String = "%d|%d|%d" % [e_i, x_i, sub]
+408: 		if not exit_sub_lookup.has(sub_key):
+409: 			continue
+410: 		var src_local: int = int(item["src_local"])
+411: 		var dst_local: int = int(exit_sub_lookup[sub_key])
+412: 
+413: 		var e_lanes: Array = entries[e_i]["lanes"]
+414: 		var x_lanes: Array = exits[x_i]["lanes"]
+415: 		var src_lane_dict: Dictionary = e_lanes[src_local]
+416: 		var dst_lane_dict: Dictionary = x_lanes[dst_local]
+417: 
+418: 		var conn_key: String = make_connection_key(
+419: 			str(entries[e_i]["port_id"]),
+420: 			int(src_lane_dict["lane_index"]),
+421: 			str(exits[x_i]["port_id"]),
+422: 			int(dst_lane_dict["lane_index"])
+423: 		)
+424: 		active_keys[conn_key] = true
+425: 
+426: 	return {
+427: 		"active_keys": active_keys,
+428: 		"sharp_blocked_streams": sharp_blocked_streams,
+429: 		"matrix": matrix
+430: 	}
+431: 
+
+================ src\core\traffic\junction_control_overlay.gd (context) ================
+
+--- around line 691 ---
+685: 		_is_syncing_ui = false
+686: 		return
+687: 
+688: 	if _jp_session_active and _jp_session_node_id != node.id:
+689: 		_clear_jp_session()
+690: 
+691: 	_header_label.text = "Control: %s (%d legs)" % [node.id, node.port_ids.size()]
+692: 	_btn_lights_toggle.visible = true
+693: 	_btn_smart_placeholder.visible = true
+694: 	_btn_enter_blocked.visible = true
+695: 	_btn_u_turns.visible = true
+696: 	_btn_lights_toggle.set_pressed_no_signal(node.lights_enabled)
+697: 	_btn_lights_toggle.text = "Lights: ON" if node.lights_enabled else "Lights: OFF"
+
+--- around line 707 ---
+701: 	_btn_u_turns.text = "U-Turns: ON" if node.allow_u_turns else "U-Turns: OFF"
+702: 	_live_label.visible = node.lights_enabled
+703: 
+704: 	# Rebuild port sign quick buttons (only incoming ports)
+705: 	_clear_container_children(_port_signs_row)
+706: 	var p_num: int = 1
+707: 	for pid in node.port_ids:
+708: 		if not _port_has_incoming_lanes(pid):
+709: 			continue
+710: 		var st: int = node.get_port_sign(pid)
+711: 		var btn := Button.new()
+712: 		btn.focus_mode = Control.FOCUS_NONE
+713: 		btn.text = "P%d:%s" % [p_num, JunctionNode.sign_label(st)]
+
+--- around line 922 ---
+916: 
+917: 		# 1. Hovered junction outline in Signals mode
+918: 		if _tool_active and node.id == _hover_junction_id and not is_edited:
+919: 			_append_node_border_tris(node, tri_verts, tri_cols, Color(0.28, 0.92, 0.72, 0.85), 0.14, 0.082)
+920: 
+921: 		# 2. Always-visible Port Signs (plus clickable empty slots on the edited junction)
+922: 		for pid in node.port_ids:
+923: 			var st: int = node.get_port_sign(pid)
+924: 			var is_hov_port: bool = is_edited and (pid == _hover_port_id)
+925: 			if st == JunctionNode.SignType.NONE and not is_edited:
+926: 				continue
+927: 			var badge_info: Dictionary = _compute_port_sign_anchor(pid)
+928: 			if not bool(badge_info.get("valid", false)):
+
+--- around line 1642 ---
+1636: 
+1637: 
+1638: func _on_jp_save_pressed() -> void:
+1639: 	var node: JunctionNode = _get_edit_node()
+1640: 	if node == null or _graph == null:
+1641: 		return
+1642: 	if node.port_ids.size() < 2:
+1643: 		_jp_status_text = "Need 2+ legs"
+1644: 		_sync_jp_row(node)
+1645: 		return
+1646: 	var raw_name: String = _jp_name_edit.text.strip_edges()
+1647: 	if raw_name.is_empty():
+1648: 		_jp_status_text = "Enter name"
+
+================ src\engine\debug\snap_placement_sandbox.gd (context) ================
+
+--- around line 407 ---
+399: 	src_port_id: String,
+400: 	src_lane_index: int,
+401: 	hit_radius: float = 1.15
+402: ) -> Dictionary:
+403: 	if node == null:
+404: 		return {}
+405: 	var best: Dictionary = {}
+406: 	var best_d: float = hit_radius
+407: 	for pid in node.port_ids:
+408: 		var port: ConnectionPort = _graph.ports.get(pid)
+409: 		if port == null:
+410: 			continue
+411: 		for a_item in port.lane_anchors:
+412: 			var a_dict: Dictionary = a_item
+413: 			if bool(a_dict.get("is_incoming", false)):
+414: 				continue
+415: 			var lidx: int = int(a_dict.get("lane_index", 0))
+
+--- around line 1695 ---
+1687: 	filter_mode: int, # 0 = any, 1 = entry only, 2 = exit only
+1688: 	exclude_port_id: String = "",
+1689: 	hit_radius: float = 1.10
+1690: ) -> Dictionary:
+1691: 	if node == null:
+1692: 		return {}
+1693: 	var best: Dictionary = {}
+1694: 	var best_d: float = hit_radius
+1695: 	for pid in node.port_ids:
+1696: 		if not exclude_port_id.is_empty() and pid == exclude_port_id:
+1697: 			continue
+1698: 		var port: ConnectionPort = _graph.ports.get(pid)
+1699: 		if port == null:
+1700: 			continue
+1701: 		for a_item in port.lane_anchors:
+1702: 			var a_dict: Dictionary = a_item
+1703: 			var is_in: bool = bool(a_dict.get("is_incoming", false))
+
+--- around line 2248 ---
+2240: 	var hov_l_pid: String = str(_hover_lane_node.get("port_id", ""))
+2241: 	var hov_l_idx: int = int(_hover_lane_node.get("lane_index", -1))
+2242: 	var hov_l_in: bool = bool(_hover_lane_node.get("is_incoming", true))
+2243: 	var snap_d_pid: String = str(_drag_snap_dst_node.get("port_id", ""))
+2244: 	var snap_d_idx: int = int(_drag_snap_dst_node.get("lane_index", -1))
+2245: 	var drag_s_pid: String = str(_drag_src_node.get("port_id", ""))
+2246: 	var drag_s_idx: int = int(_drag_src_node.get("lane_index", -1))
+2247: 
+2248: 	for pid in node.port_ids:
+2249: 		var port: ConnectionPort = _graph.ports.get(pid)
+2250: 		if port == null:
+2251: 			continue
+2252: 		for a_item in port.lane_anchors:
+2253: 			var a_dict: Dictionary = a_item
+2254: 			var apos: Vector2 = a_dict.get("pos", Vector2.ZERO)
+2255: 			var lidx: int = int(a_dict.get("lane_index", 0))
+2256: 			var is_in: bool = bool(a_dict.get("is_incoming", false))
+
+--- around line 2798 ---
+2790: 	_conn_info_label.text = "%s [%s] | Active: %d / %d (Sharp -2: %d%s)%s%s" % [
+2791: 		node.id, mode_tag, active_cnt, total_cnt, sharp_cnt, uturn_tag, conflict_tag, orphan_tag
+2792: 	]
+2793: 	_btn_conn_reset.disabled = not node.has_manual_overrides
+2794: 	if _btn_conn_autofill != null:
+2795: 		_btn_conn_autofill.disabled = (orphan_cnt == 0 or node.all_lane_connections.is_empty())
+2796: 	if _btn_conn_uturn != null:
+2797: 		_btn_conn_uturn.set_pressed_no_signal(node.allow_u_turns)
+2798: 		_btn_conn_uturn.disabled = (node.port_ids.size() < 2)
+2799: 
+2800: 	if _cp_box != null:
+2801: 		_cp_box.visible = true
+2802: 		_sync_cp_row(node)
+2803: 
+2804: func _on_conn_autofill_pressed() -> void:
+2805: 	if _edit_junction_id.is_empty():
+2806: 		return
+
+--- around line 3235 ---
+3227: 			var apex_3: Vector3 = Geom2D.to_v3(apex_2d, y_dbg + 0.02)
+3228: 			var r0_a_3: Vector3 = Geom2D.to_v3(rec["r0_a"], y_dbg)
+3229: 			var l0_b_3: Vector3 = Geom2D.to_v3(rec["l0_b"], y_dbg)
+3230: 			_add_line(r0_a_3, apex_3, Color(0.55, 0.55, 0.6, 1.0))
+3231: 			_add_line(l0_b_3, apex_3, Color(0.55, 0.55, 0.6, 1.0))
+3232: 			_add_cross(apex_3, 0.45, Color(1.0, 0.2, 0.2, 1.0))
+3233: 
+3234: 	# Ports (purple diamonds) and lane anchor arrows
+3235: 	for pid in node.port_ids:
+3236: 		var port: ConnectionPort = _graph.ports.get(pid)
+3237: 		if port == null:
+3238: 			continue
+3239: 		var p_col: Color = Color(0.85, 0.35, 1.0, 1.0) if port.offset_mode != ConnectionPort.OffsetMode.CENTER else Color(0.55, 0.45, 0.9, 1.0)
+3240: 		_add_diamond(Vector3(port.world_pos.x, y_dbg + 0.01, port.world_pos.z), 0.55, p_col)
+3241: 
+3242: 		if not is_being_edited:
+3243: 			for anchor_item in port.lane_anchors:
+
+--- around line 3721 ---
+3713: 	if solve_if_uturn_changed and uturn_changed:
+3714: 		JunctionSolver.solve_junction(node, _graph)
+3715: 
+3716: 
+3717: func _on_cp_save_pressed() -> void:
+3718: 	var node: JunctionNode = _graph.nodes.get(_edit_junction_id) if not _edit_junction_id.is_empty() else null
+3719: 	if node == null:
+3720: 		return
+3721: 	if node.port_ids.size() < 2:
+3722: 		_cp_status_text = "Need 2+ legs"
+3723: 		_sync_cp_row(node)
+3724: 		return
+3725: 	var raw_name: String = _cp_name_edit.text.strip_edges()
+3726: 	if raw_name.is_empty():
+3727: 		_cp_status_text = "Enter name"
+3728: 		_sync_cp_row(node)
+3729: 		return

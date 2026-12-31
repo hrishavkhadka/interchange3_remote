@@ -1,0 +1,526 @@
+
+
+================ src\core\junctions\junction_solver.gd ================
+
+--- static func _sort_leg_entries_cw( (line 132) ---
+132: static func _sort_leg_entries_cw(leg_entries: Array[Dictionary]) -> void:
+133: 	var n: int = leg_entries.size()
+134: 	if n <= 1:
+135: 		return
+136: 
+137: 	var centroid: Vector2 = Vector2.ZERO
+138: 	for entry in leg_entries:
+139: 		centroid += entry["pos_2d"]
+140: 	centroid /= float(n)
+141: 
+142: 	var r_ports: float = 0.0
+143: 	for entry in leg_entries:
+144: 		var d: float = entry["pos_2d"].distance_to(centroid)
+145: 		if d > r_ports:
+146: 			r_ports = d
+147: 
+148: 	var probe_dist: float = r_ports + 4.0
+149: 	for entry in leg_entries:
+150: 		var probe: Vector2 = entry["pos_2d"] + entry["out_dir"] * probe_dist
+151: 		var rel: Vector2 = probe - centroid
+152: 		entry["sort_key"] = fposmod(atan2(rel.y, rel.x), TAU)
+153: 
+154: 	leg_entries.sort_custom(Callable(JunctionSolver, "_cmp_sort_key"))
+155: 
+
+--- static func _compute_corner_gaps( (line 159) ---
+159: static func _compute_corner_gaps(leg_entries: Array[Dictionary]) -> PackedFloat32Array:
+160: 	var n: int = leg_entries.size()
+161: 	var gaps := PackedFloat32Array()
+162: 	gaps.resize(n)
+163: 	if n == 2:
+164: 		var out_0: Vector2 = leg_entries[0]["out_dir"]
+165: 		var out_1: Vector2 = leg_entries[1]["out_dir"]
+166: 		var g0: float = fposmod(atan2(out_0.cross(out_1), clampf(out_0.dot(out_1), -1.0, 1.0)), TAU)
+167: 		if g0 < 0.001:
+168: 			g0 = PI
+169: 		gaps[0] = g0
+170: 		gaps[1] = TAU - g0
+171: 		return gaps
+172: 
+173: 	var neg_converge_limit: float = -deg_to_rad(35.0)
+174: 	for i in range(n):
+175: 		var j: int = (i + 1) % n
+176: 		var out_a: Vector2 = leg_entries[i]["out_dir"]
+177: 		var out_b: Vector2 = leg_entries[j]["out_dir"]
+178: 		var s_ang: float = atan2(out_a.cross(out_b), clampf(out_a.dot(out_b), -1.0, 1.0))
+179: 		if s_ang >= neg_converge_limit:
+180: 			gaps[i] = s_ang
+181: 		else:
+182: 			gaps[i] = s_ang + TAU
+183: 	return gaps
+184: 
+
+--- static func _build_all_lane_connections( (line 1032) ---
+1032: static func _build_all_lane_connections(
+1033: 	leg_entries: Array[Dictionary],
+1034: 	mouth_data: Array[Dictionary],
+1035: 	allow_u_turns: bool = false
+1036: ) -> Array[Dictionary]:
+1037: 	var connections: Array[Dictionary] = []
+1038: 	var n_legs: int = leg_entries.size()
+1039: 	var stream_counter: int = 0
+1040: 
+1041: 	# 1. Cross-port lane connections (j != i) form the fixed junction asphalt envelope.
+1042: 	for i in range(n_legs):
+1043: 		var port_a: ConnectionPort = leg_entries[i]["port"]
+1044: 		var mouth_a: Dictionary = mouth_data[i]
+1045: 		var in_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, true)
+1046: 		if in_lanes.is_empty():
+1047: 			continue
+1048: 
+1049: 		for j in range(n_legs):
+1050: 			if j == i:
+1051: 				continue
+1052: 			var port_b: ConnectionPort = leg_entries[j]["port"]
+1053: 			var mouth_b: Dictionary = mouth_data[j]
+1054: 			var out_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_b, mouth_b, false)
+1055: 			if out_lanes.is_empty():
+1056: 				continue
+1057: 
+1058: 			stream_counter += 1
+1059: 			var d0: Vector2 = -mouth_a["out_cut"]
+1060: 			var d3: Vector2 = mouth_b["out_cut"]
+1061: 			var stream_beziers: Array[Dictionary] = _build_stream_beziers_2d(in_lanes, out_lanes, d0, d3)
+1062: 
+1063: 			var b_idx: int = 0
+1064: 			for s_idx in range(in_lanes.size()):
+1065: 				var src_l: Dictionary = in_lanes[s_idx]
+1066: 				for d_idx in range(out_lanes.size()):
+1067: 					var dst_l: Dictionary = out_lanes[d_idx]
+1068: 					var bez: Dictionary = stream_beziers[b_idx]
+1069: 					b_idx += 1
+1070: 					var lw: float = maxf(float(src_l["width"]), float(dst_l["width"]))
+1071: 					connections.append({
+1072: 						"stream_id": stream_counter,
+1073: 						"src_idx": s_idx,
+1074: 						"dst_idx": d_idx,
+1075: 						"from_port_id": port_a.id,
+1076: 						"from_lane": int(src_l["lane_index"]),
+1077: 						"to_port_id": port_b.id,
+1078: 						"to_lane": int(dst_l["lane_index"]),
+1079: 						"width": lw,
+1080: 						"p0": bez["p0"],
+1081: 						"p1": bez["p1"],
+1082: 						"p2": bez["p2"],
+1083: 						"p3": bez["p3"],
+1084: 						"is_default_active": false,
+1085: 						"is_active": false,
+1086: 						"is_sharp_blocked": false,
+1087: 						"is_u_turn": false,
+1088: 						"is_default_u_turn": false
+1089: 					})
+1090: 
+1091: 	# 2. Untangle interior crossings among cross-port curves before appending U-turns
+1092: 	_untangle_shared_endpoint_curves(connections)
+1093: 
+1094: 	# 3. Opt-in same-port U-turns on two-way legs (never on 1-leg dead ends)
+1095: 	if allow_u_turns and n_legs >= 2:
+1096: 		for i in range(n_legs):
+1097: 			var port_a: ConnectionPort = leg_entries[i]["port"]
+1098: 			var mouth_a: Dictionary = mouth_data[i]
+1099: 			var in_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, true)
+1100: 			var out_lanes: Array[Dictionary] = LaneConnectorAlgo.get_sorted_port_lanes(port_a, mouth_a, false)
+1101: 			if in_lanes.is_empty() or out_lanes.is_empty():
+1102: 				continue
+1103: 
+1104: 			# Handedness-agnostic innermost pair: minimum distance across the centerline
+1105: 			var best_s: int = 0
+1106: 			var best_d: int = 0
+1107: 			var best_dist_sq: float = INF
+1108: 			var best_idx_sum: int = 999999
+1109: 			for s_idx in range(in_lanes.size()):
+1110: 				var p_in: Vector2 = in_lanes[s_idx]["pos"]
+1111: 				for d_idx in range(out_lanes.size()):
+1112: 					var p_out: Vector2 = out_lanes[d_idx]["pos"]
+1113: 					var d_sq: float = p_in.distance_squared_to(p_out)
+1114: 					var idx_sum: int = int(in_lanes[s_idx]["lane_index"]) + int(out_lanes[d_idx]["lane_index"])
+1115: 					if d_sq < best_dist_sq - 0.0001 or (absf(d_sq - best_dist_sq) <= 0.0001 and idx_sum < best_idx_sum):
+1116: 						best_dist_sq = d_sq
+1117: 						best_s = s_idx
+1118: 						best_d = d_idx
+1119: 						best_idx_sum = idx_sum
+1120: 
+1121: 			stream_counter += 1
+1122: 			var d0_u: Vector2 = -mouth_a["out_cut"]
+1123: 			var d3_u: Vector2 = mouth_a["out_cut"]
+1124: 			for s_idx in range(in_lanes.size()):
+1125: 				var src_l: Dictionary = in_lanes[s_idx]
+1126: 				for d_idx in range(out_lanes.size()):
+1127: 					var dst_l: Dictionary = out_lanes[d_idx]
+1128: 					var bez_u: Dictionary = _build_u_turn_bezier_2d(src_l["pos"], dst_l["pos"], d0_u, d3_u)
+1129: 					var lw_u: float = maxf(float(src_l["width"]), float(dst_l["width"]))
+1130: 					connections.append({
+1131: 						"stream_id": stream_counter,
+1132: 						"src_idx": s_idx,
+1133: 						"dst_idx": d_idx,
+1134: 						"from_port_id": port_a.id,
+1135: 						"from_lane": int(src_l["lane_index"]),
+1136: 						"to_port_id": port_a.id,
+1137: 						"to_lane": int(dst_l["lane_index"]),
+1138: 						"width": lw_u,
+1139: 						"p0": bez_u["p0"],
+1140: 						"p1": bez_u["p1"],
+1141: 						"p2": bez_u["p2"],
+1142: 						"p3": bez_u["p3"],
+1143: 						"is_default_active": false,
+1144: 						"is_active": false,
+1145: 						"is_sharp_blocked": false,
+1146: 						"is_u_turn": true,
+1147: 						"is_default_u_turn": (s_idx == best_s and d_idx == best_d)
+1148: 					})
+1149: 
+1150: 	return connections
+1151: 
+
+--- static func _resolve_lane_connection_states( (line 2364) ---
+2364: static func _resolve_lane_connection_states(
+2365: 	node: JunctionNode,
+2366: 	leg_entries: Array[Dictionary],
+2367: 	mouth_data: Array[Dictionary]
+2368: ) -> void:
+2369: 	# 1. Solve pure geometric default connections for the current junction layout
+2370: 	var routing_res: Dictionary = LaneConnectorAlgo.compute_default_connections(leg_entries, mouth_data)
+2371: 	var default_keys: Dictionary = routing_res.get("active_keys", {})
+2372: 	var sharp_streams: Dictionary = routing_res.get("sharp_blocked_streams", {})
+2373: 
+2374: 	var valid_keys: Dictionary = {}
+2375: 	for conn in node.all_lane_connections:
+2376: 		var f_pid: String = str(conn["from_port_id"])
+2377: 		var f_lane: int = int(conn["from_lane"])
+2378: 		var t_pid: String = str(conn["to_port_id"])
+2379: 		var t_lane: int = int(conn["to_lane"])
+2380: 		var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+2381: 		var skey: String = LaneConnectorAlgo.make_stream_key(f_pid, t_pid)
+2382: 		valid_keys[ckey] = true
+2383: 
+2384: 		var is_u_turn: bool = bool(conn.get("is_u_turn", false))
+2385: 		var is_def: bool = default_keys.has(ckey) or bool(conn.get("is_default_u_turn", false))
+2386: 		if is_u_turn and is_def:
+2387: 			default_keys[ckey] = true
+2388: 		var is_sharp: bool = false if is_u_turn else sharp_streams.has(skey)
+2389: 		conn["is_default_active"] = is_def
+2390: 		conn["is_sharp_blocked"] = is_sharp
+2391: 		if is_def:
+2392: 			node.default_lane_connections.append(conn)
+2393: 
+2394: 	# 2. Stateless diff persistence: overlay surviving non-default overrides over the new default.
+2395: 	var active_key_set: Dictionary = default_keys.duplicate()
+2396: 	var cleaned_overrides: Dictionary = {}
+2397: 	for k_item in node.manual_overrides.keys():
+2398: 		var ckey: String = str(k_item)
+2399: 		if not valid_keys.has(ckey):
+2400: 			continue
+2401: 		var want_active: bool = bool(node.manual_overrides[k_item])
+2402: 		var is_def: bool = default_keys.has(ckey)
+2403: 		if want_active == is_def:
+2404: 			continue
+2405: 		cleaned_overrides[ckey] = want_active
+2406: 		if want_active:
+2407: 			active_key_set[ckey] = true
+2408: 		else:
+2409: 			active_key_set.erase(ckey)
+2410: 
+2411: 	node.manual_overrides = cleaned_overrides
+2412: 	node.has_manual_overrides = not cleaned_overrides.is_empty()
+2413: 
+2414: 	# 3. Finalize active connection list and count active lanes per anchor
+2415: 	var in_active_counts: Dictionary = {}
+2416: 	var out_active_counts: Dictionary = {}
+2417: 	for conn in node.all_lane_connections:
+2418: 		var f_pid: String = str(conn["from_port_id"])
+2419: 		var f_lane: int = int(conn["from_lane"])
+2420: 		var t_pid: String = str(conn["to_port_id"])
+2421: 		var t_lane: int = int(conn["to_lane"])
+2422: 		var ckey: String = LaneConnectorAlgo.make_connection_key(f_pid, f_lane, t_pid, t_lane)
+2423: 		var is_act: bool = active_key_set.has(ckey)
+2424: 		conn["is_active"] = is_act
+2425: 		if is_act:
+2426: 			node.active_lane_connections.append(conn)
+2427: 			var ikey: String = "%s|%d" % [f_pid, f_lane]
+2428: 			var okey: String = "%s|%d" % [t_pid, t_lane]
+2429: 			in_active_counts[ikey] = int(in_active_counts.get(ikey, 0)) + 1
+2430: 			out_active_counts[okey] = int(out_active_counts.get(okey, 0)) + 1
+2431: 
+2432: 	# 4. Count orphaned Entry and Exit lane nodes on this junction
+2433: 	var orphan_in: int = 0
+2434: 	var orphan_out: int = 0
+2435: 	for entry in leg_entries:
+2436: 		var port: ConnectionPort = entry["port"]
+2437: 		if port == null:
+2438: 			continue
+2439: 		for a_item in port.lane_anchors:
+2440: 			var a_dict: Dictionary = a_item
+2441: 			var lkey: String = "%s|%d" % [port.id, int(a_dict.get("lane_index", 0))]
+2442: 			if bool(a_dict.get("is_incoming", false)):
+2443: 				if int(in_active_counts.get(lkey, 0)) == 0:
+2444: 					orphan_in += 1
+2445: 			else:
+2446: 				if int(out_active_counts.get(lkey, 0)) == 0:
+2447: 					orphan_out += 1
+2448: 
+2449: 	node.orphan_entry_count = orphan_in
+2450: 	node.orphan_exit_count = orphan_out
+2451: 
+2452: 	# 5. Precompute crossing/merge/diverge conflicts and reservation lookup tables
+2453: 	var conflict_res: Dictionary = ConflictDetector.analyze_junction(node)
+2454: 	node.lane_conflicts.clear()
+2455: 	var raw_conflicts: Array = conflict_res.get("conflicts", [])
+2456: 	for c_item in raw_conflicts:
+2457: 		node.lane_conflicts.append(c_item)
+2458: 	node.connector_conflicts = conflict_res.get("by_connector", {})
+2459: 	node.connector_lengths = conflict_res.get("connector_lengths", {})
+2460: 
+2461: 	# 6. Prune stale signs/connectors; exclude U-turns from topology signature so toggling them preserves custom light phases
+2462: 	var sig_parts: PackedStringArray = PackedStringArray()
+2463: 	for pid in node.port_ids:
+2464: 		sig_parts.append("P:" + pid)
+2465: 	for conn in node.all_lane_connections:
+2466: 		if bool(conn.get("is_u_turn", false)):
+2467: 			continue
+2468: 		sig_parts.append(LaneConnectorAlgo.make_connection_key(
+2469: 			str(conn["from_port_id"]), int(conn["from_lane"]),
+2470: 			str(conn["to_port_id"]), int(conn["to_lane"])
+2471: 		))
+2472: 	sig_parts.sort()
+2473: 	var new_topo_sig: String = ";".join(sig_parts)
+2474: 	var topo_changed: bool = (not node.control_topology_sig.is_empty()) and (node.control_topology_sig != new_topo_sig)
+2475: 	node.control_topology_sig = new_topo_sig
+2476: 
+2477: 	node.prune_control_config()
+2478: 	if topo_changed and node.lights_enabled:
+2479: 		node.reset_signals_to_default_preset()
+2480: 
+
+--- static func _build_lane_envelope_polygons( (line 864) ---
+864: static func _build_lane_envelope_polygons(
+865: 	connections: Array[Dictionary],
+866: 	leg_entries: Array[Dictionary],
+867: 	mouth_data: Array[Dictionary]
+868: ) -> Array[PackedVector2Array]:
+869: 	var stream_polys: Dictionary = {} # stream_id -> Array[PackedVector2Array]
+870: 	var stream_curves: Dictionary = {} # stream_id -> Dictionary[Vector2i, Dictionary]
+871: 
+872: 	for conn in connections:
+873: 		# Opt-in U-turns stay inside the junction and never bloat the asphalt polygon
+874: 		if bool(conn.get("is_u_turn", false)):
+875: 			continue
+876: 		var p0: Vector2 = conn["p0"]
+877: 		var p1: Vector2 = conn["p1"]
+878: 		var p2: Vector2 = conn["p2"]
+879: 		var p3: Vector2 = conn["p3"]
+880: 		var lw: float = float(conn.get("width", 3.5))
+881: 
+882: 		# Straight 0.35m tangent tails + JOIN_ROUND guarantee orthogonal, miter-spike-free mouths
+883: 		var ribbon_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 12, 0.35)
+884: 		if ribbon_pts.size() < 2:
+885: 			continue
+886: 
+887: 		var sid: int = int(conn.get("stream_id", 0))
+888: 		if not stream_polys.has(sid):
+889: 			stream_polys[sid] = []
+890: 			stream_curves[sid] = {}
+891: 		var sp_arr: Array = stream_polys[sid]
+892: 		var sc_map: Dictionary = stream_curves[sid]
+893: 
+894: 		var offset_res: Array[PackedVector2Array] = Geometry2D.offset_polyline(
+895: 			ribbon_pts, lw * 0.5 + 0.015, Geometry2D.JOIN_ROUND, Geometry2D.END_BUTT
+896: 		)
+897: 		for rp in offset_res:
+898: 			if rp.size() >= 3:
+899: 				if Geometry2D.is_polygon_clockwise(rp):
+900: 					rp.reverse()
+901: 				sp_arr.append(rp)
+902: 
+903: 		var inner_pts: PackedVector2Array = _sample_lane_curve_2d(p0, p1, p2, p3, 10, 0.0)
+904: 		var key := Vector2i(int(conn.get("src_idx", 0)), int(conn.get("dst_idx", 0)))
+905: 		sc_map[key] = {"pts": inner_pts, "lw": lw}
+906: 
+907: 	# Add pinhole-guard strips only when adjacent ribbons actually drift apart past midpoint overlap
+908: 	for sid_key in stream_curves.keys():
+909: 		var sc_map: Dictionary = stream_curves[sid_key]
+910: 		var sp_arr: Array = stream_polys[sid_key]
+911: 		for key_item in sc_map.keys():
+912: 			var k: Vector2i = key_item
+913: 			var rec_a: Dictionary = sc_map[k]
+914: 			var pts_a: PackedVector2Array = rec_a["pts"]
+915: 			var lw_a: float = float(rec_a["lw"])
+916: 			var mid_a: Vector2 = pts_a[pts_a.size() >> 1]
+917: 			var gap_thresh_sq: float = (lw_a * 0.96) * (lw_a * 0.96)
+918: 
+919: 			for next_k in [Vector2i(k.x + 1, k.y), Vector2i(k.x, k.y + 1)]:
+920: 				if not sc_map.has(next_k):
+921: 					continue
+922: 				var rec_b: Dictionary = sc_map[next_k]
+923: 				var pts_b: PackedVector2Array = rec_b["pts"]
+924: 				var mid_b: Vector2 = pts_b[pts_b.size() >> 1]
+925: 				if mid_a.distance_squared_to(mid_b) <= gap_thresh_sq:
+926: 					continue
+927: 				if not _is_strip_non_crossing_fast(pts_a, pts_b):
+928: 					continue
+929: 				var strip: PackedVector2Array = _build_between_curves_poly(pts_a, pts_b)
+930: 				if strip.size() >= 3:
+931: 					if Geometry2D.is_polygon_clockwise(strip):
+932: 						strip.reverse()
+933: 					sp_arr.append(strip)
+934: 
+935: 	# Hierarchical merge: collapse each stream into 1 polygon first, then union the streams
+936: 	var merged_streams: Array[PackedVector2Array] = []
+937: 	for sp_arr_item in stream_polys.values():
+938: 		var sp_arr: Array = sp_arr_item
+939: 		var typed_arr: Array[PackedVector2Array] = []
+940: 		for p_item in sp_arr:
+941: 			typed_arr.append(p_item)
+942: 		var collapsed: Array[PackedVector2Array] = _union_polygons_tree(typed_arr)
+943: 		for cp in collapsed:
+944: 			merged_streams.append(cp)
+945: 
+946: 	var unioned: Array[PackedVector2Array] = _union_polygons_2d(merged_streams)
+947: 	return _clip_polygons_to_mouths(unioned, leg_entries, mouth_data)
+948: 
+
+================ src\core\junctions\junction_node.gd ================
+
+--- func prune_control_config( (line 401) ---
+401: func prune_control_config(valid_port_ids: Array[String] = []) -> void:
+402: 	var check_ports: Array[String] = port_ids if valid_port_ids.is_empty() else valid_port_ids
+403: 	var valid_port_set: Dictionary = {}
+404: 	for pid in check_ports:
+405: 		valid_port_set[pid] = true
+406: 
+407: 	var stale_ports: Array[String] = []
+408: 	for p_item in port_signs.keys():
+409: 		var pid: String = str(p_item)
+410: 		var st: int = int(port_signs[p_item])
+411: 		if not valid_port_set.has(pid) or st == SignType.NONE:
+412: 			stale_ports.append(pid)
+413: 	for pid in stale_ports:
+414: 		port_signs.erase(pid)
+415: 
+416: 	var active_set: Dictionary = _build_active_conn_set()
+417: 	var kept_ag: Array[String] = []
+418: 	for ckey in always_green_conns:
+419: 		if active_set.has(ckey) and not kept_ag.has(ckey):
+420: 			kept_ag.append(ckey)
+421: 	always_green_conns = kept_ag
+422: 
+423: 	if lights_enabled and not has_custom_signal_plan:
+424: 		if active_set.is_empty():
+425: 			signal_phases.clear()
+426: 		else:
+427: 			apply_default_signal_preset()
+428: 		return
+429: 
+430: 	var kept_phases: Array[Dictionary] = []
+431: 	for phase in signal_phases:
+432: 		var raw_conns: Array = phase.get("active_conns", [])
+433: 		var kept_conns: Array[String] = []
+434: 		var had_removed: bool = false
+435: 		for c_item in raw_conns:
+436: 			var ckey: String = str(c_item)
+437: 			if active_set.has(ckey):
+438: 				if not kept_conns.has(ckey):
+439: 					kept_conns.append(ckey)
+440: 			else:
+441: 				had_removed = true
+442: 		# Preserve intentionally blank newly-added phases, but drop phases emptied by topology deletion
+443: 		if had_removed and kept_conns.is_empty():
+444: 			continue
+445: 		kept_phases.append({
+446: 			"name": str(phase.get("name", "Phase")),
+447: 			"active_conns": kept_conns,
+448: 			"start_buffer": maxf(0.0, float(phase.get("start_buffer", DEFAULT_PHASE_START_BUFFER))),
+449: 			"phase_duration": maxf(0.1, float(phase.get("phase_duration", DEFAULT_PHASE_DURATION)))
+450: 		})
+451: 	signal_phases = kept_phases
+452: 
+453: # =============================================================================
+454: # Serialization (Deep-Copied for Safe Undo/Redo Snapshots)
+455: # =============================================================================
+456: 
+
+--- func get_active_conn_keys( (line 208) ---
+208: func get_active_conn_keys() -> Array[String]:
+209: 	var out: Array[String] = []
+210: 	for conn in active_lane_connections:
+211: 		var ckey: String = LaneConnectorAlgo.make_connection_key(
+212: 			str(conn.get("from_port_id", "")),
+213: 			int(conn.get("from_lane", 0)),
+214: 			str(conn.get("to_port_id", "")),
+215: 			int(conn.get("to_lane", 0))
+216: 		)
+217: 		out.append(ckey)
+218: 	return out
+219: 
+
+--- func reset_to_default_connections( (line 172) ---
+172: func reset_to_default_connections() -> void:
+173: 	has_manual_overrides = false
+174: 	manual_overrides.clear()
+175: 
+176: # =============================================================================
+177: # Phase 6: Port Signs (NONE / YIELD / STOP)
+178: # =============================================================================
+179: 
+
+================ grep: .port_ids across traffic/overlays/sandbox ================
+junction_control_overlay.gd:691: _header_label.text = "Control: %s (%d legs)" % [node.id, node.port_ids.size()]
+junction_control_overlay.gd:707: for pid in node.port_ids:
+junction_control_overlay.gd:922: for pid in node.port_ids:
+junction_control_overlay.gd:1065: for pid in node.port_ids:
+junction_control_overlay.gd:1205: for pid in node.port_ids:
+junction_control_overlay.gd:1642: if node.port_ids.size() < 2:
+snap_placement_sandbox.gd:407: for pid in node.port_ids:
+snap_placement_sandbox.gd:752: if node.port_ids.size() == 1:
+snap_placement_sandbox.gd:753: var port: ConnectionPort = graph.ports.get(node.port_ids[0])
+snap_placement_sandbox.gd:1695: for pid in node.port_ids:
+snap_placement_sandbox.gd:2248: for pid in node.port_ids:
+snap_placement_sandbox.gd:2798: _btn_conn_uturn.disabled = (node.port_ids.size() < 2)
+snap_placement_sandbox.gd:3235: for pid in node.port_ids:
+snap_placement_sandbox.gd:3721: if node.port_ids.size() < 2:
+
+================ grep: boundary_poly / is_compound_secondary in sandbox & overlays ================
+junction_control_overlay.gd:1167: or node.is_swallowed_by_junction
+junction_control_overlay.gd:1260: for poly in _get_node_polys(node):
+junction_control_overlay.gd:1272: for poly in _get_node_polys(node):
+junction_control_overlay.gd:1280: static func _get_node_polys(node: JunctionNode) -> Array[PackedVector2Array]:
+junction_control_overlay.gd:1283: if not node.boundary_polys.is_empty():
+junction_control_overlay.gd:1284: return node.boundary_polys
+junction_control_overlay.gd:1285: if node.boundary_poly.size() >= 3:
+junction_control_overlay.gd:1286: return [node.boundary_poly]
+junction_control_overlay.gd:1308: for poly in _get_node_polys(node):
+route_graph.gd:73: if seg.is_swallowed_by_junction or seg.t_cut_end <= seg.t_cut_start + 0.001:
+route_graph.gd:116: if node.is_swallowed_by_junction or node.is_compound_secondary():
+segment_rules_overlay.gd:521: if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
+segment_rules_overlay.gd:552: if seg == null or seg.is_swallowed_by_junction or seg.t_cut_end <= seg.t_cut_start + 0.001:
+segment_rules_overlay.gd:556: if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
+segment_rules_overlay.gd:619: if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
+snap_placement_sandbox.gd:668: if draw_seg == null or draw_seg.is_swallowed_by_junction:
+snap_placement_sandbox.gd:731: for poly in _get_node_polys(node):
+snap_placement_sandbox.gd:740: for poly in _get_node_polys(node):
+snap_placement_sandbox.gd:774: if seg == null or seg.road_type == null or seg.is_swallowed_by_junction:
+snap_placement_sandbox.gd:1057: func _get_node_polys(node: JunctionNode) -> Array[PackedVector2Array]:
+snap_placement_sandbox.gd:1060: if not node.boundary_polys.is_empty():
+snap_placement_sandbox.gd:1061: return node.boundary_polys
+snap_placement_sandbox.gd:1062: if node.boundary_poly.size() >= 3:
+snap_placement_sandbox.gd:1063: return [node.boundary_poly]
+snap_placement_sandbox.gd:1494: if n.id == _hover_junction_id and n.boundary_poly.size() >= 3:
+snap_placement_sandbox.gd:1495: for hp in _get_node_polys(n):
+snap_placement_sandbox.gd:1499: for cp in _get_node_polys(n):
+snap_placement_sandbox.gd:1542: if pnode != null and pnode.boundary_poly.size() >= 3:
+snap_placement_sandbox.gd:1543: var pp: PackedVector2Array = pnode.boundary_poly
+snap_placement_sandbox.gd:1549: if pseg != null and pseg.road_type != null and not pseg.is_swallowed_by_junction and pseg.t_cut_end > pseg.t_cut_start + 0.001:
+snap_placement_sandbox.gd:2104: for poly in _get_node_polys(node):
+snap_placement_sandbox.gd:2678: for poly in _get_node_polys(node):
+snap_placement_sandbox.gd:2704: for ppoly in _get_node_polys(pnode):
+snap_placement_sandbox.gd:2844: if node.boundary_poly.size() >= 3:
+snap_placement_sandbox.gd:2845: var min_x: float = node.boundary_poly[0].x
+snap_placement_sandbox.gd:2847: var min_y: float = node.boundary_poly[0].y
+snap_placement_sandbox.gd:2849: for i in range(1, node.boundary_poly.size()):
+snap_placement_sandbox.gd:2850: var p: Vector2 = node.boundary_poly[i]
+snap_placement_sandbox.gd:3182: for poly in _get_node_polys(node):

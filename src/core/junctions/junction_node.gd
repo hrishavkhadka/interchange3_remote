@@ -64,9 +64,19 @@ var is_swallowed_by_junction: bool = false
 var compound_cluster_id: String = ""
 var compound_host_id: String = ""
 var compound_member_ids: Array[String] = []
+var compound_internal_segment_ids: Array[String] = []
+var effective_port_ids: Array[String] = []
 
 func is_compound_secondary() -> bool:
 	return not compound_cluster_id.is_empty() and not compound_host_id.is_empty() and compound_host_id != id
+
+func is_compound_host() -> bool:
+	return not compound_cluster_id.is_empty() and compound_host_id == id and compound_member_ids.size() > 1
+
+func get_effective_port_ids() -> Array[String]:
+	if is_compound_secondary():
+		return []
+	return effective_port_ids if not effective_port_ids.is_empty() else port_ids
 
 func kind_label() -> String:
 	match kind:
@@ -399,7 +409,10 @@ func get_total_signal_cycle_sec() -> float:
 # Safely prunes deleted ports and inactive connectors from signs, always-green, and phases.
 # Regenerates default presets only if `lights_enabled == true` and `not has_custom_signal_plan`.
 func prune_control_config(valid_port_ids: Array[String] = []) -> void:
-	var check_ports: Array[String] = port_ids if valid_port_ids.is_empty() else valid_port_ids
+	# Preserve a compound secondary node's saved config non-destructively in case it un-fuses later
+	if is_compound_secondary():
+		return
+	var check_ports: Array[String] = get_effective_port_ids() if valid_port_ids.is_empty() else valid_port_ids
 	var valid_port_set: Dictionary = {}
 	for pid in check_ports:
 		valid_port_set[pid] = true

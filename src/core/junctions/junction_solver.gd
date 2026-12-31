@@ -6,6 +6,9 @@ const MAX_SHARED_SEGMENT_CUT_RATIO: float = 0.48
 const MIN_REMAINING_SEGMENT_BODY: float = 3.0
 const SPILLOVER_MARGIN_M: float = 4.0
 const SPILLOVER_CLEAR_PAST_NODE_M: float = 0.5
+const COMPOUND_MAX_NODES: int = 3
+const COMPOUND_TRIGGER_MARGIN_M: float = 3.5
+const MAX_COMPOUND_LINK_LENGTH_M: float = 36.0
 const PARALLEL_GORE_DEG: float = 4.0
 const ACUTE_GORE_DEG: float = 24.0
 const COLLINEAR_MIN_DEG: float = 162.0
@@ -269,9 +272,16 @@ static func _align_parallel_sibling_mouths(
 			if avg_out.length_squared() < 0.00001:
 				continue
 			avg_out = avg_out.normalized()
+			var avg_right: Vector2 = Geom2D.right_normal(avg_out)
 
 			var pos_a: Vector2 = a["pos_2d"]
 			var pos_b: Vector2 = b["pos_2d"]
+			var delta_pos: Vector2 = pos_b - pos_a
+			var long_sep: float = absf(delta_pos.dot(avg_out))
+			var lat_sep: float = absf(delta_pos.dot(avg_right))
+			if long_sep > 4.0 and lat_sep > (float(a["half_w"]) + float(b["half_w"]) + 3.0):
+				continue
+
 			var proj_a: float = (pos_a - anchor_2d).dot(avg_out) + cutbacks[i] * out_a.dot(avg_out)
 			var proj_b: float = (pos_b - anchor_2d).dot(avg_out) + cutbacks[j] * out_b.dot(avg_out)
 			var target_proj: float = maxf(proj_a, proj_b)
@@ -1864,10 +1874,11 @@ static func _compute_cutbacks_for_node(
 	node: JunctionNode,
 	leg_entries: Array[Dictionary],
 	corner_gaps: PackedFloat32Array,
-	max_cutbacks: PackedFloat32Array
+	max_cutbacks: PackedFloat32Array,
+	center_2d: Vector2
 ) -> Dictionary:
 	var n_legs: int = leg_entries.size()
-	var anchor_2d: Vector2 = Geom2D.xz(node.anchor_pos)
+	var anchor_2d: Vector2 = center_2d
 
 	var cutbacks: PackedFloat32Array = PackedFloat32Array()
 	cutbacks.resize(n_legs)
@@ -2036,8 +2047,351 @@ static func _compute_cutbacks_for_node(
 
 	return {
 		"cutbacks": cutbacks,
-		"pair_meta": pair_meta
+		"pair_meta": pair_meta,
+		"mouth_data": mouth_data
 	}
+
+# --- Pass 2: Deterministic Compound Cluster Detection (3-Node Cap) ---
+
+static func _node_numeric_id(nid: String) -> int:
+	var us_idx: int = nid.rfind("_")
+	if us_idx >= 0 and us_idx + 1 < nid.length():
+		var tail: String = nid.substr(us_idx + 1)
+		if tail.is_valid_int():
+			return int(tail)
+	return 2147483647
+
+static func _cmp_node_id_numeric(a: String, b: String) -> bool:
+	var na: int = _node_numeric_id(a)
+	var nb: int = _node_numeric_id(b)
+	if na != nb:
+		return na < nb
+	return a < b
+
+static func _cmp_compound_edge_desc(a: Dictionary, b: Dictionary) -> bool:
+	var sa: float = float(a.get("severity", 0.0))
+	var sb: float = float(b.get("severity", 0.0))
+	if absf(sa - sb) > 0.001:
+		return sa > sb
+	var ua: String = str(a.get("u", ""))
+	var ub: String = str(b.get("u", ""))
+	if ua != ub:
+		return _cmp_node_id_numeric(ua, ub)
+	return _cmp_node_id_numeric(str(a.get("v", "")), str(b.get("v", "")))
+
+static func _uf_find(parent: Dictionary, x: String) -> String:
+	var cur: String = x
+	while str(parent.get(cur, cur)) != cur:
+		cur = str(parent[cur])
+	var walk: String = x
+	while str(parent.get(walk, walk)) != cur:
+		var nxt: String = str(parent[walk])
+		parent[walk] = cur
+		walk = nxt
+	return cur
+
+static func _build_provisional_footprint(node: JunctionNode, mouth_data: Array[Dictionary]) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	pts.append(Geom2D.xz(node.anchor_pos))
+	for m in mouth_data:
+		pts.append(m["l_cut"])
+		pts.append(m["r_cut"])
+	if pts.size() < 3:
+		return PackedVector2Array()
+	var hull: PackedVector2Array = Geometry2D.convex_hull(pts)
+	if hull.size() >= 3 and Geometry2D.is_polygon_clockwise(hull):
+		hull.reverse()
+	return hull
+
+static func _do_provisional_footprints_collide(
+	nid_a: String,
+	nid_b: String,
+	legs_a: Array[Dictionary],
+	legs_b: Array[Dictionary],
+	mouths_a: Array[Dictionary],
+	mouths_b: Array[Dictionary],
+	cuts_a: PackedFloat32Array,
+	cuts_b: PackedFloat32Array,
+	hull_a: PackedVector2Array,
+	hull_b: PackedVector2Array
+) -> bool:
+	# 1. Convex-hull overlap check (catches slanted side legs encroaching into neighbor junction box)
+	if hull_a.size() >= 3 and hull_b.size() >= 3:
+		var inter_polys: Array[PackedVector2Array] = Geometry2D.intersect_polygons(hull_a, hull_b)
+		for ip in inter_polys:
+			if ip.size() >= 3 and absf(Geom2D.signed_area(ip)) > 0.25:
+				return true
+
+	# 2. Non-shared leg mouth & 2.5m curb-stub intersection check
+	for ia in range(legs_a.size()):
+		var chain_a: Dictionary = legs_a[ia].get("chain", {})
+		var far_a: JunctionNode = chain_a.get("far_node", null)
+		if far_a != null and far_a.id == nid_b:
+			continue
+		var ma: Dictionary = mouths_a[ia]
+		var la: Vector2 = ma["l_cut"]
+		var ra: Vector2 = ma["r_cut"]
+		var stub_a: Dictionary = _sample_curb_pair_on_chain(chain_a, legs_a[ia]["seg"], legs_a[ia]["port"], cuts_a[ia] + 2.5)
+		var a_edges: Array = [[la, ra], [la, stub_a["l_pt"]], [ra, stub_a["r_pt"]]]
+
+		for ib in range(legs_b.size()):
+			var chain_b: Dictionary = legs_b[ib].get("chain", {})
+			var far_b: JunctionNode = chain_b.get("far_node", null)
+			if far_b != null and far_b.id == nid_a:
+				continue
+			var mb: Dictionary = mouths_b[ib]
+			var lb: Vector2 = mb["l_cut"]
+			var rb: Vector2 = mb["r_cut"]
+			var stub_b: Dictionary = _sample_curb_pair_on_chain(chain_b, legs_b[ib]["seg"], legs_b[ib]["port"], cuts_b[ib] + 2.5)
+			var b_edges: Array = [[lb, rb], [lb, stub_b["l_pt"]], [rb, stub_b["r_pt"]]]
+
+			for ae in a_edges:
+				for be in b_edges:
+					var ix: Dictionary = Geom2D.segments_intersect(ae[0], ae[1], be[0], be[1])
+					if bool(ix.get("hit", false)):
+						return true
+
+	return false
+
+static func _count_cluster_external_legs(
+	member_ids: Array[String],
+	leg_entries_by_node: Dictionary
+) -> int:
+	var mset: Dictionary = {}
+	for mid in member_ids:
+		mset[mid] = true
+	var ext_count: int = 0
+	for mid in member_ids:
+		var legs: Array[Dictionary] = leg_entries_by_node.get(mid, [] as Array[Dictionary])
+		for entry in legs:
+			var chain: Dictionary = entry.get("chain", {})
+			var far_node: JunctionNode = chain.get("far_node", null)
+			if far_node == null or not mset.has(far_node.id):
+				ext_count += 1
+	return ext_count
+
+static func _detect_compound_clusters(
+	active_ids: Array[String],
+	active_set: Dictionary,
+	leg_entries_by_node: Dictionary,
+	probe_cuts_by_node: Dictionary,
+	probe_max_by_node: Dictionary,
+	probe_mouths_by_node: Dictionary,
+	probe_hulls_by_node: Dictionary
+) -> Array[Array]:
+	var pair_best_sev: Dictionary = {} # "u|v" -> Dictionary{u, v, severity}
+
+	for nid_a in active_ids:
+		var legs_a: Array[Dictionary] = leg_entries_by_node[nid_a]
+		var pcuts_a: PackedFloat32Array = probe_cuts_by_node[nid_a]
+		var pmax_a: PackedFloat32Array = probe_max_by_node[nid_a]
+		var mouths_a: Array[Dictionary] = probe_mouths_by_node[nid_a]
+		var hull_a: PackedVector2Array = probe_hulls_by_node[nid_a]
+
+		for ia in range(legs_a.size()):
+			var entry_a: Dictionary = legs_a[ia]
+			var port_a: ConnectionPort = entry_a["port"]
+			var chain_a: Dictionary = entry_a.get("chain", {})
+			var far_node: JunctionNode = chain_a.get("far_node", null)
+			var far_port: ConnectionPort = chain_a.get("far_port", null)
+			if far_node == null or far_port == null or far_node.id == nid_a:
+				continue
+			if not active_set.has(far_node.id):
+				continue
+
+			var nid_b: String = far_node.id
+			var total_len: float = float(chain_a.get("total_length", 0.0))
+			if total_len > MAX_COMPOUND_LINK_LENGTH_M:
+				continue
+
+			# Trigger 1: Shared-chain cutback deficit (with starvation estimate when short stub capped Pass 1)
+			var nat_a: float = port_a.natural_cutback_dist
+			var nat_b: float = far_port.natural_cutback_dist
+			var demand_a: float = nat_a
+			if pcuts_a[ia] >= pmax_a[ia] - 0.05 and pmax_a[ia] < MAX_CUTBACK_METERS - 0.1:
+				demand_a = maxf(demand_a, float(entry_a["half_w"]) * 1.5)
+
+			var demand_b: float = nat_b
+			var legs_b: Array[Dictionary] = leg_entries_by_node[nid_b]
+			var pcuts_b: PackedFloat32Array = probe_cuts_by_node[nid_b]
+			var pmax_b: PackedFloat32Array = probe_max_by_node[nid_b]
+			for ib in range(legs_b.size()):
+				var pb: ConnectionPort = legs_b[ib]["port"]
+				if pb.id == far_port.id:
+					if pcuts_b[ib] >= pmax_b[ib] - 0.05 and pmax_b[ib] < MAX_CUTBACK_METERS - 0.1:
+						demand_b = maxf(demand_b, float(legs_b[ib]["half_w"]) * 1.5)
+					break
+
+			var deficit: float = (demand_a + demand_b + COMPOUND_TRIGGER_MARGIN_M) - total_len
+			var trigger: bool = (deficit > 0.0)
+			var severity: float = deficit if trigger else 0.0
+
+			# Trigger 2: Angled side-leg footprint/mouth encroachment (e.g. slanted nearby leg)
+			if not trigger:
+				var mouths_b: Array[Dictionary] = probe_mouths_by_node[nid_b]
+				var hull_b: PackedVector2Array = probe_hulls_by_node[nid_b]
+				if _do_provisional_footprints_collide(
+					nid_a, nid_b, legs_a, legs_b, mouths_a, mouths_b, pcuts_a, pcuts_b, hull_a, hull_b
+				):
+					trigger = true
+					severity = maxf(0.5, MAX_COMPOUND_LINK_LENGTH_M - total_len)
+
+			if not trigger:
+				continue
+
+			var u: String = nid_a if _cmp_node_id_numeric(nid_a, nid_b) else nid_b
+			var v: String = nid_b if u == nid_a else nid_a
+			var pkey: String = "%s|%s" % [u, v]
+			if not pair_best_sev.has(pkey) or severity > float((pair_best_sev[pkey] as Dictionary)["severity"]):
+				pair_best_sev[pkey] = {"u": u, "v": v, "severity": severity}
+
+	if pair_best_sev.is_empty():
+		return []
+
+	var cand_edges: Array[Dictionary] = []
+	for item in pair_best_sev.values():
+		cand_edges.append(item)
+	cand_edges.sort_custom(Callable(JunctionSolver, "_cmp_compound_edge_desc"))
+
+	# Order-invariant Union-Find with strict 3-node cap
+	var parent: Dictionary = {}
+	var comp_members: Dictionary = {} # root -> Array[String]
+	for nid in active_ids:
+		parent[nid] = nid
+		comp_members[nid] = [nid] as Array[String]
+
+	for edge in cand_edges:
+		var u: String = str(edge["u"])
+		var v: String = str(edge["v"])
+		var ru: String = _uf_find(parent, u)
+		var rv: String = _uf_find(parent, v)
+		if ru == rv:
+			continue
+		var mem_u: Array[String] = comp_members[ru]
+		var mem_v: Array[String] = comp_members[rv]
+		if mem_u.size() + mem_v.size() > COMPOUND_MAX_NODES:
+			continue
+
+		var merged: Array[String] = []
+		for m in mem_u:
+			merged.append(m)
+		for m in mem_v:
+			merged.append(m)
+		if _count_cluster_external_legs(merged, leg_entries_by_node) < 2:
+			continue
+
+		parent[rv] = ru
+		comp_members[ru] = merged
+		comp_members.erase(rv)
+
+	var clusters: Array[Array] = []
+	for root_item in comp_members.keys():
+		var members: Array[String] = comp_members[root_item]
+		if members.size() >= 2:
+			members.sort_custom(Callable(JunctionSolver, "_cmp_node_id_numeric"))
+			clusters.append(members)
+
+	return clusters
+
+static func _solve_node_geometry_and_controls(
+	node: JunctionNode,
+	graph: RoadGraph,
+	leg_entries: Array[Dictionary],
+	corner_gaps: PackedFloat32Array,
+	final_max: PackedFloat32Array,
+	center_2d: Vector2
+) -> void:
+	var n_legs: int = leg_entries.size()
+	if n_legs < 2:
+		return
+
+	var final_res: Dictionary = _compute_cutbacks_for_node(node, leg_entries, corner_gaps, final_max, center_2d)
+	var final_cuts: PackedFloat32Array = final_res["cutbacks"]
+	var pair_meta: Array[Dictionary] = final_res["pair_meta"]
+
+	var eff_pids: Array[String] = []
+	var mouth_data: Array[Dictionary] = []
+	for i in range(n_legs):
+		var port_i: ConnectionPort = leg_entries[i]["port"]
+		var seg_i: RoadSegment = leg_entries[i]["seg"]
+		var chain_i: Dictionary = leg_entries[i]["chain"]
+		eff_pids.append(port_i.id)
+		var snapped_cut: float = _snap_cutback_past_close_continuations(final_cuts[i], chain_i, final_max[i])
+		var m_info: Dictionary = _commit_port_cutback_on_chain(node, port_i, seg_i, chain_i, snapped_cut)
+		mouth_data.append(m_info)
+
+	node.effective_port_ids = eff_pids
+
+	# Step 4A: Generate cross-port lane connections + opt-in same-port U-turns
+	node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)
+
+	if not graph.is_preview_graph:
+		_resolve_lane_connection_states(node, leg_entries, mouth_data)
+
+	for i in range(n_legs):
+		var j: int = (i + 1) % n_legs
+		var ma: Dictionary = mouth_data[i]
+		var mb: Dictionary = mouth_data[j]
+		node.corner_records.append({
+			"leg_a": i,
+			"leg_b": j,
+			"corner_type": "LANE_ENVELOPE",
+			"has_apex": false,
+			"apex": Vector2.ZERO,
+			"r0_a": ma["r_cut"],
+			"l0_b": mb["l_cut"],
+			"l_cut_a": ma["l_cut"],
+			"r_cut_a": ma["r_cut"],
+			"l_cut_b": mb["l_cut"]
+		})
+
+	# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
+	if not node.all_lane_connections.is_empty():
+		var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
+			node.all_lane_connections, leg_entries, mouth_data
+		)
+		var valid_env: Array[PackedVector2Array] = []
+		for ep in env_polys:
+			if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
+				valid_env.append(ep)
+		if not valid_env.is_empty():
+			node.boundary_polys = valid_env
+			node.boundary_poly = valid_env[0]
+			node.is_degenerate = false
+			return
+
+	# Step 4C: Curb-based fallback
+	var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
+	var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
+
+	if clean_poly.size() >= 4 and Geom2D.has_self_intersection(clean_poly):
+		var straight_records: Array[Dictionary] = []
+		var straight_raw: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, straight_records, false)
+		var straight_clean: PackedVector2Array = Geom2D.clean_polygon(straight_raw, 0.04)
+		if straight_clean.size() >= 3 and not Geom2D.has_self_intersection(straight_clean):
+			clean_poly = straight_clean
+			node.corner_records = straight_records
+
+	if clean_poly.size() < 3:
+		node.is_degenerate = true
+		node.boundary_poly = clean_poly
+		if not clean_poly.is_empty():
+			node.boundary_polys = [clean_poly]
+		print("[WARN] Junction ", node.id, " has <3 boundary vertices")
+		return
+
+	var has_cross: bool = Geom2D.has_self_intersection(clean_poly)
+	var tris: PackedInt32Array = Geometry2D.triangulate_polygon(clean_poly)
+	if has_cross or tris.is_empty():
+		node.is_degenerate = true
+		var hull: PackedVector2Array = Geometry2D.convex_hull(clean_poly)
+		node.boundary_poly = hull
+		node.boundary_polys = [hull]
+		print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
+	else:
+		node.is_degenerate = false
+		node.boundary_poly = clean_poly
+		node.boundary_polys = [clean_poly]
 
 static func expand_region(seed_node_ids: Array[String], graph: RoadGraph) -> Array[String]:
 	var region_set: Dictionary = {}
@@ -2060,6 +2414,16 @@ static func expand_region(seed_node_ids: Array[String], graph: RoadGraph) -> Arr
 		if cur_node == null:
 			continue
 
+		# Always pull in all members of an existing compound cluster together
+		if not cur_node.compound_member_ids.is_empty():
+			expand_neighbors_of[cur_id] = true
+			for cmid in cur_node.compound_member_ids:
+				if not cmid.is_empty() and graph.nodes.has(cmid):
+					expand_neighbors_of[cmid] = true
+					if not region_set.has(cmid):
+						region_set[cmid] = true
+						queue.append(cmid)
+
 		var should_walk_out: bool = (
 			expand_neighbors_of.has(cur_id)
 			or cur_node.kind == JunctionNode.NodeKind.CONTINUATION
@@ -2071,7 +2435,6 @@ static func expand_region(seed_node_ids: Array[String], graph: RoadGraph) -> Arr
 			if port == null:
 				continue
 
-			# Always include any previously swallowed continuation nodes owned by this node
 			for sw_nid in port.swallowed_node_ids:
 				if not sw_nid.is_empty() and graph.nodes.has(sw_nid) and not region_set.has(sw_nid):
 					region_set[sw_nid] = true
@@ -2103,7 +2466,7 @@ static func expand_region(seed_node_ids: Array[String], graph: RoadGraph) -> Arr
 	var out: Array[String] = []
 	for nid_item in region_set.keys():
 		out.append(str(nid_item))
-	out.sort()
+	out.sort_custom(Callable(JunctionSolver, "_cmp_node_id_numeric"))
 	return out
 
 static func solve_junction(node: JunctionNode, graph: RoadGraph) -> void:
@@ -2125,12 +2488,15 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 			sorted_ids.append(nid)
 	if sorted_ids.is_empty():
 		return
-	sorted_ids.sort()
+	sorted_ids.sort_custom(Callable(JunctionSolver, "_cmp_node_id_numeric"))
 
 	# --- Step 0: Non-destructive reset of region segments, ports, and derived node state ---
 	var segs_to_reset: Dictionary = {}
 	for nid in sorted_ids:
 		var node: JunctionNode = graph.nodes[nid]
+		for isid in node.compound_internal_segment_ids:
+			if not isid.is_empty():
+				segs_to_reset[isid] = true
 		for pid in node.port_ids:
 			var port: ConnectionPort = graph.ports.get(pid)
 			if port == null:
@@ -2162,6 +2528,7 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 
 	var leg_entries_by_node: Dictionary = {}
 	var active_ids: Array[String] = []
+	var active_set: Dictionary = {}
 	var inactive_ids: Array[String] = []
 
 	for nid in sorted_ids:
@@ -2171,6 +2538,8 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 		node.compound_cluster_id = ""
 		node.compound_host_id = ""
 		node.compound_member_ids.clear()
+		node.compound_internal_segment_ids.clear()
+		node.effective_port_ids.clear()
 
 		for pid in node.port_ids:
 			var port: ConnectionPort = graph.ports.get(pid)
@@ -2193,11 +2562,17 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 		leg_entries_by_node[nid] = leg_entries
 		if node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION:
 			active_ids.append(nid)
+			active_set[nid] = true
 		else:
 			inactive_ids.append(nid)
 
-	# --- Pass 1: Independent Natural Setback Probe (order-invariant + continuation chain walking) ---
+	# --- Pass 1: Independent Natural Setback Probe (order-invariant + continuation chains) ---
 	var corner_gaps_by_node: Dictionary = {}
+	var probe_cuts_by_node: Dictionary = {}
+	var probe_max_by_node: Dictionary = {}
+	var probe_mouths_by_node: Dictionary = {}
+	var probe_hulls_by_node: Dictionary = {}
+
 	for nid in active_ids:
 		var node: JunctionNode = graph.nodes[nid]
 		var leg_entries: Array[Dictionary] = leg_entries_by_node[nid]
@@ -2223,19 +2598,102 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 				var far_cut: float = far_port.cutback_dist if far_port != null else 0.0
 				probe_max[i] = minf(MAX_CUTBACK_METERS, maxf(0.0, total_len - far_cut - MIN_REMAINING_SEGMENT_BODY))
 
-		var probe_res: Dictionary = _compute_cutbacks_for_node(node, leg_entries, corner_gaps, probe_max)
+		var probe_res: Dictionary = _compute_cutbacks_for_node(
+			node, leg_entries, corner_gaps, probe_max, Geom2D.xz(node.anchor_pos)
+		)
 		var probe_cuts: PackedFloat32Array = probe_res["cutbacks"]
+		var probe_mouths: Array[Dictionary] = probe_res["mouth_data"]
+		probe_cuts_by_node[nid] = probe_cuts
+		probe_max_by_node[nid] = probe_max
+		probe_mouths_by_node[nid] = probe_mouths
+		probe_hulls_by_node[nid] = _build_provisional_footprint(node, probe_mouths)
+
 		for i in range(n_legs):
 			var port_i: ConnectionPort = leg_entries[i]["port"]
 			var chain_i: Dictionary = leg_entries[i]["chain"]
 			var snapped: float = _snap_cutback_past_close_continuations(probe_cuts[i], chain_i, probe_max[i])
 			port_i.natural_cutback_dist = snapped
 
-	# --- Pass 3: Order-Invariant Final Solve & Chain Cutback Commit ---
+	# --- Pass 2: Deterministic Compound Cluster Detection (3-Node Cap) ---
+	var compound_clusters: Array[Array] = _detect_compound_clusters(
+		active_ids, active_set, leg_entries_by_node,
+		probe_cuts_by_node, probe_max_by_node, probe_mouths_by_node, probe_hulls_by_node
+	)
+
+	var compound_member_to_host: Dictionary = {} # member_nid -> host_nid
+	var compound_host_legs: Dictionary = {} # host_nid -> Array[Dictionary]
+	var compound_host_center: Dictionary = {} # host_nid -> Vector2
+
+	for members_raw in compound_clusters:
+		var members: Array[String] = []
+		var member_set: Dictionary = {}
+		var center_sum: Vector2 = Vector2.ZERO
+		for m_item in members_raw:
+			var mid: String = str(m_item)
+			members.append(mid)
+			member_set[mid] = true
+			center_sum += Geom2D.xz((graph.nodes[mid] as JunctionNode).anchor_pos)
+
+		var host_id: String = members[0]
+		var cluster_id: String = "compound_" + host_id
+		var host_node: JunctionNode = graph.nodes[host_id]
+		var internal_seg_set: Dictionary = {}
+		var ext_legs: Array[Dictionary] = []
+
+		for mid in members:
+			compound_member_to_host[mid] = host_id
+			var m_node: JunctionNode = graph.nodes[mid]
+			m_node.compound_cluster_id = cluster_id
+			m_node.compound_host_id = host_id
+			m_node.compound_member_ids = members.duplicate()
+
+			var m_legs: Array[Dictionary] = leg_entries_by_node[mid]
+			for entry in m_legs:
+				var port_e: ConnectionPort = entry["port"]
+				var chain_e: Dictionary = entry.get("chain", {})
+				var far_node_e: JunctionNode = chain_e.get("far_node", null)
+				if far_node_e != null and member_set.has(far_node_e.id):
+					port_e.is_compound_internal = true
+					var links: Array = chain_e.get("links", [])
+					for li in range(links.size()):
+						var link: Dictionary = links[li]
+						var stub_seg: RoadSegment = link["seg"]
+						stub_seg.is_swallowed_by_junction = true
+						stub_seg.swallowed_by_node_id = host_id
+						stub_seg.t_cut_start = 0.5
+						stub_seg.t_cut_end = 0.5
+						internal_seg_set[stub_seg.id] = true
+						if li < links.size() - 1:
+							var mid_cont: JunctionNode = link["exit_node"]
+							if mid_cont != null:
+								mid_cont.is_swallowed_by_junction = true
+				else:
+					port_e.is_compound_internal = false
+					ext_legs.append(entry)
+
+		var internal_segs: Array[String] = []
+		for sid_item in internal_seg_set.keys():
+			internal_segs.append(str(sid_item))
+		internal_segs.sort()
+		host_node.compound_internal_segment_ids = internal_segs
+
+		_sort_leg_entries_cw(ext_legs)
+		host_node.kind = JunctionNode.NodeKind.JUNCTION if ext_legs.size() >= 3 else JunctionNode.NodeKind.TRANSITION
+		compound_host_legs[host_id] = ext_legs
+		compound_host_center[host_id] = center_sum / float(members.size())
+
+	# --- Pass 3: Order-Invariant Final Solve (Single Active Nodes + Compound Hosts) ---
 	for nid in active_ids:
 		var node: JunctionNode = graph.nodes[nid]
-		var leg_entries: Array[Dictionary] = leg_entries_by_node[nid]
-		var corner_gaps: PackedFloat32Array = corner_gaps_by_node[nid]
+		if compound_member_to_host.has(nid) and str(compound_member_to_host[nid]) != nid:
+			# Compound secondary: keep boundary/connections empty, but DO NOT wipe saved user controls
+			node.effective_port_ids.clear()
+			continue
+
+		var is_compound: bool = compound_host_legs.has(nid)
+		var leg_entries: Array[Dictionary] = compound_host_legs[nid] if is_compound else leg_entries_by_node[nid]
+		var corner_gaps: PackedFloat32Array = _compute_corner_gaps(leg_entries) if is_compound else corner_gaps_by_node[nid]
+		var center_2d: Vector2 = compound_host_center[nid] if is_compound else Geom2D.xz(node.anchor_pos)
 		var n_legs: int = leg_entries.size()
 
 		var final_max: PackedFloat32Array = PackedFloat32Array()
@@ -2263,89 +2721,7 @@ static func solve_region(region_node_ids: Array[String], graph: RoadGraph) -> vo
 				var far_cut: float = far_port.cutback_dist if far_port != null else 0.0
 				final_max[i] = minf(MAX_CUTBACK_METERS, maxf(0.0, total_len - far_cut - MIN_REMAINING_SEGMENT_BODY))
 
-		var final_res: Dictionary = _compute_cutbacks_for_node(node, leg_entries, corner_gaps, final_max)
-		var final_cuts: PackedFloat32Array = final_res["cutbacks"]
-		var pair_meta: Array[Dictionary] = final_res["pair_meta"]
-
-		var mouth_data: Array[Dictionary] = []
-		for i in range(n_legs):
-			var port_i: ConnectionPort = leg_entries[i]["port"]
-			var seg_i: RoadSegment = leg_entries[i]["seg"]
-			var chain_i: Dictionary = leg_entries[i]["chain"]
-			var snapped_cut: float = _snap_cutback_past_close_continuations(final_cuts[i], chain_i, final_max[i])
-			var m_info: Dictionary = _commit_port_cutback_on_chain(node, port_i, seg_i, chain_i, snapped_cut)
-			mouth_data.append(m_info)
-
-		# Step 4A: Generate cross-port lane connections + opt-in same-port U-turns
-		node.all_lane_connections = _build_all_lane_connections(leg_entries, mouth_data, node.allow_u_turns)
-
-		if not graph.is_preview_graph:
-			_resolve_lane_connection_states(node, leg_entries, mouth_data)
-
-		for i in range(n_legs):
-			var j: int = (i + 1) % n_legs
-			var ma: Dictionary = mouth_data[i]
-			var mb: Dictionary = mouth_data[j]
-			node.corner_records.append({
-				"leg_a": i,
-				"leg_b": j,
-				"corner_type": "LANE_ENVELOPE",
-				"has_apex": false,
-				"apex": Vector2.ZERO,
-				"r0_a": ma["r_cut"],
-				"l0_b": mb["l_cut"],
-				"l_cut_a": ma["l_cut"],
-				"r_cut_a": ma["r_cut"],
-				"l_cut_b": mb["l_cut"]
-			})
-
-		# Step 4B: Build complete Lane-Envelope Junction Patch (U-turns skipped inside)
-		if not node.all_lane_connections.is_empty():
-			var env_polys: Array[PackedVector2Array] = _build_lane_envelope_polygons(
-				node.all_lane_connections, leg_entries, mouth_data
-			)
-			var valid_env: Array[PackedVector2Array] = []
-			for ep in env_polys:
-				if ep.size() >= 3 and not Geometry2D.triangulate_polygon(ep).is_empty():
-					valid_env.append(ep)
-			if not valid_env.is_empty():
-				node.boundary_polys = valid_env
-				node.boundary_poly = valid_env[0]
-				node.is_degenerate = false
-				continue
-
-		# Step 4C: Curb-based fallback
-		var raw_poly: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, node.corner_records, true)
-		var clean_poly: PackedVector2Array = Geom2D.clean_polygon(raw_poly, 0.04)
-
-		if clean_poly.size() >= 4 and Geom2D.has_self_intersection(clean_poly):
-			var straight_records: Array[Dictionary] = []
-			var straight_raw: PackedVector2Array = _assemble_boundary_polygon(mouth_data, pair_meta, straight_records, false)
-			var straight_clean: PackedVector2Array = Geom2D.clean_polygon(straight_raw, 0.04)
-			if straight_clean.size() >= 3 and not Geom2D.has_self_intersection(straight_clean):
-				clean_poly = straight_clean
-				node.corner_records = straight_records
-
-		if clean_poly.size() < 3:
-			node.is_degenerate = true
-			node.boundary_poly = clean_poly
-			if not clean_poly.is_empty():
-				node.boundary_polys = [clean_poly]
-			print("[WARN] Junction ", node.id, " has <3 boundary vertices")
-			continue
-
-		var has_cross: bool = Geom2D.has_self_intersection(clean_poly)
-		var tris: PackedInt32Array = Geometry2D.triangulate_polygon(clean_poly)
-		if has_cross or tris.is_empty():
-			node.is_degenerate = true
-			var hull: PackedVector2Array = Geometry2D.convex_hull(clean_poly)
-			node.boundary_poly = hull
-			node.boundary_polys = [hull]
-			print("[WARN] Junction ", node.id, " degenerate/self-intersecting polygon; using red convex-hull fallback")
-		else:
-			node.is_degenerate = false
-			node.boundary_poly = clean_poly
-			node.boundary_polys = [clean_poly]
+		_solve_node_geometry_and_controls(node, graph, leg_entries, corner_gaps, final_max, center_2d)
 
 	# --- Finalize ORPHAN / ENDPOINT / CONTINUATION nodes (preserving swallowed state) ---
 	for nid in inactive_ids:
@@ -2460,7 +2836,7 @@ static func _resolve_lane_connection_states(
 
 	# 6. Prune stale signs/connectors; exclude U-turns from topology signature so toggling them preserves custom light phases
 	var sig_parts: PackedStringArray = PackedStringArray()
-	for pid in node.port_ids:
+	for pid in node.get_effective_port_ids():
 		sig_parts.append("P:" + pid)
 	for conn in node.all_lane_connections:
 		if bool(conn.get("is_u_turn", false)):
