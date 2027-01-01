@@ -6,7 +6,8 @@ enum EdgeSide {
 	RIGHT
 }
 
-# Adds/removes `delta_lanes` on `side` while locking the opposite curb in place.
+# Adds/removes `delta_lanes` drivable lanes on `side` while locking the opposite curb in place.
+# Outer CURB strips stay on the outside; medians and custom widths are preserved.
 # Returns {"ok": bool, "reason": String, "actual_delta": int}.
 static func drag_edge_lanes(
 	graph: RoadGraph,
@@ -22,40 +23,53 @@ static func drag_edge_lanes(
 		return {"ok": false, "reason": "missing_segment", "actual_delta": 0}
 
 	var rt: RoadType = seg.road_type
-	var current_lanes: Array[LaneDef] = rt.lanes
-	var cur_count: int = current_lanes.size()
-	var target_count: int = maxi(1, cur_count + delta_lanes)
-	var actual_delta: int = target_count - cur_count
-	if actual_delta == 0:
-		return {"ok": false, "reason": "min_lanes_reached", "actual_delta": 0}
-
 	var new_lanes: Array[LaneDef] = []
-	for l in current_lanes:
-		var copy := LaneDef.new()
+	var drivable_count: int = 0
+	for l in rt.lanes:
+		var copy: LaneDef = LaneDef.new()
+		copy.kind = l.kind
 		copy.direction = l.direction
 		copy.width = l.width
 		new_lanes.append(copy)
+		if copy.is_drivable():
+			drivable_count += 1
+
+	if drivable_count <= 0:
+		return {"ok": false, "reason": "no_drivable_lanes", "actual_delta": 0}
+
+	var target_drivable: int = maxi(1, drivable_count + delta_lanes)
+	var actual_delta: int = target_drivable - drivable_count
+	if actual_delta == 0:
+		return {"ok": false, "reason": "min_lanes_reached", "actual_delta": 0}
 
 	var added_width: float = 0.0
 	if actual_delta > 0:
-		var template_lane: LaneDef = current_lanes[0] if side == EdgeSide.LEFT else current_lanes[cur_count - 1]
+		var edge_drivable_idx: int = _find_outer_drivable_index(new_lanes, side)
+		if edge_drivable_idx < 0:
+			return {"ok": false, "reason": "no_drivable_lanes", "actual_delta": 0}
+		var template_lane: LaneDef = new_lanes[edge_drivable_idx]
+		var insert_idx: int = edge_drivable_idx if side == EdgeSide.LEFT else edge_drivable_idx + 1
 		for _i in range(actual_delta):
-			var nl := LaneDef.new()
+			var nl: LaneDef = LaneDef.new()
+			nl.kind = LaneDef.LaneKind.DRIVABLE
 			nl.direction = template_lane.direction
 			nl.width = template_lane.width
-			if side == EdgeSide.LEFT:
-				new_lanes.insert(0, nl)
-			else:
-				new_lanes.append(nl)
+			new_lanes.insert(insert_idx, nl)
+			if side == EdgeSide.RIGHT:
+				insert_idx += 1
 			added_width += nl.width
 	else:
-		var remove_count: int = mini(-actual_delta, new_lanes.size() - 1)
+		var remove_count: int = mini(-actual_delta, drivable_count - 1)
 		actual_delta = -remove_count
 		for _i in range(remove_count):
-			var removed: LaneDef = new_lanes.pop_front() if side == EdgeSide.LEFT else new_lanes.pop_back()
+			var rm_idx: int = _find_outer_drivable_index(new_lanes, side)
+			if rm_idx < 0:
+				break
+			var removed: LaneDef = new_lanes[rm_idx]
+			new_lanes.remove_at(rm_idx)
 			added_width -= removed.width
 
-	var new_rt: RoadType = RoadType.from_lanes(rt.id, new_lanes)
+	var new_rt: RoadType = RoadType.from_lanes("", new_lanes)
 	seg.road_type = new_rt
 
 	# Opposite-edge lock: shift centerline by +0.5 * added_width for RIGHT drag, -0.5 for LEFT drag.
@@ -97,6 +111,17 @@ static func drag_edge_lanes(
 	graph.solve_dirty_junctions()
 	return {"ok": true, "reason": "ok", "actual_delta": actual_delta}
 
+static func _find_outer_drivable_index(lane_list: Array[LaneDef], side: EdgeSide) -> int:
+	if side == EdgeSide.LEFT:
+		for i in range(lane_list.size()):
+			if lane_list[i].is_drivable():
+				return i
+	else:
+		for i in range(lane_list.size() - 1, -1, -1):
+			if lane_list[i].is_drivable():
+				return i
+	return -1
+
 static func upgrade_road_type(graph: RoadGraph, seg_id: String, new_pattern: String, lane_width: float = 3.5) -> bool:
 	var seg: RoadSegment = graph.segments.get(seg_id)
 	if seg == null:
@@ -116,51 +141,21 @@ static func reverse_road_direction(graph: RoadGraph, seg_id: String) -> bool:
 		return false
 
 	var old_lanes: Array[LaneDef] = seg.road_type.lanes
-	var old_pat: String = ""
-	for l in old_lanes:
-		old_pat += "F" if l.direction == LaneDef.Direction.FORWARD else "B"
+	var old_sig: String = _lane_signature(old_lanes)
 
-	# Mirror lane order + invert F <-> B (standard road reversal for asymmetric / one-way roads)
-	var mirrored_pat: String = ""
-	var mirrored_widths: Array[float] = []
+	# Mirror lane order + invert F <-> B while preserving MEDIAN/CURB strips and widths.
+	var mirrored_lanes: Array[LaneDef] = []
 	for i in range(old_lanes.size() - 1, -1, -1):
-		var src: LaneDef = old_lanes[i]
-		mirrored_pat += "B" if src.direction == LaneDef.Direction.FORWARD else "F"
-		mirrored_widths.append(src.width)
+		mirrored_lanes.append(_clone_flipped_lane(old_lanes[i]))
 
-	var final_pat: String = mirrored_pat
-	var final_widths: Array[float] = mirrored_widths
-
-	# Symmetric two-way roads (e.g. BF, BBFF) mirror onto themselves; invert in-place instead
-	if final_pat == old_pat:
-		final_pat = ""
-		final_widths = []
+	var final_lanes: Array[LaneDef] = mirrored_lanes
+	# Symmetric two-way roads (e.g. BF, BBMFF, CBMFC) mirror onto themselves; invert in-place instead.
+	if _lane_signature(final_lanes) == old_sig:
+		final_lanes = []
 		for src in old_lanes:
-			final_pat += "B" if src.direction == LaneDef.Direction.FORWARD else "F"
-			final_widths.append(src.width)
+			final_lanes.append(_clone_flipped_lane(src))
 
-	var base_w: float = final_widths[0] if not final_widths.is_empty() else 3.5
-	var new_rt: RoadType = RoadType.from_pattern(final_pat, base_w)
-
-	# Preserve any non-uniform lane widths while recomputing offsets cleanly
-	var has_custom_widths: bool = false
-	for w in final_widths:
-		if absf(w - base_w) > 0.001:
-			has_custom_widths = true
-			break
-	if has_custom_widths and new_rt.lanes.size() == final_widths.size():
-		var total_w: float = 0.0
-		for i in range(final_widths.size()):
-			new_rt.lanes[i].width = final_widths[i]
-			total_w += final_widths[i]
-		new_rt.total_width = total_w
-		var cursor: float = -total_w * 0.5
-		for i in range(new_rt.lanes.size()):
-			var lw: float = new_rt.lanes[i].width
-			new_rt.lanes[i].lateral_offset = cursor + lw * 0.5
-			cursor += lw
-
-	seg.road_type = new_rt
+	seg.road_type = RoadType.from_lanes("", final_lanes)
 	graph.mark_segment_dirty(seg_id)
 	for pid in [seg.start_port_id, seg.end_port_id]:
 		var port: ConnectionPort = graph.ports.get(pid)
@@ -168,6 +163,22 @@ static func reverse_road_direction(graph: RoadGraph, seg_id: String) -> bool:
 			graph.mark_junction_dirty(port.node_id)
 	graph.solve_dirty_junctions()
 	return true
+
+static func _clone_flipped_lane(src: LaneDef) -> LaneDef:
+	var copy: LaneDef = LaneDef.new()
+	copy.kind = src.kind
+	copy.width = src.width
+	if src.is_drivable():
+		copy.direction = LaneDef.Direction.BACKWARD if src.direction == LaneDef.Direction.FORWARD else LaneDef.Direction.FORWARD
+	else:
+		copy.direction = LaneDef.Direction.NONE
+	return copy
+
+static func _lane_signature(lane_list: Array[LaneDef]) -> String:
+	var parts: Array[String] = []
+	for l in lane_list:
+		parts.append("%s:%.3f" % [l.token_label(), l.width])
+	return "|".join(parts)
 
 static func demolish_segment(graph: RoadGraph, seg_id: String) -> bool:
 	return graph.remove_segment(seg_id)

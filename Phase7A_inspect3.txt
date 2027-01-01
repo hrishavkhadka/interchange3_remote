@@ -1,0 +1,323 @@
+﻿
+=== UPGRADE & SEGMENT EDIT (lines 515-666) ===
+ 515: 			var edge: Dictionary = _pick_nearest_edge(hit_pos, 2.8)
+ 516: 			if edge.is_empty():
+ 517: 				print("[LANE DRAG] No road edge near cursor")
+ 518: 				return
+ 519: 			var seg_id: String = str(edge.get("seg_id", ""))
+ 520: 			var seg: RoadSegment = _graph.segments.get(seg_id)
+ 521: 			if seg == null or seg.road_type == null or seg.road_type.lanes.is_empty():
+ 522: 				return
+ 523: 			var side_enum: RoadEditOps.EdgeSide = edge.get("side", RoadEditOps.EdgeSide.RIGHT) as RoadEditOps.EdgeSide
+ 524: 			var lanes_arr: Array[LaneDef] = seg.road_type.lanes
+ 525: 			_drag_seg_id = seg_id
+ 526: 			_drag_edge_side = side_enum
+ 527: 			_drag_start_world = hit_pos
+ 528: 			_drag_outward_normal = edge.get("outward_normal", Vector3.RIGHT)
+ 529: 			_drag_template_width = lanes_arr[0].width if side_enum == RoadEditOps.EdgeSide.LEFT else lanes_arr[lanes_arr.size() - 1].width
+ 530: 			_drag_preview_delta = 0
+ 531: 			_dragging_edge = true
+ 532: 			var side_label: String = "LEFT" if side_enum == RoadEditOps.EdgeSide.LEFT else "RIGHT"
+ 533: 			print("[LANE DRAG] Started on ", seg_id, " ", side_label, " edge (width=", _drag_template_width, "m)")
+ 534: 
+ 535: 		ActiveTool.UPGRADE:
+ 536: 			var picked_u: Dictionary = _pick_nearest_segment(hit_pos)
+ 537: 			if picked_u.is_empty():
+ 538: 				return
+ 539: 			var uid: String = str(picked_u.get("seg_id", ""))
+ 540: 			_graph.push_undo_snapshot()
+ 541: 			if RoadEditOps.upgrade_road_type(_graph, uid, road_pattern, lane_width):
+ 542: 				print("[UPGRADE] ", uid, " -> pattern=", road_pattern, " | ", _graph.debug_summary())
+ 543: 				_notify_traffic_graph_changed()
+ 544: 
+ 545: 		ActiveTool.FLIP:
+ 546: 			var picked_f: Dictionary = _pick_nearest_segment(hit_pos)
+ 547: 			if picked_f.is_empty():
+ 548: 				print("[FLIP] No segment under cursor")
+ 549: 				return
+ 550: 			var fid: String = str(picked_f.get("seg_id", ""))
+ 551: 			var old_seg: RoadSegment = _graph.segments.get(fid)
+ 552: 			var old_pat: String = old_seg.road_type.pattern if (old_seg != null and old_seg.road_type != null) else "?"
+ 553: 			_graph.push_undo_snapshot()
+ 554: 			if RoadEditOps.reverse_road_direction(_graph, fid):
+ 555: 				var fseg: RoadSegment = _graph.segments.get(fid)
+ 556: 				var fpat: String = fseg.road_type.pattern if (fseg != null and fseg.road_type != null) else "?"
+ 557: 				print("[FLIP] ", fid, ": ", old_pat, " -> ", fpat, " | ", _graph.debug_summary())
+ 558: 				_notify_traffic_graph_changed()
+ 559: 
+ 560: 		ActiveTool.DEMOLISH:
+ 561: 			var picked_d: Dictionary = _pick_nearest_segment(hit_pos)
+ 562: 			if picked_d.is_empty():
+ 563: 				return
+ 564: 			var did: String = str(picked_d.get("seg_id", ""))
+ 565: 			_graph.push_undo_snapshot()
+ 566: 			if RoadEditOps.demolish_segment(_graph, did):
+ 567: 				_hover_seg_id = ""
+ 568: 				print("[DEMOLISH] Removed ", did, " | ", _graph.debug_summary())
+ 569: 				_notify_traffic_graph_changed()
+ 570: 
+ 571: func _build_lane_block_offsets(exist_rt: RoadType, new_half_w: float) -> Array[Dictionary]:
+ 572: 	var out: Array[Dictionary] = []
+ 573: 	if exist_rt == null or exist_rt.lanes.is_empty():
+ 574: 		return out
+ 575: 
+ 576: 	var exist_hw: float = exist_rt.total_width * 0.5
+ 577: 	var boundaries: Array[float] = [-exist_hw]
+ 578: 	var cursor: float = -exist_hw
+ 579: 	for l in exist_rt.lanes:
+ 580: 		cursor += l.width
+ 581: 		boundaries.append(cursor)
+ 582: 
+ 583: 	var seen: Array[float] = []
+ 584: 	var push_unique := func(val: float, tag: String) -> void:
+ 585: 		for s in seen:
+ 586: 			if absf(s - val) < 0.05:
+ 587: 				return
+ 588: 		seen.append(val)
+ 589: 		out.append({"offset": val, "tag": tag})
+ 590: 
+ 591: 	# Always include exact flush-left and flush-right border alignments (works for narrower OR wider new roads!)
+ 592: 	push_unique.call(-exist_hw + new_half_w, "LANE_FLUSH_L")
+ 593: 	push_unique.call(exist_hw - new_half_w, "LANE_FLUSH_R")
+ 594: 
+ 595: 	# Contiguous interior lane-to-lane alignments along every existing lane boundary
+ 596: 	for b in boundaries:
+ 597: 		var cand_l: float = b + new_half_w
+ 598: 		if cand_l >= -exist_hw + new_half_w - 0.05 and cand_l <= exist_hw - new_half_w + 0.05:
+ 599: 			push_unique.call(cand_l, "LANE_ALIGN")
+ 600: 		var cand_r: float = b - new_half_w
+ 601: 		if cand_r >= -exist_hw + new_half_w - 0.05 and cand_r <= exist_hw - new_half_w + 0.05:
+ 602: 			push_unique.call(cand_r, "LANE_ALIGN")
+ 603: 
+ 604: 	push_unique.call(0.0, "LANE_CENTER")
+ 605: 	return out
+ 606: 
+ 607: func _refine_lane_block_snap(snap: SnapResult, raw_hit: Vector3) -> void:
+ 608: 	_snap_align_valid = false
+ 609: 	if snap == null or snap.snap_type != SnapResult.SnapType.LANE:
+ 610: 		return
+ 611: 	var seg: RoadSegment = _graph.segments.get(snap.target_id)
+ 612: 	if seg == null or seg.road_type == null:
+ 613: 		return
+ 614: 
+ 615: 	var t_use: float = clampf(snap.curve_t, 0.0, 1.0)
+ 616: 	var start_thresh: float = maxf(0.08, seg.t_cut_start + 0.03)
+ 617: 	var end_thresh: float = minf(0.92, seg.t_cut_end - 0.03)
+ 618: 	if t_use <= start_thresh:
+ 619: 		t_use = 0.0
+ 620: 	elif t_use >= end_thresh:
+ 621: 		t_use = 1.0
+ 622: 
+ 623: 	var base_pt: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
+ 624: 	var tan_v: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t_use)
+ 625: 	var flat_tan: Vector3 = Vector3(tan_v.x, 0.0, tan_v.z)
+ 626: 	if flat_tan.length_squared() < 0.00001:
+ 627: 		return
+ 628: 	flat_tan = flat_tan.normalized()
+ 629: 	var right_v: Vector3 = flat_tan.cross(Vector3.UP).normalized()
+ 630: 
+ 631: 	var new_rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+ 632: 	var new_hw: float = new_rt.total_width * 0.5
+ 633: 	var cands: Array[Dictionary] = _build_lane_block_offsets(seg.road_type, new_hw)
+ 634: 	if cands.is_empty():
+ 635: 		return
+ 636: 
+ 637: 	var raw_lat: float = (Vector3(raw_hit.x, 0.0, raw_hit.z) - Vector3(base_pt.x, 0.0, base_pt.z)).dot(right_v)
+ 638: 	var best_off: float = float(cands[0]["offset"])
+ 639: 	var best_tag: String = str(cands[0]["tag"])
+ 640: 	var best_dist: float = absf(raw_lat - best_off)
+ 641: 	for c in cands:
+ 642: 		var coff: float = float(c["offset"])
+ 643: 		var d: float = absf(raw_lat - coff)
+ 644: 		if d < best_dist:
+ 645: 			best_dist = d
+ 646: 			best_off = coff
+ 647: 			best_tag = str(c["tag"])
+ 648: 
+ 649: 	var snapped_pt: Vector3 = base_pt + right_v * best_off
+ 650: 	snap.position = Vector3(snapped_pt.x, 0.05, snapped_pt.z)
+ 651: 	snap.curve_t = t_use
+ 652: 	snap.label = "%s(%s)" % [best_tag, seg.id]
+ 653: 
+ 654: 	_snap_align_valid = true
+ 655: 	_snap_align_left = snap.position - right_v * new_hw
+ 656: 	_snap_align_right = snap.position + right_v * new_hw
+ 657: 	_snap_align_tangent = flat_tan
+ 658: 
+ 659: func _invalidate_preview_cache() -> void:
+ 660: 	_preview_graph = null
+ 661: 	_preview_cache_key = ""
+ 662: 	_preview_affected_nodes.clear()
+ 663: 	_preview_seg_id = ""
+ 664: 	_preview_replaced_segs.clear()
+ 665: 	_preview_extra_segs.clear()
+ 666: 
+
+=== LANE_DRAG FINISH (lines 1300-1378) ===
+1300: 						hit_pos, _snap_config, _graph.get_snap_nodes(), _graph.get_snap_segments(),
+1301: 						has_prev, prev_pt, has_prev_dir, prev_dir,
+1302: 						use_guide1, _first_point_guide_dir
+1303: 					)
+1304: 					_refine_lane_block_snap(_current_snap, hit_pos)
+1305: 					print("[BUILD CLICK] dt_ms=", dt_ms, " mode=", int(placement_mode), " draft_before=", _draft_points.size(), " snap=", _current_snap.label, " pos=", _current_snap.position)
+1306: 					_handle_left_click(_current_snap.position)
+1307: 				elif _active_tool == ActiveTool.CONNECTOR:
+1308: 					_handle_connector_left_press(hit_pos)
+1309: 				elif _active_tool == ActiveTool.SIGNALS:
+1310: 					if _control_overlay != null:
+1311: 						_control_overlay.handle_left_click(hit_pos)
+1312: 				elif _active_tool == ActiveTool.RULES:
+1313: 					if _rules_overlay != null:
+1314: 						_rules_overlay.handle_left_click(hit_pos)
+1315: 				else:
+1316: 					_handle_tool_left_click(hit_pos)
+1317: 				_rebuild_visuals()
+1318: 
+1319: 		elif not b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
+1320: 			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
+1321: 				if _drag_preview_delta != 0:
+1322: 					_graph.push_undo_snapshot()
+1323: 					var res: Dictionary = RoadEditOps.drag_edge_lanes(
+1324: 						_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
+1325: 					)
+1326: 					var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
+1327: 					var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
+1328: 					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
+1329: 						" actual_delta=", int(res.get("actual_delta", 0)),
+1330: 						" pattern=", new_pat, " | ", _graph.debug_summary())
+1331: 					_notify_traffic_graph_changed()
+1332: 				else:
+1333: 					print("[LANE DRAG] No lane change (delta=0)")
+1334: 				_dragging_edge = false
+1335: 				_drag_preview_delta = 0
+1336: 				_rebuild_visuals()
+1337: 
+1338: 		elif b_event.pressed and b_event.button_index == MOUSE_BUTTON_RIGHT:
+1339: 			if _active_tool == ActiveTool.SIGNALS:
+1340: 				if _control_overlay != null:
+1341: 					_control_overlay.handle_right_click()
+1342: 				_rebuild_visuals()
+1343: 			elif _active_tool == ActiveTool.RULES:
+1344: 				if _rules_overlay != null:
+1345: 					_rules_overlay.handle_right_click()
+1346: 				_rebuild_visuals()
+1347: 			elif _active_tool == ActiveTool.CONNECTOR:
+1348: 				if _dragging_connector:
+1349: 					_cancel_connector_drag()
+1350: 					print("[CONNECTOR] Drag cancelled")
+1351: 				elif not _edit_junction_id.is_empty():
+1352: 					_edit_junction_id = ""
+1353: 					_hover_lane_node.clear()
+1354: 					_hover_connector.clear()
+1355: 					_sync_connector_panel()
+1356: 					print("[CONNECTOR] Deselected junction")
+1357: 				_rebuild_visuals()
+1358: 			elif _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
+1359: 				_dragging_edge = false
+1360: 				_drag_preview_delta = 0
+1361: 				print("[LANE DRAG] Cancelled")
+1362: 				_rebuild_visuals()
+1363: 			elif _active_tool == ActiveTool.BUILD and _draft_points.size() > 0:
+1364: 				if _draft_points.size() == 1 or placement_mode == BezierPlacement.PlacementMode.STRAIGHT:
+1365: 					_draft_points.clear()
+1366: 					_first_point_guided = false
+1367: 					_draft_start_snap = null
+1368: 					print("[BUILD] Cancelled active placement")
+1369: 				else:
+1370: 					_draft_points.pop_back()
+1371: 					if _draft_points.is_empty():
+1372: 						_first_point_guided = false
+1373: 						_draft_start_snap = null
+1374: 					print("[BUILD] Stepped back one point. Remaining draft points: ", _draft_points.size())
+1375: 				_invalidate_preview_cache()
+1376: 				_sync_tool_buttons()
+1377: 				_rebuild_visuals()
+1378: 					
+
+=== REBUILD_JUNCTION_POLYGONS (lines 2655-2740) ===
+2655: 	btn_traffic_reset.text = "Reset"
+2656: 	btn_traffic_reset.tooltip_text = "Clear vehicles, reset spawn counter, and restart traffic wave"
+2657: 	btn_traffic_reset.pressed.connect(_on_traffic_reset_pressed)
+2658: 	tr_row.add_child(btn_traffic_reset)
+2659: 
+2660: 	var btn_traffic_clear := Button.new()
+2661: 	btn_traffic_clear.focus_mode = Control.FOCUS_NONE
+2662: 	btn_traffic_clear.text = "Clear"
+2663: 	btn_traffic_clear.pressed.connect(_on_traffic_clear_pressed)
+2664: 	tr_row.add_child(btn_traffic_clear)
+2665: 	
+2666: func _rebuild_junction_polygons() -> void:
+2667: 	_poly_mesh.clear_surfaces()
+2668: 	var tri_verts: Array[Vector3] = []
+2669: 	var tri_cols: Array[Color] = []
+2670: 
+2671: 	var has_live_preview: bool = (_active_tool == ActiveTool.BUILD and _preview_graph != null and not _preview_seg_id.is_empty())
+2672: 	var is_conn_editing: bool = (_active_tool == ActiveTool.CONNECTOR and not _edit_junction_id.is_empty())
+2673: 
+2674: 	# 1. Existing graph junction asphalt fills
+2675: 	for n_item in _graph.nodes.values():
+2676: 		var node: JunctionNode = n_item
+2677: 		if has_live_preview and _preview_affected_nodes.has(node.id):
+2678: 			continue
+2679: 		var fill_col: Color = Color(0.25, 0.48, 0.78, 0.45)
+2680: 		if node.is_degenerate:
+2681: 			fill_col = Color(1.0, 0.15, 0.15, 0.55)
+2682: 		elif node.kind == JunctionNode.NodeKind.TRANSITION:
+2683: 			fill_col = Color(0.88, 0.55, 0.18, 0.42)
+2684: 
+2685: 		if is_conn_editing:
+2686: 			if node.id == _edit_junction_id:
+2687: 				fill_col = Color(0.22, 0.34, 0.52, 0.62)
+2688: 			else:
+2689: 				fill_col.a *= 0.45
+2690: 
+2691: 		var y_poly: float = 0.04
+2692: 		for poly in _get_node_polys(node):
+2693: 			if poly.size() < 3:
+2694: 				continue
+2695: 			var indices: PackedInt32Array = Geometry2D.triangulate_polygon(poly)
+2696: 			if indices.size() < 3:
+2697: 				continue
+2698: 			var idx_count: int = indices.size()
+2699: 			for i in range(0, idx_count, 3):
+2700: 				tri_verts.append(Geom2D.to_v3(poly[indices[i]], y_poly))
+2701: 				tri_verts.append(Geom2D.to_v3(poly[indices[i + 2]], y_poly))
+2702: 				tri_verts.append(Geom2D.to_v3(poly[indices[i + 1]], y_poly))
+2703: 				tri_cols.append(fill_col)
+2704: 				tri_cols.append(fill_col)
+2705: 				tri_cols.append(fill_col)
+2706: 
+2707: 	# 2. Live preview junction polygon(s)
+2708: 	if has_live_preview:
+2709: 		for pnid in _preview_affected_nodes:
+2710: 			var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
+2711: 			if pnode == null:
+2712: 				continue
+2713: 			var pfill: Color = Color(0.2, 0.92, 0.68, 0.45)
+2714: 			if pnode.is_degenerate:
+2715: 				pfill = Color(1.0, 0.18, 0.18, 0.6)
+2716: 
+2717: 			var y_prev: float = 0.045
+2718: 			for ppoly in _get_node_polys(pnode):
+2719: 				if ppoly.size() < 3:
+2720: 					continue
+2721: 				var pindices: PackedInt32Array = Geometry2D.triangulate_polygon(ppoly)
+2722: 				if pindices.size() < 3:
+2723: 					continue
+2724: 				var pcount: int = pindices.size()
+2725: 				for i in range(0, pcount, 3):
+2726: 					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i]], y_prev))
+2727: 					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 2]], y_prev))
+2728: 					tri_verts.append(Geom2D.to_v3(ppoly[pindices[i + 1]], y_prev))
+2729: 					tri_cols.append(pfill)
+2730: 					tri_cols.append(pfill)
+2731: 					tri_cols.append(pfill)
+2732: 
+2733: 	# 3. Orphan-lane warning badges on non-edited junctions (single draw call, zero overhead)
+2734: 	for n_item in _graph.nodes.values():
+2735: 		var node: JunctionNode = n_item
+2736: 		if has_live_preview and _preview_affected_nodes.has(node.id):
+2737: 			continue
+2738: 		if is_conn_editing and node.id == _edit_junction_id:
+2739: 			continue
+2740: 		if (node.kind == JunctionNode.NodeKind.JUNCTION or node.kind == JunctionNode.NodeKind.TRANSITION) and node.has_orphan_lanes():

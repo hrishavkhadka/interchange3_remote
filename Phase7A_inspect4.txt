@@ -1,0 +1,437 @@
+﻿=== SANDBOX VARS (lines 1-95) ===
+   1: extends Node3D
+   2: 
+   3: @export var road_pattern: String = "FFFFBBB"
+   4: @export var lane_width: float = 3.5
+   5: @export var placement_mode: BezierPlacement.PlacementMode = BezierPlacement.PlacementMode.S_CURVE
+   6: @export var bend_offset: float = 6.0
+   7: 
+   8: var _snap_config: SnapConfig = SnapConfig.new()
+   9: var _graph: RoadGraph = RoadGraph.new()
+  10: var _draft_points: Array[Vector3] = []
+  11: var _first_point_guided: bool = false
+  12: var _first_point_guide_dir: Vector3 = Vector3.ZERO
+  13: var _current_snap: SnapResult = SnapResult.free_point(Vector3.ZERO)
+  14: var _last_logged_snap: String = ""
+  15: 
+  16: var _line_mesh: ImmediateMesh = ImmediateMesh.new()
+  17: var _mesh_instance: MeshInstance3D = MeshInstance3D.new()
+  18: var _orbit_cam: OrbitCamera = null
+  19: var _cam_node: Camera3D = null
+  20: 
+  21: var _poly_mesh: ImmediateMesh = ImmediateMesh.new()
+  22: var _poly_mesh_instance: MeshInstance3D = MeshInstance3D.new()
+  23: var _show_junction_debug: bool = true
+  24: var _draft_start_snap: SnapResult = null
+  25: 
+  26: var _preview_graph: RoadGraph = null
+  27: var _preview_cache_key: String = ""
+  28: var _preview_replaced_segs: Array[String] = []
+  29: var _preview_extra_segs: Array[String] = []
+  30: var _preview_affected_nodes: Array[String] = []
+  31: var _preview_seg_id: String = ""
+  32: var _hover_junction_id: String = ""
+  33: 
+  34: var _last_build_click_ms: int = 0
+  35: 
+  36: var _snap_align_valid: bool = false
+  37: var _snap_align_left: Vector3 = Vector3.ZERO
+  38: var _snap_align_right: Vector3 = Vector3.ZERO
+  39: var _snap_align_tangent: Vector3 = Vector3.RIGHT
+  40: 
+  41: # UI references
+  42: var _road_panel: PanelContainer = null
+  43: var _road_tray_btn: Button = null
+  44: var _custom_pattern_edit: LineEdit = null
+  45: var _snap_panel: PanelContainer = null
+  46: var _snap_tray_btn: Button = null
+  47: var _btn_all: Button = null
+  48: var _btn_node: Button = null
+  49: var _btn_lane: Button = null
+  50: var _btn_seg: Button = null
+  51: var _btn_angle: Button = null
+  52: var _btn_guide: Button = null
+  53: 
+  54: 
+  55: enum ActiveTool {
+  56: 	BUILD,
+  57: 	LANE_DRAG,
+  58: 	UPGRADE,
+  59: 	FLIP,
+  60: 	DEMOLISH,
+  61: 	CONNECTOR,
+  62: 	SIGNALS,
+  63: 	RULES
+  64: }
+  65: 
+  66: var _active_tool: ActiveTool = ActiveTool.BUILD
+  67: var _hover_seg_id: String = ""
+  68: var _hover_edge: Dictionary = {} # {"seg_id", "side", "t", "edge_pt", "outward_normal"}
+  69: 
+  70: var _dragging_edge: bool = false
+  71: var _drag_seg_id: String = ""
+  72: var _drag_edge_side: RoadEditOps.EdgeSide = RoadEditOps.EdgeSide.RIGHT
+  73: var _drag_start_world: Vector3 = Vector3.ZERO
+  74: var _drag_outward_normal: Vector3 = Vector3.RIGHT
+  75: var _drag_template_width: float = 3.5
+  76: var _drag_preview_delta: int = 0
+  77: 
+  78: # Tools tray UI references
+  79: var _tools_panel: PanelContainer = null
+  80: var _tools_tray_btn: Button = null
+  81: var _tool_status_label: Label = null
+  82: var _btn_tool_build: Button = null
+  83: var _btn_tool_lane_drag: Button = null
+  84: var _btn_tool_upgrade: Button = null
+  85: var _btn_tool_flip: Button = null
+  86: var _btn_tool_demolish: Button = null
+  87: 
+  88: # Connector editor state & UI references (Phase 4B)
+  89: var _edit_junction_id: String = ""
+  90: var _hover_conn_junction_id: String = ""
+  91: var _hover_lane_node: Dictionary = {}
+  92: var _hover_connector: Dictionary = {}
+  93: var _dragging_connector: bool = false
+  94: var _drag_src_node: Dictionary = {}
+  95: var _drag_cursor_2d: Vector2 = Vector2.ZERO
+
+=== Line 266: func _on_apply_custom_pattern() -> void: ===
+ 266: func _on_apply_custom_pattern() -> void:
+ 267: 	var cleaned: String = _custom_pattern_edit.text.strip_edges().to_upper()
+ 268: 	if not cleaned.is_empty():
+ 269: 		road_pattern = cleaned
+ 270: 		print("[ROAD] Applied custom pattern: ", road_pattern)
+ 271: 		_rebuild_visuals()
+ 272: 		_sync_tool_buttons()
+ 273: 
+
+=== Line 667: func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void: ===
+ 667: func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
+ 668: 	if draw_seg == null or draw_seg.is_swallowed_by_junction:
+ 669: 		return
+ 670: 	var t0: float = draw_seg.t_cut_start
+ 671: 	var t1: float = draw_seg.t_cut_end
+ 672: 	if t1 <= t0 + 0.001:
+ 673: 		return
+ 674: 
+ 675: 	var p0: Vector3 = draw_seg.p0
+ 676: 	var p1: Vector3 = draw_seg.p1
+ 677: 	var p2: Vector3 = draw_seg.p2
+ 678: 	var p3: Vector3 = draw_seg.p3
+ 679: 	var rt: RoadType = draw_seg.road_type
+ 680: 	var samples: int = 28
+ 681: 
+ 682: 	var center_col: Color = Color(1.0, 0.85, 0.25, 1.0)
+ 683: 	if is_hovered:
+ 684: 		if _active_tool == ActiveTool.DEMOLISH:
+ 685: 			center_col = Color(1.0, 0.2, 0.2, 1.0)
+ 686: 		elif _active_tool == ActiveTool.UPGRADE:
+ 687: 			center_col = Color(0.4, 1.0, 0.5, 1.0)
+ 688: 		elif _active_tool == ActiveTool.FLIP:
+ 689: 			center_col = Color(1.0, 0.5, 1.0, 1.0)
+ 690: 
+ 691: 	var center_pts: PackedVector3Array = Bezier4.sample_points_range(p0, p1, p2, p3, t0, t1, samples)
+ 692: 	for i in range(samples):
+ 693: 		_add_line(center_pts[i], center_pts[i + 1], center_col)
+ 694: 
+ 695: 	if rt != null:
+ 696: 		var half_w: float = rt.total_width * 0.5
+ 697: 		var left_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, -half_w, t0, t1, samples)
+ 698: 		var right_edge: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, half_w, t0, t1, samples)
+ 699: 		var base_edge_col: Color = Color(0.85, 0.85, 0.85, 1.0)
+ 700: 		if is_hovered:
+ 701: 			base_edge_col = center_col
+ 702: 
+ 703: 		var left_col: Color = base_edge_col
+ 704: 		var right_col: Color = base_edge_col
+ 705: 		if _active_tool == ActiveTool.LANE_DRAG and not _dragging_edge and str(_hover_edge.get("seg_id", "")) == draw_seg.id:
+ 706: 			var h_side: RoadEditOps.EdgeSide = _hover_edge.get("side", RoadEditOps.EdgeSide.RIGHT) as RoadEditOps.EdgeSide
+ 707: 			if h_side == RoadEditOps.EdgeSide.LEFT:
+ 708: 				left_col = Color(0.2, 1.0, 0.4, 1.0)
+ 709: 			else:
+ 710: 				right_col = Color(0.2, 1.0, 0.4, 1.0)
+ 711: 
+ 712: 		for i in range(samples):
+ 713: 			_add_line(left_edge[i], left_edge[i + 1], left_col)
+ 714: 			_add_line(right_edge[i], right_edge[i + 1], right_col)
+ 715: 
+ 716: 		for l in rt.lanes:
+ 717: 			var lpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, l.lateral_offset, t0, t1, samples)
+ 718: 			var is_fwd: bool = (l.direction == LaneDef.Direction.FORWARD)
+ 719: 			var lcol: Color = Color(0.25, 0.82, 1.0, 1.0) if is_fwd else Color(1.0, 0.4, 0.25, 1.0)
+ 720: 			if is_hovered and _active_tool == ActiveTool.DEMOLISH:
+ 721: 				lcol = Color(1.0, 0.25, 0.25, 1.0)
+ 722: 			for i in range(samples):
+ 723: 				_add_line(lpts[i], lpts[i + 1], lcol)
+ 724: 			_draw_lane_direction_arrows(lpts, is_fwd, lcol)
+ 725: 
+
+=== Line 953: func _handle_left_click(pt: Vector3) -> void: ===
+ 953: func _handle_left_click(pt: Vector3) -> void:
+ 954: 	var clean_pt: Vector3 = Vector3(pt.x, 0.05, pt.z)
+ 955: 	if _draft_points.size() > 0:
+ 956: 		var prev: Vector3 = _draft_points[_draft_points.size() - 1]
+ 957: 		if prev.distance_to(clean_pt) < 1.5:
+ 958: 			print("[WARN] Point too close to previous point (<1.5m), ignored")
+ 959: 			return
+ 960: 
+ 961: 	if _draft_points.is_empty():
+ 962: 		_first_point_guided = false
+ 963: 		_first_point_guide_dir = Vector3.ZERO
+ 964: 		_draft_start_snap = _current_snap
+ 965: 		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE:
+ 966: 			var g_vec: Vector3 = _current_snap.guide_end - _current_snap.guide_start
+ 967: 			g_vec.y = 0.0
+ 968: 			if g_vec.length_squared() > 0.0001:
+ 969: 				_first_point_guided = true
+ 970: 				_first_point_guide_dir = g_vec.normalized()
+ 971: 				print("[GUIDE1] Captured guideline dir for 2nd point: ", _first_point_guide_dir)
+ 972: 
+ 973: 	_draft_points.append(clean_pt)
+ 974: 	var needed: int = _required_clicks_for_mode()
+ 975: 	print("[BUILD] Point ", _draft_points.size(), "/", needed, " set @ ", clean_pt)
+ 976: 
+ 977: 	if _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+ 978: 		print("[PREVIEW] Now showing SIMPLE CURVE until 3rd click")
+ 979: 	elif _draft_points.size() == 3 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
+ 980: 		print("[PREVIEW] Now showing S-CURVE until 4th click")
+ 981: 	elif _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.CURVE:
+ 982: 		print("[PREVIEW] Now showing CURVE until 3rd click")
+ 983: 
+ 984: 	if _draft_points.size() < needed:
+ 985: 		_sync_tool_buttons()
+ 986: 		return
+ 987: 
+ 988: 	var start_pos: Vector3 = _draft_points[0]
+ 989: 	var end_pos: Vector3 = _draft_points[_draft_points.size() - 1]
+ 990: 	if start_pos.distance_to(end_pos) < 1.5:
+ 991: 		print("[WARN] Segment too short (<1.5m), ignored")
+ 992: 		_draft_points.clear()
+ 993: 		_first_point_guided = false
+ 994: 		_draft_start_snap = null
+ 995: 		_invalidate_preview_cache()
+ 996: 		_sync_tool_buttons()
+ 997: 		return
+ 998: 
+ 999: 	_graph.push_undo_snapshot()
+1000: 	var split_history: Dictionary = {}
+1001: 	var start_attach: Dictionary = _resolve_endpoint_attachment(_graph, _draft_start_snap, start_pos, split_history)
+1002: 	var end_attach: Dictionary = _resolve_endpoint_attachment(_graph, _current_snap, end_pos, split_history)
+1003: 	var start_id: String = str(start_attach.get("node_id", ""))
+1004: 	var end_id: String = str(end_attach.get("node_id", ""))
+1005: 	if start_id == end_id:
+1006: 		print("[WARN] Self-loop on same node (", start_id, ") ignored")
+1007: 		_graph.undo()
+1008: 		_draft_points.clear()
+1009: 		_first_point_guided = false
+1010: 		_draft_start_snap = null
+1011: 		_invalidate_preview_cache()
+1012: 		_sync_tool_buttons()
+1013: 		return
+1014: 
+1015: 	for orig_key in split_history.keys():
+1016: 		var srec: Dictionary = split_history.get(orig_key, {})
+1017: 		print("[GRAPH] Split ", str(orig_key), " @ t=", snappedf(float(srec.get("split_t", 0.0)), 0.01),
+1018: 			" -> ", str(srec.get("node_id", "")),
+1019: 			" (", str(srec.get("left_seg_id", "")), " + ", str(srec.get("right_seg_id", "")), ")")
+1020: 
+1021: 	var final_pts: Array[Vector3] = []
+1022: 	for dp in _draft_points:
+1023: 		final_pts.append(dp)
+1024: 	final_pts[0] = start_attach.get("pos", start_pos)
+1025: 	final_pts[final_pts.size() - 1] = end_attach.get("pos", end_pos)
+1026: 
+1027: 	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+1028: 	var ctrl: Dictionary = BezierPlacement.build_from_click_points(final_pts, placement_mode, bend_offset)
+1029: 	var p0: Vector3 = ctrl.get("p0", final_pts[0])
+1030: 	var p1: Vector3 = ctrl.get("p1", final_pts[0])
+1031: 	var p2: Vector3 = ctrl.get("p2", final_pts[final_pts.size() - 1])
+1032: 	var p3: Vector3 = ctrl.get("p3", final_pts[final_pts.size() - 1])
+1033: 	print("[BUILD COMMIT] mode=", int(placement_mode), " clicks=", final_pts, " -> p0=", p0, " p1=", p1, " p2=", p2, " p3=", p3)
+1034: 
+1035: 	var seg: RoadSegment = _graph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+1036: 	if seg != null:
+1037: 		var start_node: JunctionNode = _graph.nodes.get(start_id)
+1038: 		var end_node: JunctionNode = _graph.nodes.get(end_id)
+1039: 		var s_kind: String = start_node.kind_label() if start_node != null else "?"
+1040: 		var e_kind: String = end_node.kind_label() if end_node != null else "?"
+1041: 		var off_tag: String = ""
+1042: 		if bool(start_attach.get("offset_attached", false)):
+1043: 			off_tag += " [OFFSET_START]"
+1044: 		if bool(end_attach.get("offset_attached", false)):
+1045: 			off_tag += " [OFFSET_END]"
+1046: 		print("[ATTACH] start=", str(start_attach.get("via", "?")), " end=", str(end_attach.get("via", "?")))
+1047: 		print("[GRAPH] Created ", seg.id, " (", start_id, "[", s_kind, "] -> ", end_id, "[", e_kind, "]) len=", snappedf(seg.get_length(), 0.01), "m pattern=", rt.pattern, off_tag)
+1048: 		print("[GRAPH] ", _graph.debug_summary())
+1049: 		_notify_traffic_graph_changed()
+1050: 
+1051: 	_draft_points.clear()
+1052: 	_first_point_guided = false
+1053: 	_draft_start_snap = null
+1054: 	_invalidate_preview_cache()
+1055: 	_sync_tool_buttons()
+1056: 
+
+=== Line 1379: func _refresh_live_preview() -> void: ===
+1379: func _refresh_live_preview() -> void:
+1380: 	if _active_tool != ActiveTool.BUILD or _draft_points.is_empty():
+1381: 		_invalidate_preview_cache()
+1382: 		return
+1383: 
+1384: 	var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
+1385: 	if _draft_points[0].distance_to(cursor_pt) < 1.0:
+1386: 		_invalidate_preview_cache()
+1387: 		return
+1388: 
+1389: 	var key_parts: Array[String] = [
+1390: 		str(int(placement_mode)),
+1391: 		road_pattern,
+1392: 		str(_graph.nodes.size()),
+1393: 		str(_graph.segments.size()),
+1394: 		str(_draft_points.size()),
+1395: 		"%.2f,%.2f" % [cursor_pt.x, cursor_pt.z],
+1396: 		_current_snap.label
+1397: 	]
+1398: 	for dp in _draft_points:
+1399: 		key_parts.append("%.2f,%.2f" % [dp.x, dp.z])
+1400: 	var cache_key: String = "|".join(key_parts)
+1401: 	if cache_key == _preview_cache_key and _preview_graph != null:
+1402: 		return
+1403: 
+1404: 	_preview_cache_key = cache_key
+1405: 	_preview_affected_nodes.clear()
+1406: 	_preview_seg_id = ""
+1407: 	_preview_replaced_segs.clear()
+1408: 	_preview_extra_segs.clear()
+1409: 
+1410: 	var pgraph: RoadGraph = _graph.clone_for_preview()
+1411: 	pgraph.defer_junction_solve = true
+1412: 
+1413: 	var preview_pts: Array[Vector3] = []
+1414: 	for dp in _draft_points:
+1415: 		preview_pts.append(dp)
+1416: 	preview_pts.append(cursor_pt)
+1417: 
+1418: 	var split_history: Dictionary = {}
+1419: 	var start_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _draft_start_snap, preview_pts[0], split_history)
+1420: 	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _current_snap, cursor_pt, split_history)
+1421: 	var start_id: String = str(start_attach.get("node_id", ""))
+1422: 	var end_id: String = str(end_attach.get("node_id", ""))
+1423: 	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
+1424: 		pgraph.defer_junction_solve = false
+1425: 		_preview_graph = null
+1426: 		return
+1427: 
+1428: 	preview_pts[0] = start_attach.get("pos", preview_pts[0])
+1429: 	preview_pts[preview_pts.size() - 1] = end_attach.get("pos", cursor_pt)
+1430: 
+1431: 	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+1432: 	var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
+1433: 	var p0: Vector3 = ctrl.get("p0", preview_pts[0])
+1434: 	var p1: Vector3 = ctrl.get("p1", preview_pts[0])
+1435: 	var p2: Vector3 = ctrl.get("p2", preview_pts[preview_pts.size() - 1])
+1436: 	var p3: Vector3 = ctrl.get("p3", preview_pts[preview_pts.size() - 1])
+1437: 
+1438: 	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+1439: 	if pseg == null:
+1440: 		pgraph.defer_junction_solve = false
+1441: 		_preview_graph = null
+1442: 		return
+1443: 
+1444: 	pgraph.defer_junction_solve = false
+1445: 	pgraph.solve_dirty_junctions()
+1446: 
+1447: 	_preview_graph = pgraph
+1448: 	_preview_seg_id = pseg.id
+1449: 	_preview_affected_nodes.append(start_id)
+1450: 	if not _preview_affected_nodes.has(end_id):
+1451: 		_preview_affected_nodes.append(end_id)
+1452: 
+1453: 	for orig_key in split_history.keys():
+1454: 		var orig_id: String = str(orig_key)
+1455: 		if _graph.segments.has(orig_id) and not _preview_replaced_segs.has(orig_id):
+1456: 			_preview_replaced_segs.append(orig_id)
+1457: 		var rec: Dictionary = split_history.get(orig_key, {})
+1458: 		for child_key in ["left_seg_id", "right_seg_id"]:
+1459: 			var cid: String = str(rec.get(child_key, ""))
+1460: 			if not cid.is_empty() and pgraph.segments.has(cid) and not _preview_extra_segs.has(cid):
+1461: 				_preview_extra_segs.append(cid)
+1462: 		for nkey in ["node_id", "start_node_id", "end_node_id"]:
+1463: 			var nid: String = str(rec.get(nkey, ""))
+1464: 			if not nid.is_empty() and not _preview_affected_nodes.has(nid):
+1465: 				_preview_affected_nodes.append(nid)
+1466: 
+1467: 	for rnid in JunctionSolver.expand_region(_preview_affected_nodes, pgraph):
+1468: 		if not _preview_affected_nodes.has(rnid):
+1469: 			_preview_affected_nodes.append(rnid)
+1470: 				
+1471: 				
+
+=== Line 3019: func _draw_no_lane_change_dividers(seg: RoadSegment) -> void: ===
+3019: func _draw_no_lane_change_dividers(seg: RoadSegment) -> void:
+3020: 	if seg == null or seg.road_type == null or seg.allow_lane_changes:
+3021: 		return
+3022: 	if seg.t_cut_end <= seg.t_cut_start + 0.001:
+3023: 		return
+3024: 	var lanes: Array[LaneDef] = seg.road_type.lanes
+3025: 	if lanes.size() < 2:
+3026: 		return
+3027: 	var solid_col := Color(0.98, 0.98, 1.0, 1.0)
+3028: 	var steps: int = 28
+3029: 	for i in range(lanes.size() - 1):
+3030: 		if lanes[i].direction != lanes[i + 1].direction:
+3031: 			continue
+3032: 		var div_off: float = 0.5 * (lanes[i].lateral_offset + lanes[i + 1].lateral_offset)
+3033: 		# Draw tight twin parallel white lines so the solid barrier reads clearly over dashed guides
+3034: 		for side in [-0.055, 0.055]:
+3035: 			var pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(
+3036: 				seg.p0, seg.p1, seg.p2, seg.p3, div_off + float(side), seg.t_cut_start, seg.t_cut_end, steps
+3037: 			)
+3038: 			for k in range(steps):
+3039: 				var a: Vector3 = Vector3(pts[k].x, 0.085, pts[k].z)
+3040: 				var b: Vector3 = Vector3(pts[k + 1].x, 0.085, pts[k + 1].z)
+3041: 				_add_line(a, b, solid_col)
+3042: 
+
+=== TEST API SIGNATURES ===
+--- src\core\roads\road_graph.gd ---
+func clear() -> void:
+func clear_history() -> void:
+func mark_segment_dirty(seg_id: String) -> void:
+func mark_junction_dirty(node_id: String) -> void:
+func clear_dirty() -> void:
+func ensure_node_at(pos: Vector3, merge_radius: float = 0.25) -> String:
+func add_segment_between_nodes(
+func _mark_neighbor_junctions_dirty(node_id: String) -> void:
+func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5) -> Dictionary:
+func _refresh_node_kind(node_id: String) -> void:
+func get_snap_nodes() -> Array[Dictionary]:
+func get_snap_segments() -> Array[Dictionary]:
+func push_undo_snapshot() -> void:
+func undo() -> bool:
+func redo() -> bool:
+func to_snapshot() -> Dictionary:
+func debug_summary() -> String:
+func get_segment_right_xz(seg_id: String, t: float = 0.5) -> Vector3:
+func remove_segment(seg_id: String) -> bool:
+func solve_dirty_junctions() -> void:
+func solve_all_junctions() -> void:
+func from_snapshot(snap: Dictionary, as_preview: bool = false) -> void:
+func clone_for_preview() -> RoadGraph:
+--- src\core\traffic\route_graph.gd ---
+func clear() -> void:
+func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
+func get_track(track_id: int) -> LaneTrack:
+func get_node_pos(node_id: String) -> Vector3:
+func can_reach_node(track_id: int, target_node_id: String, allow_lane_changes: bool = true) -> bool:
+func get_valid_od_pairs(allow_lane_changes: bool = true) -> Array[Dictionary]:
+func get_alternate_connectors(
+func debug_summary() -> String:
+func _build_segment_lane_change_links(seg_ids: Array[int], config: TrafficConfig) -> void:
+func _bridge_continuation_node(node: JunctionNode, config: TrafficConfig) -> void:
+func _build_junction_connectors(node: JunctionNode, config: TrafficConfig, graph: RoadGraph) -> void:
+func _link_forward(from_tid: int, to_tid: int) -> void:
+func _compute_reachability_for_node(target_node_id: String) -> void:
+func _run_reverse_bfs(target_node_id: String, include_lane_changes: bool) -> PackedByteArray:
+static func _port_lane_key(port_id: String, lane_index: int) -> String:
+static func _get_road_speed_limit(_rt: RoadType, config: TrafficConfig) -> float:

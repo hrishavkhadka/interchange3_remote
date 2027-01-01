@@ -240,8 +240,8 @@ func split_segment_at_t(seg_id: String, t: float, min_end_margin_m: float = 3.5)
 	var rt_left: RoadType = null
 	var rt_right: RoadType = null
 	if seg.road_type != null:
-		rt_left = RoadType.from_pattern(seg.road_type.pattern, seg.road_type.lane_width)
-		rt_right = RoadType.from_pattern(seg.road_type.pattern, seg.road_type.lane_width)
+		rt_left = seg.road_type.duplicate_type()
+		rt_right = seg.road_type.duplicate_type()
 
 	var left_seg := RoadSegment.new()
 	left_seg.id = left_seg_id

@@ -644,7 +644,9 @@ static func _segment_has_parallel_same_dir_lanes(seg: RoadSegment) -> bool:
 	if seg == null or seg.road_type == null or seg.road_type.lanes.size() < 2:
 		return false
 	for i in range(seg.road_type.lanes.size() - 1):
-		if seg.road_type.lanes[i].direction == seg.road_type.lanes[i + 1].direction:
+		var a: LaneDef = seg.road_type.lanes[i]
+		var b: LaneDef = seg.road_type.lanes[i + 1]
+		if a.is_drivable() and b.is_drivable() and a.direction == b.direction:
 			return true
 	return false
 

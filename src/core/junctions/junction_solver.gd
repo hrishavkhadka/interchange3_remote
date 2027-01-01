@@ -629,6 +629,8 @@ static func _apply_port_cutback(port: ConnectionPort, seg: RoadSegment, cutback_
 	port.lane_anchors.clear()
 	for lane in seg.road_type.lanes:
 		port.effective_lane_map[lane.index] = lane.index
+		if not lane.is_drivable():
+			continue
 		var lane_pos_2d: Vector2 = c_cut_2 + right_seg * lane.lateral_offset
 		var is_fwd: bool = (lane.direction == LaneDef.Direction.FORWARD)
 		var travel_dir: Vector2 = tan_2 if is_fwd else -tan_2
@@ -744,7 +746,13 @@ static func _ports_match_seamlessly_in_world(e0: Dictionary, e1: Dictionary) -> 
 		var lat0: float = lane.lateral_offset if p0.is_start else -lane.lateral_offset
 		var is_fwd0: bool = (lane.direction == LaneDef.Direction.FORWARD)
 		var is_in0: bool = (not is_fwd0) if p0.is_start else is_fwd0
-		prof0.append({"lat": lat0, "width": lane.width, "is_in": is_in0})
+		prof0.append({
+			"lat": lat0,
+			"width": lane.width,
+			"is_in": is_in0,
+			"is_drivable": lane.is_drivable(),
+			"kind": int(lane.kind)
+		})
 
 	var prof1: Array[Dictionary] = []
 	for lane_item in lanes1:
@@ -752,7 +760,13 @@ static func _ports_match_seamlessly_in_world(e0: Dictionary, e1: Dictionary) -> 
 		var lat1: float = lane.lateral_offset if p1.is_start else -lane.lateral_offset
 		var is_fwd1: bool = (lane.direction == LaneDef.Direction.FORWARD)
 		var is_in1: bool = (not is_fwd1) if p1.is_start else is_fwd1
-		prof1.append({"lat": -lat1, "width": lane.width, "is_in": is_in1})
+		prof1.append({
+			"lat": -lat1,
+			"width": lane.width,
+			"is_in": is_in1,
+			"is_drivable": lane.is_drivable(),
+			"kind": int(lane.kind)
+		})
 
 	prof0.sort_custom(Callable(JunctionSolver, "_cmp_profile_lat"))
 	prof1.sort_custom(Callable(JunctionSolver, "_cmp_profile_lat"))
@@ -764,8 +778,12 @@ static func _ports_match_seamlessly_in_world(e0: Dictionary, e1: Dictionary) -> 
 			return false
 		if absf(float(a["width"]) - float(b["width"])) > 0.05:
 			return false
-		# Seamless continuation requires incoming flow on one port to match outgoing flow on the other.
-		if bool(a["is_in"]) == bool(b["is_in"]):
+		if bool(a["is_drivable"]) != bool(b["is_drivable"]):
+			return false
+		if not bool(a["is_drivable"]):
+			if int(a["kind"]) != int(b["kind"]):
+				return false
+		elif bool(a["is_in"]) == bool(b["is_in"]):
 			return false
 
 	return true
@@ -1424,7 +1442,9 @@ static func _map_lanes_across_continuation(
 		b_info.append({
 			"idx": lb.index,
 			"pos": pos_b,
-			"travel": travel_b
+			"travel": travel_b,
+			"is_drivable": lb.is_drivable(),
+			"kind": int(lb.kind)
 		})
 
 	var used_b: Dictionary = {}
@@ -1433,6 +1453,8 @@ static func _map_lanes_across_continuation(
 		var pos_a: Vector2 = p_a + right_a * la.lateral_offset
 		var is_fwd_a: bool = (la.direction == LaneDef.Direction.FORWARD)
 		var travel_a: Vector2 = tan_a if is_fwd_a else -tan_a
+		var la_drivable: bool = la.is_drivable()
+		var la_kind: int = int(la.kind)
 
 		var best_idx: int = -1
 		var best_score: float = INF
@@ -1440,9 +1462,15 @@ static func _map_lanes_across_continuation(
 			var b_idx: int = int(bi["idx"])
 			if used_b.has(b_idx):
 				continue
-			var b_travel: Vector2 = bi["travel"]
-			if travel_a.dot(b_travel) < 0.5:
+			if bool(bi["is_drivable"]) != la_drivable:
 				continue
+			if not la_drivable:
+				if int(bi["kind"]) != la_kind:
+					continue
+			else:
+				var b_travel: Vector2 = bi["travel"]
+				if travel_a.dot(b_travel) < 0.5:
+					continue
 			var dist_ab: float = pos_a.distance_to(bi["pos"])
 			if dist_ab < best_score:
 				best_score = dist_ab
@@ -1647,10 +1675,14 @@ static func _sample_chain_mouth(
 	var far_lanes: Array = seg.road_type.lanes
 	for orig_lane_item in orig_seg.road_type.lanes:
 		var orig_lane: LaneDef = orig_lane_item
+		if not orig_lane.is_drivable():
+			continue
 		var far_idx: int = int(lane_map.get(orig_lane.index, orig_lane.index))
 		if far_idx < 0 or far_idx >= far_lanes.size():
 			continue
 		var far_lane: LaneDef = far_lanes[far_idx]
+		if not far_lane.is_drivable():
+			continue
 		var lane_pos_2d: Vector2 = c_cut_2 + right_seg * far_lane.lateral_offset
 		var is_fwd_far: bool = (far_lane.direction == LaneDef.Direction.FORWARD)
 		var travel_dir: Vector2 = tan_2 if is_fwd_far else -tan_2
@@ -1743,10 +1775,14 @@ static func _commit_port_cutback_on_chain(
 	var far_lanes: Array = target_seg.road_type.lanes
 	for orig_lane_item in orig_seg.road_type.lanes:
 		var orig_lane: LaneDef = orig_lane_item
+		if not orig_lane.is_drivable():
+			continue
 		var far_idx: int = int(port.effective_lane_map.get(orig_lane.index, orig_lane.index))
 		if far_idx < 0 or far_idx >= far_lanes.size():
 			continue
 		var far_lane: LaneDef = far_lanes[far_idx]
+		if not far_lane.is_drivable():
+			continue
 		var lane_pos_2d: Vector2 = c_cut_2 + right_seg * far_lane.lateral_offset
 		var is_fwd_far: bool = (far_lane.direction == LaneDef.Direction.FORWARD)
 		var travel_dir: Vector2 = tan_2 if is_fwd_far else -tan_2
@@ -1802,6 +1838,8 @@ static func _build_leg_entries(node: JunctionNode, graph: RoadGraph) -> Array[Di
 		var in_lane_pts: Array[Vector2] = []
 		var out_lane_pts: Array[Vector2] = []
 		for lane in seg.road_type.lanes:
+			if not lane.is_drivable():
+				continue
 			var lat_in_port: float = lane.lateral_offset if port.is_start else -lane.lateral_offset
 			var lpt: Vector2 = pos_2d + right_2d * lat_in_port
 			var is_fwd: bool = (lane.direction == LaneDef.Direction.FORWARD)

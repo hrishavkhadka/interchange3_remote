@@ -84,6 +84,8 @@ func rebuild(graph: RoadGraph, config: TrafficConfig) -> void:
 		)
 		var seg_ids: Array[int] = []
 		for lane in seg.road_type.lanes:
+			if not lane.is_drivable():
+				continue
 			var tid: int = tracks.size()
 			var tr: LaneTrack = LaneTrack.build_from_segment_lane(
 				tid, seg, lane, start_port, end_port, speed_lim, config

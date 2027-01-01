@@ -36,6 +36,8 @@ func to_snap_dict() -> Dictionary:
 	var lane_meta: Array[Dictionary] = []
 	if road_type != null:
 		for lane in road_type.lanes:
+			if not lane.is_drivable():
+				continue
 			lane_meta.append({
 				"index": lane.index,
 				"lateral_offset": lane.lateral_offset,
@@ -58,7 +60,8 @@ func to_dict() -> Dictionary:
 	if road_type != null:
 		for lane in road_type.lanes:
 			lane_list.append({
-				"dir": lane.direction_label(),
+				"dir": lane.token_label(),
+				"kind": lane.kind_label(),
 				"width": lane.width
 			})
 	return {
@@ -82,7 +85,7 @@ func to_dict() -> Dictionary:
 	}
 
 static func from_dict(d: Dictionary) -> RoadSegment:
-	var s := RoadSegment.new()
+	var s: RoadSegment = RoadSegment.new()
 	s.id = str(d.get("id", ""))
 	var rt_id: String = str(d.get("rt_id", "FF"))
 	var rt_pattern: String = str(d.get("rt_pattern", "FF"))
@@ -93,8 +96,12 @@ static func from_dict(d: Dictionary) -> RoadSegment:
 		for l_item in raw_lanes:
 			var l_dict: Dictionary = l_item
 			var ch: String = str(l_dict.get("dir", "F"))
+			var kind_str: String = str(l_dict.get("kind", ""))
 			var lw: float = float(l_dict.get("width", rt_lane_w))
-			custom_lanes.append(LaneDef.from_char(ch, lw))
+			var lane: LaneDef = LaneDef.from_char(ch, lw)
+			if not kind_str.is_empty():
+				lane.apply_kind_label(kind_str)
+			custom_lanes.append(lane)
 		s.road_type = RoadType.from_lanes(rt_id, custom_lanes)
 	else:
 		s.road_type = RoadType.from_pattern(rt_pattern, rt_lane_w)

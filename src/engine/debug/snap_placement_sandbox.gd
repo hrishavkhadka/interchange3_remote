@@ -30,6 +30,11 @@ var _preview_extra_segs: Array[String] = []
 var _preview_affected_nodes: Array[String] = []
 var _preview_seg_id: String = ""
 var _hover_junction_id: String = ""
+var _restrictions_enabled: bool = true
+var _validator_cfg: PlacementValidator.Config = PlacementValidator.Config.new()
+var _preview_validation: Dictionary = PlacementValidator.ok_result()
+var _last_edit_block_msg: String = ""
+var _btn_restrictions: Button = null
 
 var _last_build_click_ms: int = 0
 
@@ -266,10 +271,25 @@ func _on_select_pattern(pat: String) -> void:
 func _on_apply_custom_pattern() -> void:
 	var cleaned: String = _custom_pattern_edit.text.strip_edges().to_upper()
 	if not cleaned.is_empty():
-		road_pattern = cleaned
-		print("[ROAD] Applied custom pattern: ", road_pattern)
+		var rt: RoadType = RoadType.from_pattern(cleaned, lane_width)
+		road_pattern = rt.pattern
+		_custom_pattern_edit.text = road_pattern
+		_last_edit_block_msg = ""
+		_invalidate_preview_cache()
+		print("[ROAD] Applied custom pattern: ", road_pattern, " (width=", rt.total_width, "m)")
 		_rebuild_visuals()
 		_sync_tool_buttons()
+
+func _on_toggle_restrictions() -> void:
+	_restrictions_enabled = not _restrictions_enabled
+	_last_edit_block_msg = ""
+	_invalidate_preview_cache()
+	if _btn_restrictions != null:
+		_btn_restrictions.button_pressed = _restrictions_enabled
+		_btn_restrictions.text = "Rules: ON" if _restrictions_enabled else "Rules: OFF"
+	print("[VALIDATOR] Build restrictions ", "ENABLED" if _restrictions_enabled else "DISABLED")
+	_rebuild_visuals()
+	_sync_tool_buttons()
 
 func _on_toggle_all() -> void:
 	_snap_config.set_all(_btn_all.button_pressed)
@@ -526,9 +546,14 @@ func _handle_tool_left_click(hit_pos: Vector3) -> void:
 			_drag_edge_side = side_enum
 			_drag_start_world = hit_pos
 			_drag_outward_normal = edge.get("outward_normal", Vector3.RIGHT)
-			_drag_template_width = lanes_arr[0].width if side_enum == RoadEditOps.EdgeSide.LEFT else lanes_arr[lanes_arr.size() - 1].width
+			var tmpl_idx: int = RoadEditOps._find_outer_drivable_index(lanes_arr, side_enum)
+			if tmpl_idx >= 0:
+				_drag_template_width = lanes_arr[tmpl_idx].width
+			else:
+				_drag_template_width = lanes_arr[0].width if side_enum == RoadEditOps.EdgeSide.LEFT else lanes_arr[lanes_arr.size() - 1].width
 			_drag_preview_delta = 0
 			_dragging_edge = true
+			_last_edit_block_msg = ""
 			var side_label: String = "LEFT" if side_enum == RoadEditOps.EdgeSide.LEFT else "RIGHT"
 			print("[LANE DRAG] Started on ", seg_id, " ", side_label, " edge (width=", _drag_template_width, "m)")
 
@@ -537,10 +562,19 @@ func _handle_tool_left_click(hit_pos: Vector3) -> void:
 			if picked_u.is_empty():
 				return
 			var uid: String = str(picked_u.get("seg_id", ""))
+			if _restrictions_enabled:
+				var check_u: Dictionary = _validate_upgrade_preview(uid, road_pattern)
+				if not bool(check_u.get("ok", true)):
+					_last_edit_block_msg = "[BLOCKED] " + str(check_u.get("reason", "Upgrade blocked"))
+					print("[VALIDATOR] Upgrade blocked (", str(check_u.get("code", "")), "): ", str(check_u.get("reason", "")))
+					_sync_tool_buttons()
+					return
+			_last_edit_block_msg = ""
 			_graph.push_undo_snapshot()
 			if RoadEditOps.upgrade_road_type(_graph, uid, road_pattern, lane_width):
 				print("[UPGRADE] ", uid, " -> pattern=", road_pattern, " | ", _graph.debug_summary())
 				_notify_traffic_graph_changed()
+				_sync_tool_buttons()
 
 		ActiveTool.FLIP:
 			var picked_f: Dictionary = _pick_nearest_segment(hit_pos)
@@ -663,6 +697,87 @@ func _invalidate_preview_cache() -> void:
 	_preview_seg_id = ""
 	_preview_replaced_segs.clear()
 	_preview_extra_segs.clear()
+	_preview_validation = PlacementValidator.ok_result()
+
+func _is_preview_blocked() -> bool:
+	return _restrictions_enabled and not bool(_preview_validation.get("ok", true))
+
+func _collect_segment_affected_nodes(g: RoadGraph, seg_id: String) -> Array[String]:
+	var seed_nodes: Array[String] = []
+	var seg: RoadSegment = g.segments.get(seg_id)
+	if seg != null:
+		for pid in [seg.start_port_id, seg.end_port_id]:
+			var port: ConnectionPort = g.ports.get(pid)
+			if port != null and not port.node_id.is_empty() and not seed_nodes.has(port.node_id):
+				seed_nodes.append(port.node_id)
+	if seed_nodes.is_empty():
+		return seed_nodes
+	return JunctionSolver.expand_region(seed_nodes, g)
+
+func _validate_upgrade_preview(seg_id: String, new_pattern: String) -> Dictionary:
+	var pgraph: RoadGraph = _graph.clone_for_preview()
+	if not RoadEditOps.upgrade_road_type(pgraph, seg_id, new_pattern, lane_width):
+		return PlacementValidator.ok_result()
+	var affected: Array[String] = _collect_segment_affected_nodes(pgraph, seg_id)
+	return PlacementValidator.validate_segment_edit(_graph, pgraph, seg_id, affected, _validator_cfg)
+
+func _validate_lane_drag_preview(seg_id: String, side: RoadEditOps.EdgeSide, delta_lanes: int) -> Dictionary:
+	var pgraph: RoadGraph = _graph.clone_for_preview()
+	var res: Dictionary = RoadEditOps.drag_edge_lanes(pgraph, seg_id, side, delta_lanes)
+	if not bool(res.get("ok", false)):
+		return PlacementValidator.ok_result()
+	var affected: Array[String] = _collect_segment_affected_nodes(pgraph, seg_id)
+	return PlacementValidator.validate_segment_edit(_graph, pgraph, seg_id, affected, _validator_cfg)
+
+func _draw_non_drivable_strip(
+	p0: Vector3,
+	p1: Vector3,
+	p2: Vector3,
+	p3: Vector3,
+	t0: float,
+	t1: float,
+	lane: LaneDef,
+	samples: int,
+	override_col: Color = Color(0.0, 0.0, 0.0, 0.0)
+) -> void:
+	var use_override: bool = (override_col.a > 0.01)
+	var left_pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, lane.left_edge(), t0, t1, samples)
+	var right_pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, lane.right_edge(), t0, t1, samples)
+	var mid_pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, lane.lateral_offset, t0, t1, samples)
+
+	if lane.kind == LaneDef.LaneKind.MEDIAN:
+		var border_col: Color = override_col if use_override else Color(0.72, 0.76, 0.70, 1.0)
+		var fill_col: Color = override_col if use_override else Color(0.36, 0.78, 0.34, 1.0)
+		for i in range(samples):
+			_add_line(Vector3(left_pts[i].x, 0.08, left_pts[i].z), Vector3(left_pts[i + 1].x, 0.08, left_pts[i + 1].z), border_col)
+			_add_line(Vector3(right_pts[i].x, 0.08, right_pts[i].z), Vector3(right_pts[i + 1].x, 0.08, right_pts[i + 1].z), border_col)
+			_add_line(Vector3(mid_pts[i].x, 0.085, mid_pts[i].z), Vector3(mid_pts[i + 1].x, 0.085, mid_pts[i + 1].z), fill_col)
+			# Diagonal chevron hatch across the median strip
+			if (i % 2) == 0:
+				_add_line(Vector3(left_pts[i].x, 0.082, left_pts[i].z), Vector3(right_pts[i + 1].x, 0.082, right_pts[i + 1].z), fill_col)
+	else:
+		# CURB / raised outer shoulder
+		var edge_col: Color = override_col if use_override else Color(0.82, 0.84, 0.88, 1.0)
+		var gutter_col: Color = override_col if use_override else Color(0.56, 0.59, 0.65, 1.0)
+		for i in range(samples):
+			_add_line(Vector3(left_pts[i].x, 0.075, left_pts[i].z), Vector3(left_pts[i + 1].x, 0.075, left_pts[i + 1].z), edge_col)
+			_add_line(Vector3(right_pts[i].x, 0.075, right_pts[i].z), Vector3(right_pts[i + 1].x, 0.075, right_pts[i + 1].z), edge_col)
+			if (i % 3) == 0:
+				_add_line(Vector3(left_pts[i].x, 0.078, left_pts[i].z), Vector3(right_pts[i].x, 0.078, right_pts[i].z), gutter_col)
+
+func _add_error_marker(world_pos: Vector3, radius: float, col: Color) -> void:
+	var y: float = maxf(world_pos.y, 0.05) + 0.12
+	var c := Vector3(world_pos.x, y, world_pos.z)
+	_add_line(c + Vector3(-radius, 0.0, -radius), c + Vector3(radius, 0.0, radius), col)
+	_add_line(c + Vector3(-radius, 0.0, radius), c + Vector3(radius, 0.0, -radius), col)
+	var segs: int = 16
+	var ring_r: float = radius * 1.25
+	for i in range(segs):
+		var a0: float = TAU * float(i) / float(segs)
+		var a1: float = TAU * float(i + 1) / float(segs)
+		var p0 := Vector3(c.x + cos(a0) * ring_r, y, c.z + sin(a0) * ring_r)
+		var p1 := Vector3(c.x + cos(a1) * ring_r, y, c.z + sin(a1) * ring_r)
+		_add_line(p0, p1, col)
 
 func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
 	if draw_seg == null or draw_seg.is_swallowed_by_junction:
@@ -688,9 +803,17 @@ func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
 		elif _active_tool == ActiveTool.FLIP:
 			center_col = Color(1.0, 0.5, 1.0, 1.0)
 
-	var center_pts: PackedVector3Array = Bezier4.sample_points_range(p0, p1, p2, p3, t0, t1, samples)
-	for i in range(samples):
-		_add_line(center_pts[i], center_pts[i + 1], center_col)
+	var has_center_median: bool = false
+	if rt != null:
+		for l_chk in rt.lanes:
+			if l_chk.kind == LaneDef.LaneKind.MEDIAN and l_chk.left_edge() <= 0.05 and l_chk.right_edge() >= -0.05:
+				has_center_median = true
+				break
+
+	if is_hovered or not has_center_median:
+		var center_pts: PackedVector3Array = Bezier4.sample_points_range(p0, p1, p2, p3, t0, t1, samples)
+		for i in range(samples):
+			_add_line(center_pts[i], center_pts[i + 1], center_col)
 
 	if rt != null:
 		var half_w: float = rt.total_width * 0.5
@@ -713,11 +836,16 @@ func _draw_road_segment(draw_seg: RoadSegment, is_hovered: bool) -> void:
 			_add_line(left_edge[i], left_edge[i + 1], left_col)
 			_add_line(right_edge[i], right_edge[i + 1], right_col)
 
+		var demolish_hover: bool = (is_hovered and _active_tool == ActiveTool.DEMOLISH)
 		for l in rt.lanes:
+			if not l.is_drivable():
+				var ov_col: Color = Color(1.0, 0.25, 0.25, 1.0) if demolish_hover else Color(0.0, 0.0, 0.0, 0.0)
+				_draw_non_drivable_strip(p0, p1, p2, p3, t0, t1, l, samples, ov_col)
+				continue
 			var lpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0, p1, p2, p3, l.lateral_offset, t0, t1, samples)
 			var is_fwd: bool = (l.direction == LaneDef.Direction.FORWARD)
-			var lcol: Color = Color(0.25, 0.82, 1.0, 1.0) if is_fwd else Color(1.0, 0.4, 0.25, 1.0)
-			if is_hovered and _active_tool == ActiveTool.DEMOLISH:
+			var lcol: Color = Color(0.20, 0.86, 1.0, 1.0) if is_fwd else Color(1.0, 0.42, 0.22, 1.0)
+			if demolish_hover:
 				lcol = Color(1.0, 0.25, 0.25, 1.0)
 			for i in range(samples):
 				_add_line(lpts[i], lpts[i + 1], lcol)
@@ -958,6 +1086,22 @@ func _handle_left_click(pt: Vector3) -> void:
 			print("[WARN] Point too close to previous point (<1.5m), ignored")
 			return
 
+	var needed: int = _required_clicks_for_mode()
+	var is_final_click: bool = (_draft_points.size() + 1 >= needed)
+
+	# Validate candidate final curve before mutating _graph or clearing _draft_points.
+	if is_final_click and _restrictions_enabled:
+		var cand_pts: Array[Vector3] = []
+		for dp in _draft_points:
+			cand_pts.append(dp)
+		cand_pts.append(clean_pt)
+		var check_res: Dictionary = _evaluate_build_candidate(cand_pts, _current_snap)
+		if not bool(check_res.get("ok", true)):
+			_preview_validation = check_res
+			print("[VALIDATOR] Blocked: ", str(check_res.get("code", "")), " — ", str(check_res.get("reason", "")))
+			_sync_tool_buttons()
+			return
+
 	if _draft_points.is_empty():
 		_first_point_guided = false
 		_first_point_guide_dir = Vector3.ZERO
@@ -971,7 +1115,6 @@ func _handle_left_click(pt: Vector3) -> void:
 				print("[GUIDE1] Captured guideline dir for 2nd point: ", _first_point_guide_dir)
 
 	_draft_points.append(clean_pt)
-	var needed: int = _required_clicks_for_mode()
 	print("[BUILD] Point ", _draft_points.size(), "/", needed, " set @ ", clean_pt)
 
 	if _draft_points.size() == 2 and placement_mode == BezierPlacement.PlacementMode.S_CURVE:
@@ -1051,8 +1194,69 @@ func _handle_left_click(pt: Vector3) -> void:
 	_draft_points.clear()
 	_first_point_guided = false
 	_draft_start_snap = null
+	_last_edit_block_msg = ""
 	_invalidate_preview_cache()
 	_sync_tool_buttons()
+
+func _evaluate_build_candidate(cand_pts: Array[Vector3], end_snap: SnapResult) -> Dictionary:
+	var pgraph: RoadGraph = _graph.clone_for_preview()
+	pgraph.defer_junction_solve = true
+
+	var split_history: Dictionary = {}
+	var start_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _draft_start_snap, cand_pts[0], split_history)
+	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, end_snap, cand_pts[cand_pts.size() - 1], split_history)
+	var start_id: String = str(start_attach.get("node_id", ""))
+	var end_id: String = str(end_attach.get("node_id", ""))
+
+	var eval_pts: Array[Vector3] = []
+	for cp in cand_pts:
+		eval_pts.append(cp)
+	eval_pts[0] = start_attach.get("pos", eval_pts[0])
+	eval_pts[eval_pts.size() - 1] = end_attach.get("pos", eval_pts[eval_pts.size() - 1])
+
+	var rt: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+	var ctrl: Dictionary = BezierPlacement.build_from_click_points(eval_pts, placement_mode, bend_offset)
+	var p0: Vector3 = ctrl.get("p0", eval_pts[0])
+	var p1: Vector3 = ctrl.get("p1", eval_pts[0])
+	var p2: Vector3 = ctrl.get("p2", eval_pts[eval_pts.size() - 1])
+	var p3: Vector3 = ctrl.get("p3", eval_pts[eval_pts.size() - 1])
+
+	var stage1: Dictionary = PlacementValidator.validate_draft_geometry(
+		p0, p1, p2, p3, rt, start_id, end_id, _validator_cfg
+	)
+	if not bool(stage1.get("ok", true)):
+		pgraph.defer_junction_solve = false
+		return stage1
+
+	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
+	if pseg == null:
+		pgraph.defer_junction_solve = false
+		return PlacementValidator.ok_result()
+
+	pgraph.defer_junction_solve = false
+	pgraph.solve_dirty_junctions()
+
+	var affected: Array[String] = [start_id]
+	if not affected.has(end_id):
+		affected.append(end_id)
+	var extra_segs: Array[String] = []
+	for orig_key in split_history.keys():
+		var rec: Dictionary = split_history.get(orig_key, {})
+		for child_key in ["left_seg_id", "right_seg_id"]:
+			var cid: String = str(rec.get(child_key, ""))
+			if not cid.is_empty() and pgraph.segments.has(cid) and not extra_segs.has(cid):
+				extra_segs.append(cid)
+		for nkey in ["node_id", "start_node_id", "end_node_id"]:
+			var nid: String = str(rec.get(nkey, ""))
+			if not nid.is_empty() and not affected.has(nid):
+				affected.append(nid)
+	for rnid in JunctionSolver.expand_region(affected, pgraph):
+		if not affected.has(rnid):
+			affected.append(rnid)
+
+	return PlacementValidator.validate_preview_placement(
+		pgraph, pseg.id, affected, extra_segs, _validator_cfg, _graph
+	)
 
 func _get_node_polys(node: JunctionNode) -> Array[PackedVector2Array]:
 	if node == null:
@@ -1319,20 +1523,32 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif not b_event.pressed and b_event.button_index == MOUSE_BUTTON_LEFT:
 			if _active_tool == ActiveTool.LANE_DRAG and _dragging_edge:
 				if _drag_preview_delta != 0:
-					_graph.push_undo_snapshot()
-					var res: Dictionary = RoadEditOps.drag_edge_lanes(
-						_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
-					)
-					var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
-					var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
-					print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
-						" actual_delta=", int(res.get("actual_delta", 0)),
-						" pattern=", new_pat, " | ", _graph.debug_summary())
-					_notify_traffic_graph_changed()
+					var drag_ok: bool = true
+					if _restrictions_enabled:
+						var drag_check: Dictionary = _validate_lane_drag_preview(
+							_drag_seg_id, _drag_edge_side, _drag_preview_delta
+						)
+						if not bool(drag_check.get("ok", true)):
+							drag_ok = false
+							_last_edit_block_msg = "[BLOCKED] " + str(drag_check.get("reason", "Lane drag blocked"))
+							print("[VALIDATOR] LaneDrag blocked (", str(drag_check.get("code", "")), "): ", str(drag_check.get("reason", "")))
+					if drag_ok:
+						_last_edit_block_msg = ""
+						_graph.push_undo_snapshot()
+						var res: Dictionary = RoadEditOps.drag_edge_lanes(
+							_graph, _drag_seg_id, _drag_edge_side, _drag_preview_delta
+						)
+						var seg_after: RoadSegment = _graph.segments.get(_drag_seg_id)
+						var new_pat: String = seg_after.road_type.pattern if (seg_after != null and seg_after.road_type != null) else "?"
+						print("[LANE DRAG] Committed ", _drag_seg_id, " ok=", bool(res.get("ok", false)),
+							" actual_delta=", int(res.get("actual_delta", 0)),
+							" pattern=", new_pat, " | ", _graph.debug_summary())
+						_notify_traffic_graph_changed()
 				else:
 					print("[LANE DRAG] No lane change (delta=0)")
 				_dragging_edge = false
 				_drag_preview_delta = 0
+				_sync_tool_buttons()
 				_rebuild_visuals()
 
 		elif b_event.pressed and b_event.button_index == MOUSE_BUTTON_RIGHT:
@@ -1389,6 +1605,7 @@ func _refresh_live_preview() -> void:
 	var key_parts: Array[String] = [
 		str(int(placement_mode)),
 		road_pattern,
+		str(_restrictions_enabled),
 		str(_graph.nodes.size()),
 		str(_graph.segments.size()),
 		str(_draft_points.size()),
@@ -1398,7 +1615,7 @@ func _refresh_live_preview() -> void:
 	for dp in _draft_points:
 		key_parts.append("%.2f,%.2f" % [dp.x, dp.z])
 	var cache_key: String = "|".join(key_parts)
-	if cache_key == _preview_cache_key and _preview_graph != null:
+	if cache_key == _preview_cache_key and (_preview_graph != null or _is_preview_blocked()):
 		return
 
 	_preview_cache_key = cache_key
@@ -1406,6 +1623,7 @@ func _refresh_live_preview() -> void:
 	_preview_seg_id = ""
 	_preview_replaced_segs.clear()
 	_preview_extra_segs.clear()
+	_preview_validation = PlacementValidator.ok_result()
 
 	var pgraph: RoadGraph = _graph.clone_for_preview()
 	pgraph.defer_junction_solve = true
@@ -1420,10 +1638,6 @@ func _refresh_live_preview() -> void:
 	var end_attach: Dictionary = _resolve_endpoint_attachment(pgraph, _current_snap, cursor_pt, split_history)
 	var start_id: String = str(start_attach.get("node_id", ""))
 	var end_id: String = str(end_attach.get("node_id", ""))
-	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
-		pgraph.defer_junction_solve = false
-		_preview_graph = null
-		return
 
 	preview_pts[0] = start_attach.get("pos", preview_pts[0])
 	preview_pts[preview_pts.size() - 1] = end_attach.get("pos", cursor_pt)
@@ -1434,6 +1648,26 @@ func _refresh_live_preview() -> void:
 	var p1: Vector3 = ctrl.get("p1", preview_pts[0])
 	var p2: Vector3 = ctrl.get("p2", preview_pts[preview_pts.size() - 1])
 	var p3: Vector3 = ctrl.get("p3", preview_pts[preview_pts.size() - 1])
+
+	if start_id.is_empty() or end_id.is_empty() or start_id == end_id:
+		pgraph.defer_junction_solve = false
+		_preview_graph = null
+		if _restrictions_enabled and not start_id.is_empty() and start_id == end_id:
+			_preview_validation = PlacementValidator.validate_draft_geometry(
+				p0, p1, p2, p3, rt, start_id, end_id, _validator_cfg
+			)
+		return
+
+	# Stage 1: fast geometry/curvature/self-intersection check before running JunctionSolver.
+	if _restrictions_enabled:
+		var stage1: Dictionary = PlacementValidator.validate_draft_geometry(
+			p0, p1, p2, p3, rt, start_id, end_id, _validator_cfg
+		)
+		if not bool(stage1.get("ok", true)):
+			pgraph.defer_junction_solve = false
+			_preview_graph = null
+			_preview_validation = stage1
+			return
 
 	var pseg: RoadSegment = pgraph.add_segment_between_nodes(start_id, end_id, p0, p1, p2, p3, rt)
 	if pseg == null:
@@ -1467,6 +1701,12 @@ func _refresh_live_preview() -> void:
 	for rnid in JunctionSolver.expand_region(_preview_affected_nodes, pgraph):
 		if not _preview_affected_nodes.has(rnid):
 			_preview_affected_nodes.append(rnid)
+
+	# Stage 2: post-solve checks (10m dead zone, sharp angles, junction & road overlaps).
+	if _restrictions_enabled:
+		_preview_validation = PlacementValidator.validate_preview_placement(
+			pgraph, pseg.id, _preview_affected_nodes, _preview_extra_segs, _validator_cfg, _graph
+		)
 				
 				
 func _rebuild_visuals() -> void:
@@ -1541,32 +1781,45 @@ func _rebuild_visuals() -> void:
 				_add_line(prev_pts[i], prev_pts[i + 1], pcol)
 
 	if _active_tool == ActiveTool.BUILD:
+		var blocked: bool = _is_preview_blocked()
+		var err_col := Color(1.0, 0.22, 0.22, 1.0)
+		var err_edge_col := Color(1.0, 0.38, 0.38, 1.0)
+
 		if has_live_preview:
 			for pnid in _preview_affected_nodes:
 				var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
 				if pnode != null and not pnode.is_compound_secondary() and pnode.boundary_poly.size() >= 3:
-					var poutline: Color = Color(1.0, 0.2, 0.2, 1.0) if pnode.is_degenerate else Color(0.3, 1.0, 0.78, 1.0)
+					var poutline: Color = err_col if (blocked or pnode.is_degenerate) else Color(0.3, 1.0, 0.78, 1.0)
 					for pp in _get_node_polys(pnode):
 						for pi in range(pp.size()):
 							_add_line(Geom2D.to_v3(pp[pi], 0.1), Geom2D.to_v3(pp[(pi + 1) % pp.size()], 0.1), poutline)
-							
+
 			var pseg: RoadSegment = _preview_graph.segments.get(_preview_seg_id)
 			if pseg != null and pseg.road_type != null and not pseg.is_swallowed_by_junction and pseg.t_cut_end > pseg.t_cut_start + 0.001:
 				var phw: float = pseg.road_type.total_width * 0.5
 				var pcenter: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, pseg.t_cut_start, pseg.t_cut_end, 28)
 				var pleft: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, -phw, pseg.t_cut_start, pseg.t_cut_end, 28)
 				var pright: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, phw, pseg.t_cut_start, pseg.t_cut_end, 28)
+				var c_col: Color = err_col if blocked else Color(0.4, 1.0, 0.75, 1.0)
+				var e_col: Color = err_edge_col if blocked else Color(0.55, 1.0, 0.85, 1.0)
 				for i in range(28):
-					_add_line(pcenter[i], pcenter[i + 1], Color(0.4, 1.0, 0.75, 1.0))
-					_add_line(pleft[i], pleft[i + 1], Color(0.55, 1.0, 0.85, 1.0))
-					_add_line(pright[i], pright[i + 1], Color(0.55, 1.0, 0.85, 1.0))
+					_add_line(pcenter[i], pcenter[i + 1], c_col)
+					_add_line(pleft[i], pleft[i + 1], e_col)
+					_add_line(pright[i], pright[i + 1], e_col)
 				for l in pseg.road_type.lanes:
+					if not l.is_drivable():
+						_draw_non_drivable_strip(
+							pseg.p0, pseg.p1, pseg.p2, pseg.p3,
+							pseg.t_cut_start, pseg.t_cut_end, l, 28,
+							err_col if blocked else Color(0.0, 0.0, 0.0, 0.0)
+						)
+						continue
 					var plpts: PackedVector3Array = BezierPlacement.offset_curve_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, l.lateral_offset, pseg.t_cut_start, pseg.t_cut_end, 28)
-					var plcol: Color = Color(0.3, 0.9, 1.0, 1.0) if l.direction == LaneDef.Direction.FORWARD else Color(1.0, 0.55, 0.35, 1.0)
+					var plcol: Color = err_col if blocked else (Color(0.20, 0.86, 1.0, 1.0) if l.direction == LaneDef.Direction.FORWARD else Color(1.0, 0.42, 0.22, 1.0))
 					for i in range(28):
 						_add_line(plpts[i], plpts[i + 1], plcol)
 			for dp in _draft_points:
-				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
+				_add_cross(dp, 0.8, err_col if blocked else Color(0.2, 1.0, 0.4, 1.0))
 		elif _draft_points.size() > 0:
 			var preview_pts: Array[Vector3] = []
 			for dp in _draft_points:
@@ -1574,41 +1827,29 @@ func _rebuild_visuals() -> void:
 			var cursor_pt: Vector3 = Vector3(_current_snap.position.x, 0.05, _current_snap.position.z)
 			preview_pts.append(cursor_pt)
 			var ctrl: Dictionary = BezierPlacement.build_from_click_points(preview_pts, placement_mode, bend_offset)
-			var ppts: PackedVector3Array = Bezier4.sample_points(
-				ctrl.get("p0", _draft_points[0]),
-				ctrl.get("p1", _draft_points[0]),
-				ctrl.get("p2", cursor_pt),
-				ctrl.get("p3", cursor_pt),
-				28
-			)
+			var p0_d: Vector3 = ctrl.get("p0", _draft_points[0])
+			var p1_d: Vector3 = ctrl.get("p1", _draft_points[0])
+			var p2_d: Vector3 = ctrl.get("p2", cursor_pt)
+			var p3_d: Vector3 = ctrl.get("p3", cursor_pt)
+			var ppts: PackedVector3Array = Bezier4.sample_points(p0_d, p1_d, p2_d, p3_d, 28)
+			var line_c: Color = err_col if blocked else Color(0.4, 1.0, 0.75, 1.0)
 			for i in range(28):
-				_add_line(ppts[i], ppts[i + 1], Color(0.4, 1.0, 0.75, 1.0))
+				_add_line(ppts[i], ppts[i + 1], line_c)
+			if blocked:
+				var rt_d: RoadType = RoadType.from_pattern(road_pattern, lane_width)
+				var hw_d: float = rt_d.total_width * 0.5
+				var l_d: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0_d, p1_d, p2_d, p3_d, -hw_d, 0.0, 1.0, 28)
+				var r_d: PackedVector3Array = BezierPlacement.offset_curve_points_range(p0_d, p1_d, p2_d, p3_d, hw_d, 0.0, 1.0, 28)
+				for i in range(28):
+					_add_line(l_d[i], l_d[i + 1], err_edge_col)
+					_add_line(r_d[i], r_d[i + 1], err_edge_col)
 			for dp in _draft_points:
-				_add_cross(dp, 0.8, Color(0.2, 1.0, 0.4, 1.0))
+				_add_cross(dp, 0.8, err_col if blocked else Color(0.2, 1.0, 0.4, 1.0))
 
-		if _draft_points.size() > 0 and placement_mode != BezierPlacement.PlacementMode.STRAIGHT:
-			var cursor_guide: Vector3 = Vector3(_current_snap.position.x, 0.09, _current_snap.position.z)
-			var guide_col := Color(1.0, 0.9, 0.25, 1.0)
-			for di in range(_draft_points.size() - 1):
-				_add_line(_draft_points[di], _draft_points[di + 1], guide_col)
-				_add_diamond(_draft_points[di + 1], 0.55, guide_col)
-			_add_line(_draft_points[_draft_points.size() - 1], cursor_guide, guide_col)
-
-		if _snap_align_valid:
-			var acol := Color(0.25, 1.0, 0.65, 1.0)
-			var al: Vector3 = Vector3(_snap_align_left.x, 0.12, _snap_align_left.z)
-			var ar: Vector3 = Vector3(_snap_align_right.x, 0.12, _snap_align_right.z)
-			_add_line(al, ar, acol)
-			_add_line(al - _snap_align_tangent * 1.4, al + _snap_align_tangent * 1.4, acol)
-			_add_line(ar - _snap_align_tangent * 1.4, ar + _snap_align_tangent * 1.4, acol)
-
-		var snap_col: Color = _snap_color(_current_snap.snap_type)
-		_add_cross(_current_snap.position, 1.1, snap_col)
-		if _current_snap.snap_type == SnapResult.SnapType.GUIDELINE or _current_snap.snap_type == SnapResult.SnapType.ANGLE:
-			_add_line(_current_snap.guide_start, _current_snap.guide_end, snap_col)
-		elif _current_snap.snap_type == SnapResult.SnapType.ANGLE_AND_GUIDELINE:
-			_add_line(_current_snap.guide_start, _current_snap.guide_end, Color(0.9, 0.4, 1.0, 1.0))
-			_add_line(_current_snap.guide2_start, _current_snap.guide2_end, Color(1.0, 0.5, 0.15, 1.0))
+		if blocked:
+			var err_pos: Vector3 = _preview_validation.get("world_pos", _current_snap.position) as Vector3
+			_add_error_marker(err_pos, 1.6, err_col)
+		_sync_tool_buttons()
 
 	_line_mesh.surface_end()
 	_rebuild_junction_polygons()
@@ -2386,7 +2627,7 @@ func _setup_ui_trays() -> void:
 	r_min_btn.pressed.connect(_set_road_tray_minimized.bind(true))
 	r_header.add_child(r_min_btn)
 
-	var presets: Array[String] = ["F", "B", "FF", "FFFFBBB", "BF", "FFBF"]
+	var presets: Array[String] = ["F", "B", "FF", "BF", "BMF", "BBMFF", "CBMFC", "FFMFF", "FFFFBBB"]
 	for pat in presets:
 		var p_btn := Button.new()
 		p_btn.text = pat
@@ -2394,7 +2635,7 @@ func _setup_ui_trays() -> void:
 		r_vbox.add_child(p_btn)
 
 	_custom_pattern_edit = LineEdit.new()
-	_custom_pattern_edit.placeholder_text = "Custom e.g. FFB"
+	_custom_pattern_edit.placeholder_text = "e.g. BBM2.5FF, CBMFC"
 	_custom_pattern_edit.text = road_pattern
 	r_vbox.add_child(_custom_pattern_edit)
 
@@ -2402,6 +2643,19 @@ func _setup_ui_trays() -> void:
 	apply_btn.text = "Apply Custom"
 	apply_btn.pressed.connect(_on_apply_custom_pattern)
 	r_vbox.add_child(apply_btn)
+
+	var legend_items: Array[Array] = [
+		["F = Forward", Color(0.20, 0.86, 1.0, 1.0)],
+		["B = Backward", Color(1.0, 0.42, 0.22, 1.0)],
+		["M = Median (1/2W)", Color(0.36, 0.78, 0.34, 1.0)],
+		["C = Curb (1/2W)", Color(0.82, 0.84, 0.88, 1.0)]
+	]
+	for item in legend_items:
+		var lbl := Label.new()
+		lbl.text = str(item[0])
+		lbl.add_theme_color_override("font_color", item[1] as Color)
+		lbl.add_theme_font_size_override("font_size", 11)
+		r_vbox.add_child(lbl)
 
 	# --- Top-Center Tray: Edit Tools ---
 	_tools_tray_btn = Button.new()
@@ -2472,6 +2726,14 @@ func _setup_ui_trays() -> void:
 	_btn_tool_rules.toggle_mode = true
 	_btn_tool_rules.pressed.connect(_set_active_tool.bind(ActiveTool.RULES))
 	t_row.add_child(_btn_tool_rules)
+	
+	_btn_restrictions = Button.new()
+	_btn_restrictions.text = "Rules: ON" if _restrictions_enabled else "Rules: OFF"
+	_btn_restrictions.toggle_mode = true
+	_btn_restrictions.button_pressed = _restrictions_enabled
+	_btn_restrictions.tooltip_text = "Toggle build/edit placement restrictions"
+	_btn_restrictions.pressed.connect(_on_toggle_restrictions)
+	t_row.add_child(_btn_restrictions)
 
 	var t_min_btn := Button.new()
 	t_min_btn.text = "_"
@@ -2706,12 +2968,13 @@ func _rebuild_junction_polygons() -> void:
 
 	# 2. Live preview junction polygon(s)
 	if has_live_preview:
+		var prev_blocked: bool = _is_preview_blocked()
 		for pnid in _preview_affected_nodes:
 			var pnode: JunctionNode = _preview_graph.nodes.get(pnid)
 			if pnode == null:
 				continue
 			var pfill: Color = Color(0.2, 0.92, 0.68, 0.45)
-			if pnode.is_degenerate:
+			if prev_blocked or pnode.is_degenerate:
 				pfill = Color(1.0, 0.18, 0.18, 0.6)
 
 			var y_prev: float = 0.045
@@ -3027,9 +3290,11 @@ func _draw_no_lane_change_dividers(seg: RoadSegment) -> void:
 	var solid_col := Color(0.98, 0.98, 1.0, 1.0)
 	var steps: int = 28
 	for i in range(lanes.size() - 1):
+		if not lanes[i].is_drivable() or not lanes[i + 1].is_drivable():
+			continue
 		if lanes[i].direction != lanes[i + 1].direction:
 			continue
-		var div_off: float = 0.5 * (lanes[i].lateral_offset + lanes[i + 1].lateral_offset)
+		var div_off: float = lanes[i].right_edge()
 		# Draw tight twin parallel white lines so the solid barrier reads clearly over dashed guides
 		for side in [-0.055, 0.055]:
 			var pts: PackedVector3Array = BezierPlacement.offset_curve_points_range(
@@ -3135,7 +3400,22 @@ func _sync_tool_buttons() -> void:
 		_btn_tool_signals.button_pressed = (_active_tool == ActiveTool.SIGNALS)
 	if _btn_tool_rules != null:
 		_btn_tool_rules.button_pressed = (_active_tool == ActiveTool.RULES)
+	if _btn_restrictions != null:
+		_btn_restrictions.button_pressed = _restrictions_enabled
+		_btn_restrictions.text = "Rules: ON" if _restrictions_enabled else "Rules: OFF"
+
 	if _tool_status_label != null:
+		var red_col := Color(1.0, 0.35, 0.35, 1.0)
+		if _active_tool == ActiveTool.BUILD and _is_preview_blocked():
+			_tool_status_label.text = "[BLOCKED] " + str(_preview_validation.get("reason", "Invalid placement"))
+			_tool_status_label.add_theme_color_override("font_color", red_col)
+			return
+		if (_active_tool == ActiveTool.UPGRADE or _active_tool == ActiveTool.LANE_DRAG) and not _last_edit_block_msg.is_empty():
+			_tool_status_label.text = _last_edit_block_msg
+			_tool_status_label.add_theme_color_override("font_color", red_col)
+			return
+
+		_tool_status_label.remove_theme_color_override("font_color")
 		match _active_tool:
 			ActiveTool.BUILD:
 				var m_name: String = "STRAIGHT"
@@ -3165,7 +3445,7 @@ func _sync_tool_buttons() -> void:
 				_tool_status_label.text = "Active: SIGNALS & SIGNS (click Junction -> click Port Badge for Sign, click curves for Phases)"
 			ActiveTool.RULES:
 				_tool_status_label.text = "Active: RULES (click Segment icon to toggle No-Lane-Change, or click Segment to select; Right-click deselects)"
-				
+
 
 func _tool_name(tool: ActiveTool) -> String:
 	match tool:
