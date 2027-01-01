@@ -505,26 +505,34 @@ static func _check_segment_vs_roads(
 	cfg: Config,
 	issues: Array[Dictionary]
 ) -> void:
-	var vis_len: float = _visible_body_length(pseg)
-	if vis_len < 0.5:
-		return
-	var inset_m: float = minf(0.35, vis_len * 0.2)
-	var s_start: float = pseg.lut.t_to_distance(pseg.t_cut_start) + inset_m
-	var s_end: float = pseg.lut.t_to_distance(pseg.t_cut_end) - inset_m
-	if s_end <= s_start:
+	var vis_a: float = _visible_body_length(pseg)
+	if vis_a < 0.5:
 		return
 
-	var t_a0: float = pseg.lut.distance_to_t(s_start)
-	var t_a1: float = pseg.lut.distance_to_t(s_end)
-	var steps_a: int = clampi(int(ceil((s_end - s_start) / 3.0)), 8, 48)
-	var pts_a: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, t_a0, t_a1, steps_a)
 	var hw_a: float = pseg.road_type.total_width * 0.5
-	var box_a: Rect2 = _points_aabb_2d(pts_a).grow(hw_a)
+	var shrink_a: float = minf(cfg.body_overlap_clearance_m * 0.5, hw_a * 0.25)
+	var eff_hw_a: float = maxf(0.1, hw_a - shrink_a)
 
-	var p_start_port: ConnectionPort = pgraph.ports.get(pseg.start_port_id)
-	var p_end_port: ConnectionPort = pgraph.ports.get(pseg.end_port_id)
-	var start_cluster: String = _port_cluster_key(pgraph, p_start_port)
-	var end_cluster: String = _port_cluster_key(pgraph, p_end_port)
+	var base_inset_a: float = minf(0.35, vis_a * 0.2)
+	var s_a0_base: float = pseg.lut.t_to_distance(pseg.t_cut_start) + base_inset_a
+	var s_a1_base: float = pseg.lut.t_to_distance(pseg.t_cut_end) - base_inset_a
+	if s_a1_base <= s_a0_base + 0.05:
+		return
+
+	var steps_a_base: int = clampi(int(ceil((s_a1_base - s_a0_base) / 3.0)), 6, 48)
+	var quads_a_base: Array[Dictionary] = _build_ribbon_quads(
+		pseg,
+		pseg.lut.distance_to_t(s_a0_base),
+		pseg.lut.distance_to_t(s_a1_base),
+		eff_hw_a,
+		steps_a_base
+	)
+	if quads_a_base.is_empty():
+		return
+	var box_a_base: Rect2 = _quads_aabb(quads_a_base)
+
+	var p_sp: ConnectionPort = pgraph.ports.get(pseg.start_port_id)
+	var p_ep: ConnectionPort = pgraph.ports.get(pseg.end_port_id)
 
 	for s_item in pgraph.segments.values():
 		var oseg: RoadSegment = s_item
@@ -533,60 +541,177 @@ static func _check_segment_vs_roads(
 		if oseg.is_swallowed_by_junction or oseg.t_cut_end <= oseg.t_cut_start + 0.001:
 			continue
 
+		var vis_b: float = _visible_body_length(oseg)
+		if vis_b < 0.5:
+			continue
+
 		var hw_b: float = oseg.road_type.total_width * 0.5
-		var o_len: float = _visible_body_length(oseg)
-		if o_len < 0.25:
+		var shrink_b: float = minf(cfg.body_overlap_clearance_m * 0.5, hw_b * 0.25)
+		var eff_hw_b: float = maxf(0.1, hw_b - shrink_b)
+
+		var o_sp: ConnectionPort = pgraph.ports.get(oseg.start_port_id)
+		var o_ep: ConnectionPort = pgraph.ports.get(oseg.end_port_id)
+
+		# Compute miter-aware seam insets if the two segments meet at a zero-cutback CONTINUATION node.
+		var a_in0: float = base_inset_a
+		var a_in1: float = base_inset_a
+		var b_in0: float = minf(0.35, vis_b * 0.2)
+		var b_in1: float = minf(0.35, vis_b * 0.2)
+
+		var c_ss: float = _shared_continuation_inset(pgraph, p_sp, o_sp, hw_a, hw_b)
+		if c_ss > 0.0:
+			a_in0 = maxf(a_in0, minf(c_ss, vis_a * 0.35))
+			b_in0 = maxf(b_in0, minf(c_ss, vis_b * 0.35))
+		var c_se: float = _shared_continuation_inset(pgraph, p_sp, o_ep, hw_a, hw_b)
+		if c_se > 0.0:
+			a_in0 = maxf(a_in0, minf(c_se, vis_a * 0.35))
+			b_in1 = maxf(b_in1, minf(c_se, vis_b * 0.35))
+		var c_es: float = _shared_continuation_inset(pgraph, p_ep, o_sp, hw_a, hw_b)
+		if c_es > 0.0:
+			a_in1 = maxf(a_in1, minf(c_es, vis_a * 0.35))
+			b_in0 = maxf(b_in0, minf(c_es, vis_b * 0.35))
+		var c_ee: float = _shared_continuation_inset(pgraph, p_ep, o_ep, hw_a, hw_b)
+		if c_ee > 0.0:
+			a_in1 = maxf(a_in1, minf(c_ee, vis_a * 0.35))
+			b_in1 = maxf(b_in1, minf(c_ee, vis_b * 0.35))
+
+		var s_b0: float = oseg.lut.t_to_distance(oseg.t_cut_start) + b_in0
+		var s_b1: float = oseg.lut.t_to_distance(oseg.t_cut_end) - b_in1
+		if s_b1 <= s_b0 + 0.05:
 			continue
-		var steps_b: int = clampi(int(ceil(o_len / 3.5)), 6, 48)
-		var pts_b: PackedVector3Array = Bezier4.sample_points_range(
-			oseg.p0, oseg.p1, oseg.p2, oseg.p3, oseg.t_cut_start, oseg.t_cut_end, steps_b
+
+		var steps_b: int = clampi(int(ceil((s_b1 - s_b0) / 3.0)), 6, 48)
+		var quads_b: Array[Dictionary] = _build_ribbon_quads(
+			oseg,
+			oseg.lut.distance_to_t(s_b0),
+			oseg.lut.distance_to_t(s_b1),
+			eff_hw_b,
+			steps_b
 		)
-		var box_b: Rect2 = _points_aabb_2d(pts_b).grow(hw_b)
-		if not box_a.intersects(box_b):
+		if quads_b.is_empty():
+			continue
+		var box_b: Rect2 = _quads_aabb(quads_b)
+		if not box_a_base.intersects(box_b):
 			continue
 
-		var o_start_port: ConnectionPort = pgraph.ports.get(oseg.start_port_id)
-		var o_end_port: ConnectionPort = pgraph.ports.get(oseg.end_port_id)
-		var o_sc: String = _port_cluster_key(pgraph, o_start_port)
-		var o_ec: String = _port_cluster_key(pgraph, o_end_port)
-		var share_start: bool = (not start_cluster.is_empty() and (start_cluster == o_sc or start_cluster == o_ec))
-		var share_end: bool = (not end_cluster.is_empty() and (end_cluster == o_sc or end_cluster == o_ec))
-		var min_dist: float = maxf(0.2, hw_a + hw_b - cfg.body_overlap_clearance_m)
-
-		var found: bool = false
-		var hit_pos: Vector3 = Vector3.ZERO
-		for ia in range(pts_a.size()):
-			var pa3: Vector3 = pts_a[ia]
-			var approx_dist_start: float = (s_end - s_start) * (float(ia) / float(maxi(1, pts_a.size() - 1)))
-			var approx_dist_end: float = (s_end - s_start) - approx_dist_start
-			# Short mouth grace prevents false positives on valid acute ramps meeting at a shared junction.
-			if share_start and approx_dist_start < 2.5:
+		var quads_a: Array[Dictionary] = quads_a_base
+		if a_in0 > base_inset_a + 0.001 or a_in1 > base_inset_a + 0.001:
+			var s_a0_p: float = pseg.lut.t_to_distance(pseg.t_cut_start) + a_in0
+			var s_a1_p: float = pseg.lut.t_to_distance(pseg.t_cut_end) - a_in1
+			if s_a1_p <= s_a0_p + 0.05:
 				continue
-			if share_end and approx_dist_end < 2.5:
+			var steps_ap: int = clampi(int(ceil((s_a1_p - s_a0_p) / 3.0)), 6, 48)
+			quads_a = _build_ribbon_quads(
+				pseg,
+				pseg.lut.distance_to_t(s_a0_p),
+				pseg.lut.distance_to_t(s_a1_p),
+				eff_hw_a,
+				steps_ap
+			)
+			if quads_a.is_empty() or not _quads_aabb(quads_a).intersects(box_b):
 				continue
 
-			var pa2: Vector2 = Geom2D.xz(pa3)
-			for ib in range(pts_b.size() - 1):
-				var b0: Vector3 = pts_b[ib]
-				var b1: Vector3 = pts_b[ib + 1]
-				var res_d: Dictionary = _point_to_seg_closest_3d(pa2, pa3.y, b0, b1)
-				var py_b: float = float(res_d["y"])
-				if _vertical_clear(pa3.y, py_b, cfg):
+		for qa in quads_a:
+			var qba: Rect2 = qa["box"]
+			if not qba.intersects(box_b):
+				continue
+			var ya: float = float(qa["y"])
+			for qb in quads_b:
+				if not qba.intersects(qb["box"] as Rect2):
 					continue
-				if float(res_d["dist"]) < min_dist:
-					hit_pos = Vector3(
-						0.5 * (pa3.x + float(res_d["x"])),
-						0.5 * (pa3.y + py_b),
-						0.5 * (pa3.z + float(res_d["z"]))
-					)
-					found = true
-					break
-			if found:
-				break
+				var yb: float = float(qb["y"])
+				if _vertical_clear(ya, yb, cfg):
+					continue
+				if _quads_overlap_2d(qa, qb):
+					var ca: Vector2 = qa["cent"] as Vector2
+					var cb: Vector2 = qb["cent"] as Vector2
+					var hit_pos := Vector3(0.5 * (ca.x + cb.x), 0.5 * (ya + yb), 0.5 * (ca.y + cb.y))
+					_add_issue(issues, "ROAD_OVERLAP", "Overlaps existing road (%s)" % oseg.id, hit_pos)
+					return
 
-		if found:
-			_add_issue(issues, "ROAD_OVERLAP", "Overlaps existing road (%s)" % oseg.id, hit_pos)
-			return
+static func _shared_continuation_inset(
+	pgraph: RoadGraph,
+	port_a: ConnectionPort,
+	port_b: ConnectionPort,
+	hw_a: float,
+	hw_b: float
+) -> float:
+	if port_a == null or port_b == null or port_a.node_id.is_empty() or port_a.node_id != port_b.node_id:
+		return 0.0
+	var node: JunctionNode = pgraph.nodes.get(port_a.node_id)
+	if node == null or node.kind != JunctionNode.NodeKind.CONTINUATION:
+		return 0.0
+	var dot_v: float = clampf(port_a.out_dir.dot(port_b.out_dir), -1.0, 1.0)
+	var bend_rad: float = PI - acos(dot_v)
+	return maxf(0.45, maxf(hw_a, hw_b) * tan(minf(bend_rad * 0.5, 1.2)) + 0.45)
+
+static func _build_ribbon_quads(
+	seg: RoadSegment,
+	t0: float,
+	t1: float,
+	half_w: float,
+	steps: int
+) -> Array[Dictionary]:
+	var quads: Array[Dictionary] = []
+	if steps < 1 or t1 <= t0 + 0.0005:
+		return quads
+	var chord: Vector2 = Geom2D.xz(seg.p3 - seg.p0)
+	var fallback_tan: Vector2 = chord.normalized() if chord.length_squared() > 1e-6 else Vector2.RIGHT
+
+	var l_pts: PackedVector2Array = PackedVector2Array()
+	var r_pts: PackedVector2Array = PackedVector2Array()
+	var ys: PackedFloat32Array = PackedFloat32Array()
+	l_pts.resize(steps + 1)
+	r_pts.resize(steps + 1)
+	ys.resize(steps + 1)
+
+	for i in range(steps + 1):
+		var t: float = lerpf(t0, t1, float(i) / float(steps))
+		var c3: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t)
+		var c2: Vector2 = Geom2D.xz(c3)
+		var tan2: Vector2 = Geom2D.xz(Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t))
+		if tan2.length_squared() < 1e-6:
+			tan2 = fallback_tan
+		else:
+			tan2 = tan2.normalized()
+		var rn: Vector2 = Geom2D.right_normal(tan2)
+		l_pts[i] = c2 - rn * half_w
+		r_pts[i] = c2 + rn * half_w
+		ys[i] = c3.y
+
+	for i in range(steps):
+		var poly := PackedVector2Array([l_pts[i], r_pts[i], r_pts[i + 1], l_pts[i + 1]])
+		var cent: Vector2 = (l_pts[i] + r_pts[i] + r_pts[i + 1] + l_pts[i + 1]) * 0.25
+		quads.append({
+			"poly": poly,
+			"box": _poly_aabb(poly),
+			"cent": cent,
+			"y": 0.5 * (ys[i] + ys[i + 1])
+		})
+	return quads
+
+static func _quads_aabb(quads: Array[Dictionary]) -> Rect2:
+	if quads.is_empty():
+		return Rect2()
+	var box: Rect2 = quads[0]["box"]
+	for i in range(1, quads.size()):
+		box = box.merge(quads[i]["box"] as Rect2)
+	return box
+
+static func _quads_overlap_2d(qa: Dictionary, qb: Dictionary) -> bool:
+	var pa: PackedVector2Array = qa["poly"]
+	var pb: PackedVector2Array = qb["poly"]
+	for i in range(4):
+		var a0: Vector2 = pa[i]
+		var a1: Vector2 = pa[(i + 1) % 4]
+		for j in range(4):
+			if _segs_intersect_2d(a0, a1, pb[j], pb[(j + 1) % 4]):
+				return true
+	if Geometry2D.is_point_in_polygon(qa["cent"] as Vector2, pb):
+		return true
+	if Geometry2D.is_point_in_polygon(qb["cent"] as Vector2, pa):
+		return true
+	return false
 
 static func _check_junctions_vs_roads(
 	pgraph: RoadGraph,

@@ -1,0 +1,1204 @@
+﻿=== src\core\roads\placement_validator.gd ===
+   1: class_name PlacementValidator
+   2: extends RefCounted
+   3: 
+   4: # Pure RefCounted build/edit validator shared across Build, Upgrade, LaneDrag,
+   5: # and future Roundabouts, Elevation (Phase 8A), MoveIt (Phase 8B), and Levels (Phase 9).
+   6: 
+   7: class Config extends RefCounted:
+   8: 	# Hard pre-solve floor lets short connectors reach Stage 2 where spillover / compound
+   9: 	# fusion decides if the stub is cleanly swallowed or stuck in the <10m dead zone.
+  10: 	var pre_solve_min_length_m: float = 3.5
+  11: 	var min_visible_body_m: float = 10.0
+  12: 	var max_segment_length_m: float = 600.0
+  13: 
+  14: 	# Curvature checked on the INSIDE of each curve bend:
+  15: 	# - innermost drivable lane radius >= min_inner_lane_radius_m
+  16: 	# - innermost outer curb/edge radius >= min_inner_edge_radius_m
+  17: 	var min_inner_lane_radius_m: float = 5.0
+  18: 	var min_inner_edge_radius_m: float = 1.5
+  19: 
+  20: 	# Junction angle limit for non-offset ports sharing an anchor.
+  21: 	var min_junction_angle_deg: float = 20.0
+  22: 
+  23: 	# Clearances for non-connecting overlaps.
+  24: 	var body_overlap_clearance_m: float = 0.35
+  25: 	var junction_overlap_tol_sq_m: float = 0.25
+  26: 
+  27: 	# Phase 8A elevation hook (no-op while Y is flat; overpasses pass when |dY| >= threshold).
+  28: 	var min_vertical_clearance_m: float = 5.0
+  29: 
+  30: 	# Phase 9 level editor hook: Array of {"poly": PackedVector2Array, "reason": String}
+  31: 	var no_build_zones: Array[Dictionary] = []
+  32: 	
+  33: 
+  34: static func ok_result() -> Dictionary:
+  35: 	return {
+  36: 		"ok": true,
+  37: 		"code": "OK",
+  38: 		"reason": "",
+  39: 		"world_pos": Vector3.ZERO,
+  40: 		"issues": [] as Array[Dictionary]
+  41: 	}
+  42: 
+  43: # Stage 1: Fast pre-solve validation of a cubic Bezier draft before cloning/solving.
+  44: static func validate_draft_geometry(
+  45: 	p0: Vector3,
+  46: 	p1: Vector3,
+  47: 	p2: Vector3,
+  48: 	p3: Vector3,
+  49: 	road_type: RoadType,
+  50: 	start_node_id: String = "",
+  51: 	end_node_id: String = "",
+  52: 	cfg: Config = null
+  53: ) -> Dictionary:
+  54: 	var c: Config = cfg if cfg != null else Config.new()
+  55: 	var issues: Array[Dictionary] = []
+  56: 
+  57: 	if not start_node_id.is_empty() and start_node_id == end_node_id:
+  58: 		_add_issue(issues, "SELF_LOOP", "Cannot connect a node to itself", p0)
+  59: 		return _build_result(issues)
+  60: 
+  61: 	var lut: ArcLengthLUT = ArcLengthLUT.new()
+  62: 	lut.build(p0, p1, p2, p3, 64)
+  63: 	var total_len: float = lut.total_length
+  64: 	var mid_pt: Vector3 = Bezier4.eval_point(p0, p1, p2, p3, 0.5)
+  65: 
+  66: 	if total_len < c.pre_solve_min_length_m:
+  67: 		_add_issue(
+  68: 			issues,
+  69: 			"TOO_SHORT",
+  70: 			"Segment too short (%.1fm < %.1fm)" % [total_len, c.pre_solve_min_length_m],
+  71: 			mid_pt
+  72: 		)
+  73: 		return _build_result(issues)
+  74: 
+  75: 	if total_len > c.max_segment_length_m:
+  76: 		_add_issue(
+  77: 			issues,
+  78: 			"TOO_LONG",
+  79: 			"Segment too long (%.1fm > %.0fm)" % [total_len, c.max_segment_length_m],
+  80: 			mid_pt
+  81: 		)
+  82: 
+  83: 	# Adaptive centerline samples for self-intersection, cusp, and no-build checks.
+  84: 	var samples: int = clampi(int(ceil(total_len / 4.0)), 24, 64)
+  85: 	var pts3: PackedVector3Array = Bezier4.sample_points(p0, p1, p2, p3, samples)
+  86: 	var chord_xz: float = Geom2D.xz(p3 - p0).length()
+  87: 
+  88: 	# Curvature & cusp check evaluated on the actual INSIDE lane and INSIDE outer edge.
+  89: 	var curve_issue: Dictionary = _check_inner_curvature_and_cusps(p0, p1, p2, p3, road_type, chord_xz, samples, c)
+  90: 	if not curve_issue.is_empty():
+  91: 		issues.append(curve_issue)
+  92: 
+  93: 	# Centerline self-intersection check.
+  94: 	var self_hit: Dictionary = _check_polyline_self_intersection(pts3)
+  95: 	if bool(self_hit.get("hit", false)):
+  96: 		_add_issue(
+  97: 			issues,
+  98: 			"CURVE_SELF_INTERSECT",
+  99: 			"Road curve crosses itself",
+ 100: 			self_hit.get("pos", mid_pt) as Vector3
+ 101: 		)
+ 102: 
+ 103: 	# Optional Phase 9 no-build exclusion zones.
+ 104: 	if not c.no_build_zones.is_empty():
+ 105: 		var half_w: float = (road_type.total_width * 0.5) if road_type != null else 3.5
+ 106: 		var zone_hit: Dictionary = _check_no_build_zones(pts3, half_w, c.no_build_zones)
+ 107: 		if not zone_hit.is_empty():
+ 108: 			issues.append(zone_hit)
+ 109: 
+ 110: 	return _build_result(issues)
+ 111: 
+ 112: # Stage 2: Post-solve checks on an already-solved preview graph (zero extra solver calls).
+ 113: # Pass orig_graph so pre-existing untouched short stubs are not falsely blamed.
+ 114: static func validate_preview_placement(
+ 115: 	pgraph: RoadGraph,
+ 116: 	preview_seg_id: String,
+ 117: 	affected_node_ids: Array[String],
+ 118: 	extra_seg_ids: Array[String] = [],
+ 119: 	cfg: Config = null,
+ 120: 	orig_graph: RoadGraph = null
+ 121: ) -> Dictionary:
+ 122: 	var c: Config = cfg if cfg != null else Config.new()
+ 123: 	var issues: Array[Dictionary] = []
+ 124: 
+ 125: 	if pgraph == null:
+ 126: 		_add_issue(issues, "MISSING_GRAPH", "Preview graph missing", Vector3.ZERO)
+ 127: 		return _build_result(issues)
+ 128: 
+ 129: 	var pseg: RoadSegment = pgraph.segments.get(preview_seg_id)
+ 130: 	if pseg == null or pseg.road_type == null:
+ 131: 		_add_issue(issues, "MISSING_SEGMENT", "Preview segment missing", Vector3.ZERO)
+ 132: 		return _build_result(issues)
+ 133: 
+ 134: 	# 1. Dead-zone 10m minimum visible body rule (allows cleanly swallowed compound/spillover stubs).
+ 135: 	_check_min_body_rule(pgraph, pseg, extra_seg_ids, affected_node_ids, orig_graph, c, issues)
+ 136: 
+ 137: 	# 2. Sharp junction angles on new segment endpoints (parallel flush siblings exempted).
+ 138: 	_check_endpoint_sharp_angles(pgraph, pseg, c, issues)
+ 139: 
+ 140: 	# 3. Newly formed / affected junction degeneracy check.
+ 141: 	var active_affected: Array[JunctionNode] = []
+ 142: 	for nid in affected_node_ids:
+ 143: 		var node: JunctionNode = pgraph.nodes.get(nid)
+ 144: 		if node == null or node.is_swallowed_by_junction or node.is_compound_secondary():
+ 145: 			continue
+ 146: 		if node.kind != JunctionNode.NodeKind.JUNCTION and node.kind != JunctionNode.NodeKind.TRANSITION:
+ 147: 			continue
+ 148: 		if node.is_degenerate:
+ 149: 			_add_issue(
+ 150: 				issues,
+ 151: 				"JUNCTION_DEGENERATE",
+ 152: 				"Junction geometry invalid (%s)" % node.id,
+ 153: 				node.anchor_pos
+ 154: 			)
+ 155: 		active_affected.append(node)
+ 156: 
+ 157: 	# 4. Junction-on-junction footprint overlap (includes curved flares & 3-node compound limit).
+ 158: 	_check_junction_overlaps(pgraph, active_affected, c, issues)
+ 159: 
+ 160: 	# 5. New segment body vs other visible road bodies.
+ 161: 	if not pseg.is_swallowed_by_junction and pseg.t_cut_end > pseg.t_cut_start + 0.001:
+ 162: 		_check_segment_vs_roads(pgraph, pseg, c, issues)
+ 163: 
+ 164: 	# 6. Newly formed / reshaped junction curves vs unrelated visible roads.
+ 165: 	_check_junctions_vs_roads(pgraph, active_affected, c, issues)
+ 166: 
+ 167: 	return _build_result(issues)
+ 168: 
+ 169: # Combined helper for Upgrade / LaneDrag edit previews.
+ 170: static func validate_segment_edit(
+ 171: 	orig_graph: RoadGraph,
+ 172: 	preview_graph: RoadGraph,
+ 173: 	edited_seg_id: String,
+ 174: 	affected_node_ids: Array[String],
+ 175: 	cfg: Config = null
+ 176: ) -> Dictionary:
+ 177: 	var c: Config = cfg if cfg != null else Config.new()
+ 178: 	var issues: Array[Dictionary] = []
+ 179: 	if preview_graph == null:
+ 180: 		_add_issue(issues, "MISSING_GRAPH", "Preview graph missing", Vector3.ZERO)
+ 181: 		return _build_result(issues)
+ 182: 
+ 183: 	var eseg: RoadSegment = preview_graph.segments.get(edited_seg_id)
+ 184: 	if eseg == null or eseg.road_type == null:
+ 185: 		_add_issue(issues, "MISSING_SEGMENT", "Edited segment missing", Vector3.ZERO)
+ 186: 		return _build_result(issues)
+ 187: 
+ 188: 	var draft_res: Dictionary = validate_draft_geometry(
+ 189: 		eseg.p0, eseg.p1, eseg.p2, eseg.p3, eseg.road_type, "", "", c
+ 190: 	)
+ 191: 	if not bool(draft_res.get("ok", true)):
+ 192: 		var d_issues: Array = draft_res.get("issues", [])
+ 193: 		for di_item in d_issues:
+ 194: 			issues.append(di_item as Dictionary)
+ 195: 
+ 196: 	var post_res: Dictionary = validate_preview_placement(
+ 197: 		preview_graph, edited_seg_id, affected_node_ids, [] as Array[String], c, orig_graph
+ 198: 	)
+ 199: 	if not bool(post_res.get("ok", true)):
+ 200: 		var p_issues: Array = post_res.get("issues", [])
+ 201: 		for pi_item in p_issues:
+ 202: 			issues.append(pi_item as Dictionary)
+ 203: 
+ 204: 	return _build_result(issues)
+ 205: 
+ 206: # ------------------------------------------------------------------
+ 207: # Stage 1 Helpers
+ 208: # ------------------------------------------------------------------
+ 209: 
+ 210: static func _check_inner_curvature_and_cusps(
+ 211: 	p0: Vector3,
+ 212: 	p1: Vector3,
+ 213: 	p2: Vector3,
+ 214: 	p3: Vector3,
+ 215: 	road_type: RoadType,
+ 216: 	chord_xz: float,
+ 217: 	samples: int,
+ 218: 	cfg: Config
+ 219: ) -> Dictionary:
+ 220: 	var half_w: float = (road_type.total_width * 0.5) if road_type != null else 3.5
+ 221: 	var max_right_drivable: float = 0.0
+ 222: 	var min_left_drivable: float = 0.0
+ 223: 	var found_drivable: bool = false
+ 224: 	if road_type != null:
+ 225: 		for lane in road_type.lanes:
+ 226: 			if not lane.is_drivable():
+ 227: 				continue
+ 228: 			if not found_drivable:
+ 229: 				max_right_drivable = lane.lateral_offset
+ 230: 				min_left_drivable = lane.lateral_offset
+ 231: 				found_drivable = true
+ 232: 			else:
+ 233: 				max_right_drivable = maxf(max_right_drivable, lane.lateral_offset)
+ 234: 				min_left_drivable = minf(min_left_drivable, lane.lateral_offset)
+ 235: 
+ 236: 	var cusp_speed_floor: float = 0.05 * maxf(chord_xz, 1.0)
+ 237: 	var worst_deficit: float = -1.0
+ 238: 	var worst_issue: Dictionary = {}
+ 239: 
+ 240: 	for i in range(samples + 1):
+ 241: 		var t: float = float(i) / float(samples)
+ 242: 		var d1_3: Vector3 = _eval_d1(p0, p1, p2, p3, t)
+ 243: 		var d2_3: Vector3 = _eval_d2(p0, p1, p2, p3, t)
+ 244: 		var d1: Vector2 = Geom2D.xz(d1_3)
+ 245: 		var d2: Vector2 = Geom2D.xz(d2_3)
+ 246: 		var speed: float = d1.length()
+ 247: 		if speed < cusp_speed_floor:
+ 248: 			return {
+ 249: 				"code": "CURVE_SELF_INTERSECT",
+ 250: 				"reason": "Road curve pinches or reverses onto itself",
+ 251: 				"world_pos": Bezier4.eval_point(p0, p1, p2, p3, t)
+ 252: 			}
+ 253: 
+ 254: 		var signed_cross: float = d1.x * d2.y - d1.y * d2.x
+ 255: 		var abs_cross: float = absf(signed_cross)
+ 256: 		if abs_cross < 0.0001:
+ 257: 			continue
+ 258: 
+ 259: 		var denom: float = speed * speed * speed
+ 260: 		var kappa: float = abs_cross / denom
+ 261: 		if kappa < 0.0001:
+ 262: 			continue
+ 263: 
+ 264: 		var r_center: float = 1.0 / kappa
+ 265: 		# With right_normal(tx, tz) = (-tz, tx): positive cross bends toward +lateral_offset (RIGHT).
+ 266: 		var bend_right: bool = (signed_cross > 0.0)
+ 267: 		var inner_lane_off: float = max_right_drivable if bend_right else -min_left_drivable
+ 268: 		var r_inner_lane: float = r_center - inner_lane_off
+ 269: 		var r_inner_edge: float = r_center - half_w
+ 270: 
+ 271: 		if r_inner_edge < cfg.min_inner_edge_radius_m:
+ 272: 			var deficit_e: float = cfg.min_inner_edge_radius_m - r_inner_edge
+ 273: 			if deficit_e > worst_deficit:
+ 274: 				worst_deficit = deficit_e
+ 275: 				worst_issue = {
+ 276: 					"code": "CURVE_TOO_TIGHT",
+ 277: 					"reason": "Inner edge folds (R=%.1fm < %.1fm)" % [maxf(r_inner_edge, 0.0), cfg.min_inner_edge_radius_m],
+ 278: 					"world_pos": Bezier4.eval_point(p0, p1, p2, p3, t)
+ 279: 				}
+ 280: 		elif r_inner_lane < cfg.min_inner_lane_radius_m:
+ 281: 			var deficit_l: float = cfg.min_inner_lane_radius_m - r_inner_lane
+ 282: 			if deficit_l > worst_deficit:
+ 283: 				worst_deficit = deficit_l
+ 284: 				worst_issue = {
+ 285: 					"code": "CURVE_TOO_TIGHT",
+ 286: 					"reason": "Inner lane too tight (R=%.1fm < %.1fm)" % [maxf(r_inner_lane, 0.0), cfg.min_inner_lane_radius_m],
+ 287: 					"world_pos": Bezier4.eval_point(p0, p1, p2, p3, t)
+ 288: 				}
+ 289: 
+ 290: 	return worst_issue
+ 291: 
+ 292: static func _eval_d1(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Vector3:
+ 293: 	var u: float = 1.0 - t
+ 294: 	return (p1 - p0) * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (p3 - p2) * (3.0 * t * t)
+ 295: 
+ 296: static func _eval_d2(p0: Vector3, p1: Vector3, p2: Vector3, p3: Vector3, t: float) -> Vector3:
+ 297: 	var u: float = 1.0 - t
+ 298: 	return (p2 - p1 * 2.0 + p0) * (6.0 * u) + (p3 - p2 * 2.0 + p1) * (6.0 * t)
+ 299: 
+ 300: static func _check_polyline_self_intersection(pts: PackedVector3Array) -> Dictionary:
+ 301: 	var n: int = pts.size()
+ 302: 	if n < 4:
+ 303: 		return {"hit": false, "pos": Vector3.ZERO}
+ 304: 	for i in range(n - 3):
+ 305: 		var a0: Vector2 = Geom2D.xz(pts[i])
+ 306: 		var a1: Vector2 = Geom2D.xz(pts[i + 1])
+ 307: 		for j in range(i + 2, n - 1):
+ 308: 			var b0: Vector2 = Geom2D.xz(pts[j])
+ 309: 			var b1: Vector2 = Geom2D.xz(pts[j + 1])
+ 310: 			if _segs_intersect_2d(a0, a1, b0, b1):
+ 311: 				var mid: Vector3 = (pts[i] + pts[i + 1] + pts[j] + pts[j + 1]) * 0.25
+ 312: 				return {"hit": true, "pos": mid}
+ 313: 	return {"hit": false, "pos": Vector3.ZERO}
+ 314: 
+ 315: static func _check_no_build_zones(
+ 316: 	pts: PackedVector3Array,
+ 317: 	half_w: float,
+ 318: 	zones: Array[Dictionary]
+ 319: ) -> Dictionary:
+ 320: 	for z_item in zones:
+ 321: 		var poly: PackedVector2Array = z_item.get("poly", PackedVector2Array())
+ 322: 		if poly.size() < 3:
+ 323: 			continue
+ 324: 		var z_reason: String = str(z_item.get("reason", "Inside no-build zone"))
+ 325: 		var box: Rect2 = _poly_aabb(poly).grow(half_w)
+ 326: 		for pt3 in pts:
+ 327: 			var p2: Vector2 = Geom2D.xz(pt3)
+ 328: 			if not box.has_point(p2):
+ 329: 				continue
+ 330: 			if _distance_to_poly_2d(p2, poly) < half_w:
+ 331: 				return {
+ 332: 					"code": "NO_BUILD_ZONE",
+ 333: 					"reason": z_reason,
+ 334: 					"world_pos": pt3
+ 335: 				}
+ 336: 	return {}
+ 337: 
+ 338: # ------------------------------------------------------------------
+ 339: # Stage 2 Helpers
+ 340: # ------------------------------------------------------------------
+ 341: 
+ 342: static func _check_min_body_rule(
+ 343: 	pgraph: RoadGraph,
+ 344: 	pseg: RoadSegment,
+ 345: 	extra_seg_ids: Array[String],
+ 346: 	affected_node_ids: Array[String],
+ 347: 	orig_graph: RoadGraph,
+ 348: 	cfg: Config,
+ 349: 	issues: Array[Dictionary]
+ 350: ) -> void:
+ 351: 	var checked: Dictionary = {}
+ 352: 	var candidate_ids: Array[String] = [pseg.id]
+ 353: 	for esid in extra_seg_ids:
+ 354: 		if not candidate_ids.has(esid):
+ 355: 			candidate_ids.append(esid)
+ 356: 
+ 357: 	# Also verify existing non-swallowed segments touching affected nodes didn't fall into the dead zone.
+ 358: 	for nid in affected_node_ids:
+ 359: 		var node: JunctionNode = pgraph.nodes.get(nid)
+ 360: 		if node == null:
+ 361: 			continue
+ 362: 		for pid in node.port_ids:
+ 363: 			var port: ConnectionPort = pgraph.ports.get(pid)
+ 364: 			if port != null and not port.segment_id.is_empty() and not candidate_ids.has(port.segment_id):
+ 365: 				candidate_ids.append(port.segment_id)
+ 366: 
+ 367: 	for sid in candidate_ids:
+ 368: 		if checked.has(sid):
+ 369: 			continue
+ 370: 		checked[sid] = true
+ 371: 		var seg: RoadSegment = pgraph.segments.get(sid)
+ 372: 		if seg == null or seg.is_swallowed_by_junction:
+ 373: 			continue
+ 374: 		var vis_len: float = _visible_body_length(seg)
+ 375: 		if vis_len >= cfg.min_visible_body_m:
+ 376: 			continue
+ 377: 
+ 378: 		# Do not blame unrelated pre-existing short stubs that were not shrunk by this action.
+ 379: 		if sid != pseg.id and not extra_seg_ids.has(sid) and orig_graph != null and orig_graph.segments.has(sid):
+ 380: 			var orig_seg: RoadSegment = orig_graph.segments.get(sid)
+ 381: 			var orig_vis: float = _visible_body_length(orig_seg)
+ 382: 			if orig_vis < cfg.min_visible_body_m and vis_len >= orig_vis - 0.05:
+ 383: 				continue
+ 384: 
+ 385: 		var mid_t: float = 0.5 * (seg.t_cut_start + seg.t_cut_end)
+ 386: 		var mark_pos: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, mid_t)
+ 387: 		var msg: String = (
+ 388: 			"Segment too short (%.1fm < %.0fm) â€” move further apart or closer to fuse"
+ 389: 			% [vis_len, cfg.min_visible_body_m]
+ 390: 		)
+ 391: 		_add_issue(issues, "SEGMENT_TOO_SHORT", msg, mark_pos)
+ 392: 
+ 393: static func _check_endpoint_sharp_angles(
+ 394: 	pgraph: RoadGraph,
+ 395: 	pseg: RoadSegment,
+ 396: 	cfg: Config,
+ 397: 	issues: Array[Dictionary]
+ 398: ) -> void:
+ 399: 	var new_w: float = pseg.road_type.total_width if pseg.road_type != null else 7.0
+ 400: 	for pid in [pseg.start_port_id, pseg.end_port_id]:
+ 401: 		var np: ConnectionPort = pgraph.ports.get(pid)
+ 402: 		if np == null:
+ 403: 			continue
+ 404: 		var node: JunctionNode = pgraph.nodes.get(np.node_id)
+ 405: 		if node == null or node.kind == JunctionNode.NodeKind.CONTINUATION:
+ 406: 			continue
+ 407: 		for opid in node.port_ids:
+ 408: 			if opid == np.id:
+ 409: 				continue
+ 410: 			var op: ConnectionPort = pgraph.ports.get(opid)
+ 411: 			if op == null:
+ 412: 				continue
+ 413: 			if _vertical_clear(np.world_pos.y, op.world_pos.y, cfg):
+ 414: 				continue
+ 415: 			var oseg: RoadSegment = pgraph.segments.get(op.segment_id)
+ 416: 			var other_w: float = (oseg.road_type.total_width) if (oseg != null and oseg.road_type != null) else 7.0
+ 417: 
+ 418: 			# Exempt flush parallel sibling splits (e.g. LANE_FLUSH_L / LANE_FLUSH_R).
+ 419: 			var delta_pos: Vector2 = Geom2D.xz(np.world_pos - op.world_pos)
+ 420: 			var perp: Vector2 = Geom2D.right_normal(np.out_dir)
+ 421: 			var lat_sep: float = absf(delta_pos.dot(perp))
+ 422: 			if lat_sep >= 0.5 * (new_w + other_w) - 0.25:
+ 423: 				continue
+ 424: 
+ 425: 			var angle_deg: float = rad_to_deg(acos(clampf(np.out_dir.dot(op.out_dir), -1.0, 1.0)))
+ 426: 			if angle_deg < cfg.min_junction_angle_deg:
+ 427: 				_add_issue(
+ 428: 					issues,
+ 429: 					"SHARP_ANGLE",
+ 430: 					"Junction angle too sharp (%.1f deg < %.0f deg)" % [angle_deg, cfg.min_junction_angle_deg],
+ 431: 					np.world_pos
+ 432: 				)
+ 433: 
+ 434: static func _check_junction_overlaps(
+ 435: 	pgraph: RoadGraph,
+ 436: 	active_affected: Array[JunctionNode],
+ 437: 	cfg: Config,
+ 438: 	issues: Array[Dictionary]
+ 439: ) -> void:
+ 440: 	if active_affected.is_empty():
+ 441: 		return
+ 442: 	var seen_pairs: Dictionary = {}
+ 443: 	for node_a in active_affected:
+ 444: 		var polys_a: Array[PackedVector2Array] = _get_node_polys(node_a)
+ 445: 		if polys_a.is_empty():
+ 446: 			continue
+ 447: 		for n_item in pgraph.nodes.values():
+ 448: 			var node_b: JunctionNode = n_item
+ 449: 			if node_b == null or node_b.id == node_a.id:
+ 450: 				continue
+ 451: 			if node_b.is_swallowed_by_junction or node_b.is_compound_secondary():
+ 452: 				continue
+ 453: 			if node_b.kind != JunctionNode.NodeKind.JUNCTION and node_b.kind != JunctionNode.NodeKind.TRANSITION:
+ 454: 				continue
+ 455: 			if _is_same_compound(node_a, node_b):
+ 456: 				continue
+ 457: 			if _vertical_clear(node_a.anchor_pos.y, node_b.anchor_pos.y, cfg):
+ 458: 				continue
+ 459: 
+ 460: 			var pair_key: String = ("%s|%s" % [node_a.id, node_b.id]) if node_a.id < node_b.id else ("%s|%s" % [node_b.id, node_a.id])
+ 461: 			if seen_pairs.has(pair_key):
+ 462: 				continue
+ 463: 			seen_pairs[pair_key] = true
+ 464: 
+ 465: 			var polys_b: Array[PackedVector2Array] = _get_node_polys(node_b)
+ 466: 			if polys_b.is_empty():
+ 467: 				continue
+ 468: 
+ 469: 			var hit_found: bool = false
+ 470: 			var hit_pos: Vector3 = (node_a.anchor_pos + node_b.anchor_pos) * 0.5
+ 471: 			var area_sum: float = 0.0
+ 472: 			for pa in polys_a:
+ 473: 				var ba: Rect2 = _poly_aabb(pa)
+ 474: 				for pb in polys_b:
+ 475: 					if not ba.intersects(_poly_aabb(pb)):
+ 476: 						continue
+ 477: 					var inter: Array[PackedVector2Array] = Geometry2D.intersect_polygons(pa, pb)
+ 478: 					for ip in inter:
+ 479: 						var a_ip: float = _poly_area(ip)
+ 480: 						if a_ip > 0.01:
+ 481: 							area_sum += a_ip
+ 482: 							var cen: Vector2 = _poly_centroid(ip)
+ 483: 							hit_pos = Vector3(cen.x, 0.5 * (node_a.anchor_pos.y + node_b.anchor_pos.y), cen.y)
+ 484: 							if area_sum > cfg.junction_overlap_tol_sq_m:
+ 485: 								hit_found = true
+ 486: 								break
+ 487: 					if hit_found:
+ 488: 						break
+ 489: 				if hit_found:
+ 490: 					break
+ 491: 
+ 492: 			if hit_found:
+ 493: 				var is_cap: bool = (node_a.compound_member_ids.size() >= 3 or node_b.compound_member_ids.size() >= 3)
+ 494: 				var code: String = "COMPOUND_OVERFLOW" if is_cap else "JUNCTION_OVERLAP"
+ 495: 				var reason: String = (
+ 496: 					"Junctions overlap (3-node compound limit)"
+ 497: 					if is_cap
+ 498: 					else "Junction footprints overlap (%s / %s)" % [node_a.id, node_b.id]
+ 499: 				)
+ 500: 				_add_issue(issues, code, reason, hit_pos)
+ 501: 
+ 502: static func _check_segment_vs_roads(
+ 503: 	pgraph: RoadGraph,
+ 504: 	pseg: RoadSegment,
+ 505: 	cfg: Config,
+ 506: 	issues: Array[Dictionary]
+ 507: ) -> void:
+ 508: 	var vis_len: float = _visible_body_length(pseg)
+ 509: 	if vis_len < 0.5:
+ 510: 		return
+ 511: 	var inset_m: float = minf(0.35, vis_len * 0.2)
+ 512: 	var s_start: float = pseg.lut.t_to_distance(pseg.t_cut_start) + inset_m
+ 513: 	var s_end: float = pseg.lut.t_to_distance(pseg.t_cut_end) - inset_m
+ 514: 	if s_end <= s_start:
+ 515: 		return
+ 516: 
+ 517: 	var t_a0: float = pseg.lut.distance_to_t(s_start)
+ 518: 	var t_a1: float = pseg.lut.distance_to_t(s_end)
+ 519: 	var steps_a: int = clampi(int(ceil((s_end - s_start) / 3.0)), 8, 48)
+ 520: 	var pts_a: PackedVector3Array = Bezier4.sample_points_range(pseg.p0, pseg.p1, pseg.p2, pseg.p3, t_a0, t_a1, steps_a)
+ 521: 	var hw_a: float = pseg.road_type.total_width * 0.5
+ 522: 	var box_a: Rect2 = _points_aabb_2d(pts_a).grow(hw_a)
+ 523: 
+ 524: 	var p_start_port: ConnectionPort = pgraph.ports.get(pseg.start_port_id)
+ 525: 	var p_end_port: ConnectionPort = pgraph.ports.get(pseg.end_port_id)
+ 526: 	var start_cluster: String = _port_cluster_key(pgraph, p_start_port)
+ 527: 	var end_cluster: String = _port_cluster_key(pgraph, p_end_port)
+ 528: 
+ 529: 	for s_item in pgraph.segments.values():
+ 530: 		var oseg: RoadSegment = s_item
+ 531: 		if oseg == null or oseg.id == pseg.id or oseg.road_type == null:
+ 532: 			continue
+ 533: 		if oseg.is_swallowed_by_junction or oseg.t_cut_end <= oseg.t_cut_start + 0.001:
+ 534: 			continue
+ 535: 
+ 536: 		var hw_b: float = oseg.road_type.total_width * 0.5
+ 537: 		var o_len: float = _visible_body_length(oseg)
+ 538: 		if o_len < 0.25:
+ 539: 			continue
+ 540: 		var steps_b: int = clampi(int(ceil(o_len / 3.5)), 6, 48)
+ 541: 		var pts_b: PackedVector3Array = Bezier4.sample_points_range(
+ 542: 			oseg.p0, oseg.p1, oseg.p2, oseg.p3, oseg.t_cut_start, oseg.t_cut_end, steps_b
+ 543: 		)
+ 544: 		var box_b: Rect2 = _points_aabb_2d(pts_b).grow(hw_b)
+ 545: 		if not box_a.intersects(box_b):
+ 546: 			continue
+ 547: 
+ 548: 		var o_start_port: ConnectionPort = pgraph.ports.get(oseg.start_port_id)
+ 549: 		var o_end_port: ConnectionPort = pgraph.ports.get(oseg.end_port_id)
+ 550: 		var o_sc: String = _port_cluster_key(pgraph, o_start_port)
+ 551: 		var o_ec: String = _port_cluster_key(pgraph, o_end_port)
+ 552: 		var share_start: bool = (not start_cluster.is_empty() and (start_cluster == o_sc or start_cluster == o_ec))
+ 553: 		var share_end: bool = (not end_cluster.is_empty() and (end_cluster == o_sc or end_cluster == o_ec))
+ 554: 		var min_dist: float = maxf(0.2, hw_a + hw_b - cfg.body_overlap_clearance_m)
+ 555: 
+ 556: 		var found: bool = false
+ 557: 		var hit_pos: Vector3 = Vector3.ZERO
+ 558: 		for ia in range(pts_a.size()):
+ 559: 			var pa3: Vector3 = pts_a[ia]
+ 560: 			var approx_dist_start: float = (s_end - s_start) * (float(ia) / float(maxi(1, pts_a.size() - 1)))
+ 561: 			var approx_dist_end: float = (s_end - s_start) - approx_dist_start
+ 562: 			# Short mouth grace prevents false positives on valid acute ramps meeting at a shared junction.
+ 563: 			if share_start and approx_dist_start < 2.5:
+ 564: 				continue
+ 565: 			if share_end and approx_dist_end < 2.5:
+ 566: 				continue
+ 567: 
+ 568: 			var pa2: Vector2 = Geom2D.xz(pa3)
+ 569: 			for ib in range(pts_b.size() - 1):
+ 570: 				var b0: Vector3 = pts_b[ib]
+ 571: 				var b1: Vector3 = pts_b[ib + 1]
+ 572: 				var res_d: Dictionary = _point_to_seg_closest_3d(pa2, pa3.y, b0, b1)
+ 573: 				var py_b: float = float(res_d["y"])
+ 574: 				if _vertical_clear(pa3.y, py_b, cfg):
+ 575: 					continue
+ 576: 				if float(res_d["dist"]) < min_dist:
+ 577: 					hit_pos = Vector3(
+ 578: 						0.5 * (pa3.x + float(res_d["x"])),
+ 579: 						0.5 * (pa3.y + py_b),
+ 580: 						0.5 * (pa3.z + float(res_d["z"]))
+ 581: 					)
+ 582: 					found = true
+ 583: 					break
+ 584: 			if found:
+ 585: 				break
+ 586: 
+ 587: 		if found:
+ 588: 			_add_issue(issues, "ROAD_OVERLAP", "Overlaps existing road (%s)" % oseg.id, hit_pos)
+ 589: 			return
+ 590: 
+ 591: static func _check_junctions_vs_roads(
+ 592: 	pgraph: RoadGraph,
+ 593: 	active_affected: Array[JunctionNode],
+ 594: 	cfg: Config,
+ 595: 	issues: Array[Dictionary]
+ 596: ) -> void:
+ 597: 	for node in active_affected:
+ 598: 		var polys: Array[PackedVector2Array] = _get_node_polys(node)
+ 599: 		if polys.is_empty():
+ 600: 			continue
+ 601: 		var attached: Dictionary = _collect_attached_segments(pgraph, node)
+ 602: 
+ 603: 		var node_box: Rect2 = _poly_aabb(polys[0])
+ 604: 		for pi in range(1, polys.size()):
+ 605: 			node_box = node_box.merge(_poly_aabb(polys[pi]))
+ 606: 
+ 607: 		for s_item in pgraph.segments.values():
+ 608: 			var seg: RoadSegment = s_item
+ 609: 			if seg == null or seg.road_type == null or attached.has(seg.id):
+ 610: 				continue
+ 611: 			if seg.is_swallowed_by_junction or seg.t_cut_end <= seg.t_cut_start + 0.001:
+ 612: 				continue
+ 613: 			var seg_len: float = _visible_body_length(seg)
+ 614: 			if seg_len < 0.5:
+ 615: 				continue
+ 616: 			var hw: float = seg.road_type.total_width * 0.5
+ 617: 			var inset_m: float = minf(0.35, seg_len * 0.2)
+ 618: 			var t0: float = seg.lut.distance_to_t(seg.lut.t_to_distance(seg.t_cut_start) + inset_m)
+ 619: 			var t1: float = seg.lut.distance_to_t(seg.lut.t_to_distance(seg.t_cut_end) - inset_m)
+ 620: 			if t1 <= t0 + 0.0005:
+ 621: 				continue
+ 622: 			var steps: int = clampi(int(ceil(seg_len / 3.0)), 6, 48)
+ 623: 			var pts: PackedVector3Array = Bezier4.sample_points_range(seg.p0, seg.p1, seg.p2, seg.p3, t0, t1, steps)
+ 624: 			var seg_box: Rect2 = _points_aabb_2d(pts).grow(hw)
+ 625: 			if not node_box.intersects(seg_box):
+ 626: 				continue
+ 627: 
+ 628: 			var clearance: float = maxf(0.15, hw - cfg.body_overlap_clearance_m)
+ 629: 			var hit_found: bool = false
+ 630: 			var hit_pos: Vector3 = Vector3.ZERO
+ 631: 			for pt3 in pts:
+ 632: 				if _vertical_clear(pt3.y, node.anchor_pos.y, cfg):
+ 633: 					continue
+ 634: 				var p2: Vector2 = Geom2D.xz(pt3)
+ 635: 				if not node_box.grow(clearance).has_point(p2):
+ 636: 					continue
+ 637: 				for poly in polys:
+ 638: 					if _distance_to_poly_2d(p2, poly) < clearance:
+ 639: 						hit_pos = pt3
+ 640: 						hit_found = true
+ 641: 						break
+ 642: 				if hit_found:
+ 643: 					break
+ 644: 
+ 645: 			if hit_found:
+ 646: 				_add_issue(
+ 647: 					issues,
+ 648: 					"JUNCTION_OVERLAP",
+ 649: 					"Junction curve overlaps road (%s)" % seg.id,
+ 650: 					hit_pos
+ 651: 				)
+ 652: 				break
+ 653: 
+ 654: # ------------------------------------------------------------------
+ 655: # Pure Geometry & Graph Helpers
+ 656: # ------------------------------------------------------------------
+ 657: 
+ 658: static func _vertical_clear(y_a: float, y_b: float, cfg: Config) -> bool:
+ 659: 	return absf(y_a - y_b) >= cfg.min_vertical_clearance_m
+ 660: 
+ 661: static func _visible_body_length(seg: RoadSegment) -> float:
+ 662: 	if seg == null or seg.is_swallowed_by_junction or seg.t_cut_end <= seg.t_cut_start + 0.0005:
+ 663: 		return 0.0
+ 664: 	var s0: float = seg.lut.t_to_distance(seg.t_cut_start)
+ 665: 	var s1: float = seg.lut.t_to_distance(seg.t_cut_end)
+ 666: 	return maxf(0.0, s1 - s0)
+ 667: 
+ 668: static func _get_node_polys(node: JunctionNode) -> Array[PackedVector2Array]:
+ 669: 	var out: Array[PackedVector2Array] = []
+ 670: 	if node == null:
+ 671: 		return out
+ 672: 	if not node.boundary_polys.is_empty():
+ 673: 		for p in node.boundary_polys:
+ 674: 			if p.size() >= 3:
+ 675: 				out.append(p)
+ 676: 	elif node.boundary_poly.size() >= 3:
+ 677: 		out.append(node.boundary_poly)
+ 678: 	return out
+ 679: 
+ 680: static func _is_same_compound(a: JunctionNode, b: JunctionNode) -> bool:
+ 681: 	if a.id == b.id:
+ 682: 		return true
+ 683: 	if not a.compound_cluster_id.is_empty() and a.compound_cluster_id == b.compound_cluster_id:
+ 684: 		return true
+ 685: 	return false
+ 686: 
+ 687: static func _port_cluster_key(pgraph: RoadGraph, port: ConnectionPort) -> String:
+ 688: 	if port == null:
+ 689: 		return ""
+ 690: 	var node: JunctionNode = pgraph.nodes.get(port.node_id)
+ 691: 	if node == null:
+ 692: 		return port.node_id
+ 693: 	if not node.compound_cluster_id.is_empty():
+ 694: 		return "cmp:" + node.compound_cluster_id
+ 695: 	return "node:" + node.id
+ 696: 
+ 697: static func _collect_attached_segments(pgraph: RoadGraph, node: JunctionNode) -> Dictionary:
+ 698: 	var out: Dictionary = {}
+ 699: 	var node_ids: Array[String] = [node.id]
+ 700: 	for mid in node.compound_member_ids:
+ 701: 		if not node_ids.has(mid):
+ 702: 			node_ids.append(mid)
+ 703: 	for sid in node.compound_internal_segment_ids:
+ 704: 		out[sid] = true
+ 705: 
+ 706: 	for nid in node_ids:
+ 707: 		var mnode: JunctionNode = pgraph.nodes.get(nid)
+ 708: 		if mnode == null:
+ 709: 			continue
+ 710: 		for pid in mnode.port_ids:
+ 711: 			var p: ConnectionPort = pgraph.ports.get(pid)
+ 712: 			if p != null:
+ 713: 				if not p.segment_id.is_empty():
+ 714: 					out[p.segment_id] = true
+ 715: 				if not p.effective_segment_id.is_empty():
+ 716: 					out[p.effective_segment_id] = true
+ 717: 				for sw_sid in p.swallowed_segment_ids:
+ 718: 					out[sw_sid] = true
+ 719: 
+ 720: 	for epid in node.get_effective_port_ids():
+ 721: 		var ep: ConnectionPort = pgraph.ports.get(epid)
+ 722: 		if ep != null:
+ 723: 			if not ep.segment_id.is_empty():
+ 724: 				out[ep.segment_id] = true
+ 725: 			if not ep.effective_segment_id.is_empty():
+ 726: 				out[ep.effective_segment_id] = true
+ 727: 			for sw_sid in ep.swallowed_segment_ids:
+ 728: 				out[sw_sid] = true
+ 729: 
+ 730: 	return out
+ 731: 
+ 732: static func _add_issue(issues: Array[Dictionary], code: String, reason: String, world_pos: Vector3) -> void:
+ 733: 	issues.append({
+ 734: 		"code": code,
+ 735: 		"reason": reason,
+ 736: 		"world_pos": world_pos
+ 737: 	})
+ 738: 
+ 739: static func _build_result(issues: Array[Dictionary]) -> Dictionary:
+ 740: 	if issues.is_empty():
+ 741: 		return ok_result()
+ 742: 	var first: Dictionary = issues[0]
+ 743: 	return {
+ 744: 		"ok": false,
+ 745: 		"code": str(first.get("code", "INVALID")),
+ 746: 		"reason": str(first.get("reason", "Placement blocked")),
+ 747: 		"world_pos": first.get("world_pos", Vector3.ZERO) as Vector3,
+ 748: 		"issues": issues
+ 749: 	}
+ 750: 
+ 751: static func _points_aabb_2d(pts: PackedVector3Array) -> Rect2:
+ 752: 	if pts.is_empty():
+ 753: 		return Rect2()
+ 754: 	var min_x: float = pts[0].x
+ 755: 	var max_x: float = pts[0].x
+ 756: 	var min_z: float = pts[0].z
+ 757: 	var max_z: float = pts[0].z
+ 758: 	for i in range(1, pts.size()):
+ 759: 		var p: Vector3 = pts[i]
+ 760: 		min_x = minf(min_x, p.x)
+ 761: 		max_x = maxf(max_x, p.x)
+ 762: 		min_z = minf(min_z, p.z)
+ 763: 		max_z = maxf(max_z, p.z)
+ 764: 	return Rect2(min_x, min_z, max_x - min_x, max_z - min_z)
+ 765: 
+ 766: static func _poly_aabb(poly: PackedVector2Array) -> Rect2:
+ 767: 	if poly.is_empty():
+ 768: 		return Rect2()
+ 769: 	var min_x: float = poly[0].x
+ 770: 	var max_x: float = poly[0].x
+ 771: 	var min_y: float = poly[0].y
+ 772: 	var max_y: float = poly[0].y
+ 773: 	for i in range(1, poly.size()):
+ 774: 		var p: Vector2 = poly[i]
+ 775: 		min_x = minf(min_x, p.x)
+ 776: 		max_x = maxf(max_x, p.x)
+ 777: 		min_y = minf(min_y, p.y)
+ 778: 		max_y = maxf(max_y, p.y)
+ 779: 	return Rect2(min_x, min_y, max_x - min_x, max_y - min_y)
+ 780: 
+ 781: static func _poly_area(poly: PackedVector2Array) -> float:
+ 782: 	var n: int = poly.size()
+ 783: 	if n < 3:
+ 784: 		return 0.0
+ 785: 	var s: float = 0.0
+ 786: 	for i in range(n):
+ 787: 		var a: Vector2 = poly[i]
+ 788: 		var b: Vector2 = poly[(i + 1) % n]
+ 789: 		s += a.x * b.y - b.x * a.y
+ 790: 	return absf(s) * 0.5
+ 791: 
+ 792: static func _poly_centroid(poly: PackedVector2Array) -> Vector2:
+ 793: 	var n: int = poly.size()
+ 794: 	if n == 0:
+ 795: 		return Vector2.ZERO
+ 796: 	var sum: Vector2 = Vector2.ZERO
+ 797: 	for p in poly:
+ 798: 		sum += p
+ 799: 	return sum / float(n)
+ 800: 
+ 801: static func _distance_to_poly_2d(pt: Vector2, poly: PackedVector2Array) -> float:
+ 802: 	if Geometry2D.is_point_in_polygon(pt, poly):
+ 803: 		return 0.0
+ 804: 	var n: int = poly.size()
+ 805: 	var best: float = INF
+ 806: 	for i in range(n):
+ 807: 		var d: float = _point_to_seg_dist_2d(pt, poly[i], poly[(i + 1) % n])
+ 808: 		if d < best:
+ 809: 			best = d
+ 810: 	return best
+ 811: 
+ 812: static func _point_to_seg_dist_2d(pt: Vector2, a: Vector2, b: Vector2) -> float:
+ 813: 	var ab: Vector2 = b - a
+ 814: 	var len_sq: float = ab.length_squared()
+ 815: 	if len_sq < 1e-8:
+ 816: 		return pt.distance_to(a)
+ 817: 	var t: float = clampf((pt - a).dot(ab) / len_sq, 0.0, 1.0)
+ 818: 	return pt.distance_to(a + ab * t)
+ 819: 
+ 820: static func _point_to_seg_closest_3d(pa2: Vector2, _pa_y: float, b0: Vector3, b1: Vector3) -> Dictionary:
+ 821: 	var a: Vector2 = Geom2D.xz(b0)
+ 822: 	var b: Vector2 = Geom2D.xz(b1)
+ 823: 	var ab: Vector2 = b - a
+ 824: 	var len_sq: float = ab.length_squared()
+ 825: 	var t: float = 0.0 if len_sq < 1e-8 else clampf((pa2 - a).dot(ab) / len_sq, 0.0, 1.0)
+ 826: 	var cx: float = a.x + ab.x * t
+ 827: 	var cz: float = a.y + ab.y * t
+ 828: 	var cy: float = lerpf(b0.y, b1.y, t)
+ 829: 	var dx: float = pa2.x - cx
+ 830: 	var dz: float = pa2.y - cz
+ 831: 	return {"dist": sqrt(dx * dx + dz * dz), "x": cx, "y": cy, "z": cz}
+ 832: 
+ 833: static func _segs_intersect_2d(a0: Vector2, a1: Vector2, b0: Vector2, b1: Vector2) -> bool:
+ 834: 	var o1: float = _cross_2d(a1 - a0, b0 - a0)
+ 835: 	var o2: float = _cross_2d(a1 - a0, b1 - a0)
+ 836: 	var o3: float = _cross_2d(b1 - b0, a0 - b0)
+ 837: 	var o4: float = _cross_2d(b1 - b0, a1 - b0)
+ 838: 	return (o1 * o2 < -1e-6) and (o3 * o4 < -1e-6)
+ 839: 
+ 840: static func _cross_2d(a: Vector2, b: Vector2) -> float:
+ 841: 	return a.x * b.y - a.y * b.x
+
+=== src\core\traffic\lane_track.gd ===
+   1: class_name LaneTrack
+   2: extends RefCounted
+   3: 
+   4: enum TrackKind {
+   5: 	SEGMENT_LANE,
+   6: 	JUNCTION_CONNECTOR
+   7: }
+   8: 
+   9: # Identity & Topology Metadata
+  10: var id: int = -1
+  11: var kind: TrackKind = TrackKind.SEGMENT_LANE
+  12: 
+  13: # For SEGMENT_LANE:
+  14: var segment_id: String = ""
+  15: var lane_index: int = -1
+  16: var lane_width: float = 3.5
+  17: var is_forward_dir: bool = true
+  18: var from_port_id: String = ""
+  19: var to_port_id: String = ""
+  20: var from_node_id: String = ""
+  21: var to_node_id: String = ""
+  22: 
+  23: # For JUNCTION_CONNECTOR:
+  24: var junction_node_id: String = ""
+  25: var conn_key: String = ""
+  26: var is_u_turn: bool = false
+  27: var detector_length: float = 0.0
+  28: var s_scale: float = 1.0 # Converts ConflictDetector 16-sample s -> this track's s
+  29: 
+  30: # Pre-sampled Geometry (always monotonic from s = 0.0 to s = length)
+  31: var points: PackedVector3Array = PackedVector3Array()
+  32: var tangents: PackedVector3Array = PackedVector3Array()
+  33: var cum_dists: PackedFloat32Array = PackedFloat32Array()
+  34: var speed_profile: PackedFloat32Array = PackedFloat32Array()
+  35: 
+  36: var length: float = 0.0
+  37: var base_speed_limit: float = 14.0
+  38: var avg_speed_limit: float = 14.0
+  39: var start_pos: Vector3 = Vector3.ZERO
+  40: var end_pos: Vector3 = Vector3.ZERO
+  41: var start_dir: Vector3 = Vector3.FORWARD
+  42: var end_dir: Vector3 = Vector3.FORWARD
+  43: 
+  44: # Graph Links (dense integer track IDs inside RouteGraph)
+  45: var next_track_ids: Array[int] = []
+  46: var prev_track_ids: Array[int] = []
+  47: var lane_change_neighbor_ids: Array[int] = [] # Same segment, same direction, adjacent lane
+  48: 
+  49: # Builds a drivable track for one lane on a RoadSegment, trimmed to [t_cut_start, t_cut_end].
+  50: # Always oriented in the direction cars actually travel (FORWARD: start->end, BACKWARD: end->start).
+  51: static func build_from_segment_lane(
+  52: 	track_id: int,
+  53: 	seg: RoadSegment,
+  54: 	lane: LaneDef,
+  55: 	start_port: ConnectionPort,
+  56: 	end_port: ConnectionPort,
+  57: 	speed_limit: float,
+  58: 	config: TrafficConfig
+  59: ) -> LaneTrack:
+  60: 	var tr := LaneTrack.new()
+  61: 	tr.id = track_id
+  62: 	tr.kind = TrackKind.SEGMENT_LANE
+  63: 	tr.segment_id = seg.id
+  64: 	tr.lane_index = lane.index
+  65: 	tr.lane_width = lane.width
+  66: 	tr.base_speed_limit = maxf(speed_limit, 1.0)
+  67: 	tr.is_forward_dir = (lane.direction == LaneDef.Direction.FORWARD)
+  68: 
+  69: 	if tr.is_forward_dir:
+  70: 		tr.from_port_id = start_port.id
+  71: 		tr.to_port_id = end_port.id
+  72: 		tr.from_node_id = start_port.node_id
+  73: 		tr.to_node_id = end_port.node_id
+  74: 	else:
+  75: 		tr.from_port_id = end_port.id
+  76: 		tr.to_port_id = start_port.id
+  77: 		tr.from_node_id = end_port.node_id
+  78: 		tr.to_node_id = start_port.node_id
+  79: 
+  80: 	var t_a: float = clampf(seg.t_cut_start, 0.0, 1.0)
+  81: 	var t_b: float = clampf(seg.t_cut_end, 0.0, 1.0)
+  82: 	if t_b < t_a:
+  83: 		var mid_t: float = 0.5 * (t_a + t_b)
+  84: 		t_a = mid_t
+  85: 		t_b = mid_t
+  86: 
+  87: 	# Scale sample count slightly with segment length so short links stay cheap and long bends stay smooth.
+  88: 	var approx_len: float = seg.get_length() * maxf(t_b - t_a, 0.01)
+  89: 	var steps: int = clampi(int(ceil(approx_len / 1.5)), 6, config.segment_track_samples)
+  90: 
+  91: 	var raw_pts: PackedVector3Array = PackedVector3Array()
+  92: 	raw_pts.resize(steps + 1)
+  93: 
+  94: 	var chord_dir: Vector3 = Vector3(seg.p3.x - seg.p0.x, 0.0, seg.p3.z - seg.p0.z)
+  95: 	if chord_dir.length_squared() < 0.000001:
+  96: 		chord_dir = Vector3.FORWARD
+  97: 	else:
+  98: 		chord_dir = chord_dir.normalized()
+  99: 
+ 100: 	for i in range(steps + 1):
+ 101: 		var frac: float = float(i) / float(steps)
+ 102: 		var t: float = lerpf(t_a, t_b, frac) if tr.is_forward_dir else lerpf(t_b, t_a, frac)
+ 103: 		var c_pt: Vector3 = Bezier4.eval_point(seg.p0, seg.p1, seg.p2, seg.p3, t)
+ 104: 		var tan_v: Vector3 = Bezier4.eval_unit_tangent(seg.p0, seg.p1, seg.p2, seg.p3, t)
+ 105: 		var flat_tan: Vector3 = Vector3(tan_v.x, 0.0, tan_v.z)
+ 106: 		if flat_tan.length_squared() < 0.000001:
+ 107: 			flat_tan = chord_dir
+ 108: 		else:
+ 109: 			flat_tan = flat_tan.normalized()
+ 110: 		# Matches RoadGraph.get_segment_right_xz: right normal looking p0 -> p3.
+ 111: 		var right_v: Vector3 = flat_tan.cross(Vector3.UP)
+ 112: 		if right_v.length_squared() < 0.000001:
+ 113: 			right_v = Vector3.RIGHT
+ 114: 		else:
+ 115: 			right_v = Vector3(right_v.x, 0.0, right_v.z).normalized()
+ 116: 		var off_pt: Vector3 = Vector3(c_pt.x, 0.0, c_pt.z) + right_v * lane.lateral_offset
+ 117: 		raw_pts[i] = off_pt
+ 118: 
+ 119: 	tr._finalize_from_points(raw_pts, config)
+ 120: 	return tr
+ 121: 
+ 122: # Builds a drivable track for one active junction connector cubic Bezier (p0..p3).
+ 123: static func build_from_connector(
+ 124: 	track_id: int,
+ 125: 	node: JunctionNode,
+ 126: 	conn: Dictionary,
+ 127: 	conn_key_str: String,
+ 128: 	from_track: LaneTrack,
+ 129: 	to_track: LaneTrack,
+ 130: 	speed_limit: float,
+ 131: 	config: TrafficConfig
+ 132: ) -> LaneTrack:
+ 133: 	var tr := LaneTrack.new()
+ 134: 	tr.id = track_id
+ 135: 	tr.kind = TrackKind.JUNCTION_CONNECTOR
+ 136: 	tr.junction_node_id = node.id
+ 137: 	tr.conn_key = conn_key_str
+ 138: 	tr.is_u_turn = bool(conn.get("is_u_turn", false))
+ 139: 	tr.from_port_id = str(conn.get("from_port_id", from_track.to_port_id))
+ 140: 	tr.to_port_id = str(conn.get("to_port_id", to_track.from_port_id))
+ 141: 	tr.from_node_id = node.id
+ 142: 	tr.to_node_id = node.id
+ 143: 	tr.lane_width = minf(from_track.lane_width, to_track.lane_width)
+ 144: 	var eff_limit: float = minf(speed_limit, config.u_turn_max_speed) if tr.is_u_turn else speed_limit
+ 145: 	tr.base_speed_limit = maxf(eff_limit, 1.0)
+ 146: 
+ 147: 	var p0: Vector3 = _extract_xz_v3(conn.get("p0", null), from_track.end_pos)
+ 148: 	var p3: Vector3 = _extract_xz_v3(conn.get("p3", null), to_track.start_pos)
+ 149: 	var chord: float = p0.distance_to(p3)
+ 150: 	var fallback_handle: float = maxf(chord * 0.33, 0.5)
+ 151: 	var p1: Vector3 = _extract_xz_v3(conn.get("p1", null), p0 + from_track.end_dir * fallback_handle)
+ 152: 	var p2: Vector3 = _extract_xz_v3(conn.get("p2", null), p3 - to_track.start_dir * fallback_handle)
+ 153: 
+ 154: 	var sample_span: float = maxf(chord * 1.65, 4.0) if tr.is_u_turn else maxf(chord, 2.0)
+ 155: 	var steps: int = clampi(int(ceil(sample_span / 0.75)), 8, config.connector_track_samples)
+ 156: 	var raw_pts: PackedVector3Array = PackedVector3Array()
+ 157: 	raw_pts.resize(steps + 1)
+ 158: 	for i in range(steps + 1):
+ 159: 		var t: float = float(i) / float(steps)
+ 160: 		var pt: Vector3 = Bezier4.eval_point(p0, p1, p2, p3, t)
+ 161: 		raw_pts[i] = Vector3(pt.x, 0.0, pt.z)
+ 162: 
+ 163: 	tr._finalize_from_points(raw_pts, config)
+ 164: 
+ 165: 	tr.detector_length = float(node.connector_lengths.get(conn_key_str, tr.length))
+ 166: 	if tr.detector_length > 0.001 and tr.length > 0.001:
+ 167: 		tr.s_scale = tr.length / tr.detector_length
+ 168: 	else:
+ 169: 		tr.s_scale = 1.0
+ 170: 	return tr
+ 171: 
+ 172: # Converts a ConflictDetector distance (16-sample) into this track's arc-length distance.
+ 173: func detector_s_to_track_s(det_s: float) -> float:
+ 174: 	return clampf(det_s * s_scale, 0.0, length)
+ 175: 
+ 176: # Fast O(log N) world position lookup at distance s in [0, length].
+ 177: func sample_pos(s: float) -> Vector3:
+ 178: 	var n: int = points.size()
+ 179: 	if n == 0:
+ 180: 		return Vector3.ZERO
+ 181: 	if n == 1 or length <= 0.0001:
+ 182: 		return points[0]
+ 183: 	var cs: float = clampf(s, 0.0, length)
+ 184: 	var lo: int = _find_segment_index(cs)
+ 185: 	var hi: int = mini(lo + 1, n - 1)
+ 186: 	var seg_len: float = cum_dists[hi] - cum_dists[lo]
+ 187: 	var frac: float = 0.0 if seg_len <= 0.00001 else (cs - cum_dists[lo]) / seg_len
+ 188: 	return points[lo].lerp(points[hi], frac)
+ 189: 
+ 190: # Fast O(log N) unit travel direction lookup at distance s in [0, length].
+ 191: func sample_dir(s: float) -> Vector3:
+ 192: 	var n: int = tangents.size()
+ 193: 	if n == 0:
+ 194: 		return Vector3.FORWARD
+ 195: 	if n == 1 or length <= 0.0001:
+ 196: 		return tangents[0]
+ 197: 	var cs: float = clampf(s, 0.0, length)
+ 198: 	var lo: int = _find_segment_index(cs)
+ 199: 	var hi: int = mini(lo + 1, n - 1)
+ 200: 	var seg_len: float = cum_dists[hi] - cum_dists[lo]
+ 201: 	var frac: float = 0.0 if seg_len <= 0.00001 else (cs - cum_dists[lo]) / seg_len
+ 202: 	var blended: Vector3 = tangents[lo].lerp(tangents[hi], frac)
+ 203: 	if blended.length_squared() < 0.000001:
+ 204: 		return tangents[lo]
+ 205: 	return blended.normalized()
+ 206: 
+ 207: # Fast O(log N) curve-safe speed limit lookup (includes smooth pre-braking for bends ahead).
+ 208: func sample_speed_limit(s: float) -> float:
+ 209: 	var n: int = speed_profile.size()
+ 210: 	if n == 0:
+ 211: 		return base_speed_limit
+ 212: 	if n == 1 or length <= 0.0001:
+ 213: 		return speed_profile[0]
+ 214: 	var cs: float = clampf(s, 0.0, length)
+ 215: 	var lo: int = _find_segment_index(cs)
+ 216: 	var hi: int = mini(lo + 1, n - 1)
+ 217: 	var seg_len: float = cum_dists[hi] - cum_dists[lo]
+ 218: 	var frac: float = 0.0 if seg_len <= 0.00001 else (cs - cum_dists[lo]) / seg_len
+ 219: 	return lerpf(speed_profile[lo], speed_profile[hi], frac)
+ 220: 
+ 221: # Projects a world XZ position onto this track, returning the closest distance s in [0, length].
+ 222: func project_point_xz(world_pos: Vector3) -> float:
+ 223: 	var n: int = points.size()
+ 224: 	if n < 2 or length <= 0.0001:
+ 225: 		return 0.0
+ 226: 	var px: float = world_pos.x
+ 227: 	var pz: float = world_pos.z
+ 228: 	var best_d2: float = INF
+ 229: 	var best_s: float = 0.0
+ 230: 	for i in range(n - 1):
+ 231: 		var a: Vector3 = points[i]
+ 232: 		var b: Vector3 = points[i + 1]
+ 233: 		var abx: float = b.x - a.x
+ 234: 		var abz: float = b.z - a.z
+ 235: 		var ab2: float = abx * abx + abz * abz
+ 236: 		var t: float = 0.0
+ 237: 		if ab2 > 0.000001:
+ 238: 			t = clampf(((px - a.x) * abx + (pz - a.z) * abz) / ab2, 0.0, 1.0)
+ 239: 		var cx: float = a.x + abx * t
+ 240: 		var cz: float = a.z + abz * t
+ 241: 		var dx: float = px - cx
+ 242: 		var dz: float = pz - cz
+ 243: 		var d2: float = dx * dx + dz * dz
+ 244: 		if d2 < best_d2:
+ 245: 			best_d2 = d2
+ 246: 			best_s = lerpf(cum_dists[i], cum_dists[i + 1], t)
+ 247: 	return best_s
+ 248: 
+ 249: func _find_segment_index(s: float) -> int:
+ 250: 	var lo: int = 0
+ 251: 	var hi: int = cum_dists.size() - 1
+ 252: 	if s <= 0.0:
+ 253: 		return 0
+ 254: 	if s >= length:
+ 255: 		return maxi(hi - 1, 0)
+ 256: 	while lo + 1 < hi:
+ 257: 		var mid: int = (lo + hi) >> 1
+ 258: 		if cum_dists[mid] <= s:
+ 259: 			lo = mid
+ 260: 		else:
+ 261: 			hi = mid
+ 262: 	return lo
+ 263: 
+ 264: func _finalize_from_points(raw_pts: PackedVector3Array, config: TrafficConfig) -> void:
+ 265: 	points = raw_pts
+ 266: 	var n: int = points.size()
+ 267: 	cum_dists.resize(n)
+ 268: 	tangents.resize(n)
+ 269: 	speed_profile.resize(n)
+ 270: 
+ 271: 	if n == 0:
+ 272: 		length = 0.0
+ 273: 		avg_speed_limit = base_speed_limit
+ 274: 		return
+ 275: 
+ 276: 	cum_dists[0] = 0.0
+ 277: 	var accum: float = 0.0
+ 278: 	for i in range(1, n):
+ 279: 		accum += points[i - 1].distance_to(points[i])
+ 280: 		cum_dists[i] = accum
+ 281: 	length = accum
+ 282: 
+ 283: 	# Compute unit tangents
+ 284: 	var fallback_dir: Vector3 = Vector3.FORWARD
+ 285: 	if n >= 2:
+ 286: 		var span: Vector3 = points[n - 1] - points[0]
+ 287: 		span.y = 0.0
+ 288: 		if span.length_squared() > 0.000001:
+ 289: 			fallback_dir = span.normalized()
+ 290: 
+ 291: 	for i in range(n):
+ 292: 		var d: Vector3 = Vector3.ZERO
+ 293: 		if i == 0 and n >= 2:
+ 294: 			d = points[1] - points[0]
+ 295: 		elif i == n - 1 and n >= 2:
+ 296: 			d = points[n - 1] - points[n - 2]
+ 297: 		elif n >= 3:
+ 298: 			d = points[i + 1] - points[i - 1]
+ 299: 		d.y = 0.0
+ 300: 		if d.length_squared() < 0.000001:
+ 301: 			tangents[i] = fallback_dir
+ 302: 		else:
+ 303: 			tangents[i] = d.normalized()
+ 304: 
+ 305: 	start_pos = points[0]
+ 306: 	end_pos = points[n - 1]
+ 307: 	start_dir = tangents[0]
+ 308: 	end_dir = tangents[n - 1]
+ 309: 
+ 310: 	# Compute curvature-limited speed profile
+ 311: 	var min_v: float = minf(config.min_curve_speed, base_speed_limit)
+ 312: 	for i in range(n):
+ 313: 		speed_profile[i] = base_speed_limit
+ 314: 
+ 315: 	if n >= 3 and length > 0.05:
+ 316: 		for i in range(1, n - 1):
+ 317: 			var d_prev: Vector3 = points[i] - points[i - 1]
+ 318: 			var d_next: Vector3 = points[i + 1] - points[i]
+ 319: 			d_prev.y = 0.0
+ 320: 			d_next.y = 0.0
+ 321: 			var l_prev: float = d_prev.length()
+ 322: 			var l_next: float = d_next.length()
+ 323: 			if l_prev < 0.001 or l_next < 0.001:
+ 324: 				continue
+ 325: 			var u0: Vector3 = d_prev / l_prev
+ 326: 			var u1: Vector3 = d_next / l_next
+ 327: 			var dot_v: float = clampf(u0.dot(u1), -1.0, 1.0)
+ 328: 			var angle: float = acos(dot_v)
+ 329: 			var ds: float = 0.5 * (l_prev + l_next)
+ 330: 			var kappa: float = angle / maxf(ds, 0.05)
+ 331: 			if kappa > 0.001:
+ 332: 				var v_bend: float = sqrt(config.max_lateral_accel / kappa)
+ 333: 				speed_profile[i] = clampf(v_bend, min_v, base_speed_limit)
+ 334: 		speed_profile[0] = speed_profile[1]
+ 335: 		speed_profile[n - 1] = speed_profile[n - 2]
+ 336: 
+ 337: 		# Backward pass: smoothly pre-brake before upcoming tight curves on this track.
+ 338: 		var decel: float = maxf(config.comfort_decel, 1.0)
+ 339: 		for i in range(n - 2, -1, -1):
+ 340: 			var ds: float = cum_dists[i + 1] - cum_dists[i]
+ 341: 			if ds > 0.0:
+ 342: 				var v_next: float = speed_profile[i + 1]
+ 343: 				var v_entry_cap: float = sqrt(v_next * v_next + 2.0 * decel * ds)
+ 344: 				if v_entry_cap < speed_profile[i]:
+ 345: 					speed_profile[i] = v_entry_cap
+ 346: 
+ 347: 	var sum_v: float = 0.0
+ 348: 	for i in range(n):
+ 349: 		sum_v += speed_profile[i]
+ 350: 	avg_speed_limit = maxf(sum_v / float(n), 1.0)
+ 351: 
+ 352: static func _extract_xz_v3(val: Variant, fallback: Vector3) -> Vector3:
+ 353: 	if val is Vector3:
+ 354: 		var v3: Vector3 = val
+ 355: 		return Vector3(v3.x, 0.0, v3.z)
+ 356: 	if val is Vector2:
+ 357: 		var v2: Vector2 = val
+ 358: 		return Vector3(v2.x, 0.0, v2.y)
+ 359: 	return Vector3(fallback.x, 0.0, fallback.z)
+
